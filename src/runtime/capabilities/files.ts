@@ -42,15 +42,13 @@ const mutationQueues = new Map<string, Promise<unknown>>();
 export function withFileMutationQueue<T>(target: string, operation: () => Promise<T>): Promise<T> {
 	const previous = mutationQueues.get(target) ?? Promise.resolve();
 	const next = previous.then(operation, operation);
-	mutationQueues.set(
-		target,
-		next.then(
-			() => undefined,
-			() => undefined,
-		),
+	const queued = next.then(
+		() => undefined,
+		() => undefined,
 	);
+	mutationQueues.set(target, queued);
 	return next.finally(() => {
-		if (mutationQueues.get(target) === undefined) mutationQueues.delete(target);
+		if (mutationQueues.get(target) === queued) mutationQueues.delete(target);
 	});
 }
 
@@ -116,7 +114,17 @@ export function createReadCapability(cwd: string): Capability {
 				throw new Error(`Could not read file: ${params.path}.`);
 			});
 
+			// Refuse whole-file loads that could exhaust worker memory; huge
+			// files are still readable in pieces through the shell.
+			const info = await stat(file).catch(() => undefined);
+			const size = info?.size ?? 0;
 			const mimeType = detectImageMimeType(file);
+			if (mimeType && size > 8 * 1024 * 1024) {
+				throw new Error(`Image is ${formatSize(size)}; too large to attach for vision. Downscale it or read it with powershell.`);
+			}
+			if (!mimeType && size > 16 * 1024 * 1024) {
+				throw new Error(`File is ${formatSize(size)}; too large to read whole. Use powershell (Get-Content with -TotalCount/-Skip) to read it in pieces.`);
+			}
 			if (mimeType) {
 				const buffer = await readFile(file);
 				return {
@@ -591,7 +599,10 @@ export function createListCapability(cwd: string): Capability {
 		},
 		async execute(_id, params) {
 			const directory = resolveToCwd(params.path ? String(params.path) : ".", cwd);
-			const effectiveLimit = params.limit === undefined ? DEFAULT_LIST_LIMIT : Number(params.limit);
+			const rawLimit = params.limit === undefined ? DEFAULT_LIST_LIMIT : Number(params.limit);
+			const effectiveLimit = Number.isFinite(rawLimit)
+				? Math.min(10_000, Math.max(1, Math.floor(rawLimit)))
+				: DEFAULT_LIST_LIMIT;
 
 			if (!(await stat(directory).then(
 				(value) => value.isDirectory(),

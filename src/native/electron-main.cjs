@@ -1,6 +1,17 @@
 'use strict';
 
-const {app, BrowserWindow, Menu, shell, screen, dialog, ipcMain, safeStorage, net} = require('electron');
+const {app, BrowserWindow, Menu, session, shell, screen, dialog, ipcMain, net} = require('electron');
+const {configureSpellcheck, attachSpellcheckContextMenu} = require('./spellcheck.cjs');
+
+// Spellcheck diagnostics: one line per startup so a missing underline can be
+// traced from the session's real state after a restart instead of guessed at.
+function spellLog(line) {
+  try {
+    const dir = path.join(app.getPath('userData'), 'work');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'spellcheck.log'), `${new Date().toISOString()} ${line}\n`);
+  } catch { /* diagnostics only */ }
+}
 
 const {ModelManager} = require('./model-manager');
 const {RamoApiProviders, createElectronFetch} = require('./ramo-api-providers');
@@ -12,6 +23,7 @@ const {LocalSpeech} = require('./ramo-local-stt');
 // Local document-to-Markdown conversion. Only this main process may spawn the
 // Python worker; the renderer receives Markdown, never raw document bytes.
 const {createConverter} = require('./work/document-convert.cjs');
+const integrations = require('./work/integrations.cjs');
 const documentConverter = createConverter({
   dataDir: app.getPath('userData'),
 });
@@ -157,6 +169,8 @@ const createWindow = (windowOptions) => {
 
       nodeIntegration: false,
 
+      spellcheck: true,
+
       preload: path.resolve(__dirname, "preload-project.js"),
 
     },
@@ -224,6 +238,11 @@ const createProjectWindow = (url) => {
   const window = createWindow(options);
 
   projectWindow = window;
+
+  attachSpellcheckContextMenu(window.webContents, window.webContents.session ?? session.defaultSession, Menu);
+
+  // Spellcheck is per-session: configure the one this window actually uses.
+  configureSpellcheck(window.webContents.session ?? session.defaultSession, spellLog);
 
   if (windowMode === 'maximize') {
 
@@ -395,19 +414,18 @@ const openLink = (url) => {
 
 
 
+// A renderer crash must not leave a dead window: the turn keeps running in the
+// worker and the chat store is on disk, so reload and carry on. At most three
+// reloads a minute, so a persistent crash cannot loop forever.
+const rendererCrashTimes = [];
 app.on('render-process-gone', (event, webContents, details) => {
 
   const window = BrowserWindow.fromWebContents(webContents);
-
-  dialog.showMessageBoxSync(window, {
-
-    type: 'error',
-
-    title: 'Error',
-
-    message: 'Renderer process crashed: ' + details.reason + ' (' + details.exitCode + ')'
-
-  });
+  const now = Date.now();
+  while (rendererCrashTimes.length && now - rendererCrashTimes[0] > 60000) rendererCrashTimes.shift();
+  rendererCrashTimes.push(now);
+  if (rendererCrashTimes.length > 3 || !window || window.isDestroyed()) return;
+  setTimeout(() => { try { if (!webContents.isDestroyed()) webContents.reload(); } catch (_) {} }, 600);
 
 });
 
@@ -553,6 +571,20 @@ ipcMain.handle('ramo:system:reveal-path', async (event, filePath)=>{
 
 });
 
+// Read a text file for the in-app HTML artifact preview. Same absolute-path
+// guard as open/reveal, plus a size cap so a huge file can never be pulled
+// into the renderer just to draw a preview.
+const READ_TEXT_MAX = 2 * 1024 * 1024;
+ipcMain.handle('ramo:system:read-text', async (event, filePath)=>{
+
+  if(!isProjectSender(event)) throw Error('Not authorized');
+
+  const full=openPathGuard(filePath);
+  if(fs.statSync(full).size>READ_TEXT_MAX) throw Error('File is too large to preview (max 2 MB).');
+  return fs.readFileSync(full,'utf8');
+
+});
+
 // Convert an unsupported document (PDF/DOCX/XLSX/PPTX/...) to Markdown locally.
 // Input is {url} or {data:base64,name}. The renderer/model only ever sees text.
 ipcMain.handle('ramo:document:convert', async (event, input)=>{
@@ -604,8 +636,21 @@ ipcMain.handle('ramo:models:summary', async event=>{
   if(!isProjectSender(event)) throw Error('Not authorized');
 
   const profiles=await manager.status();
-
-  return profiles.map(({id,title,model,kind,port,online,ownership,canStop,endpoint,ready,state,modelState,context,startup,detail})=>({id,title,model,kind,port,online,ownership,canStop,endpoint,ready,state,modelState,context,startup,detail}));
+  const rows=profiles.map(({id,title,model,kind,port,online,ownership,canStop,endpoint,ready,state,modelState,context,startup,detail})=>({id,title,model,kind,port,online,ownership,canStop,endpoint,ready,state,modelState,context,startup,detail}));
+  // Pinned local tiers are visible even when Ollama is stopped: no discovery.
+  const tiers=(()=>{try{return apiProviders?.setup?.()?.tiers||{};}catch{return {};}})();
+  for(const [tier,label] of [['fast','Fast'],['smart','Smart']]){
+    const name=String(tiers[tier]||'').trim();
+    if(!name||name.startsWith('api:'))continue;
+    if(rows.some(row=>row.model===name))continue;
+    rows.push({id:'ollama:'+name,title:label,label,tier,model:name,kind:'ollama',port:11434,online:false,ownership:'Pinned',canStop:false,endpoint:'http://127.0.0.1:11434',ready:false,state:'Pinned',modelState:'',context:65536,startup:null,detail:'Pinned local model'});
+  }
+  const superName=String(tiers.superSmart||'').trim();
+  if(superName&&!superName.startsWith('api:')){
+    const configured=rows.find(row=>row.id===superName||row.model===superName);
+    if(configured){if(configured.id!=='qwen4'){configured.title='Super Smart';configured.label='Super Smart';}configured.tier='superSmart';}
+  }
+  return rows;
 
 });
 
@@ -687,6 +732,50 @@ ipcMain.handle('ramo:api-providers:known-clear',async(event,provider)=>{
   if(!apiProviders)throw Error('API provider storage is not ready.');
   await apiProviders.clearKnown(String(provider||''));
   return apiProviders.knownStatus();
+});
+
+// Settings → Connections: Discord / Email / Phone sections of the same
+// local config file. Saves re-read the file fresh and touch only the named
+// section; the provider cache is reloaded around the write so neither side
+// can clobber the other. Status never carries secret values.
+ipcMain.handle('ramo:integrations:status',event=>{
+  if(!isProjectSender(event))throw Error('Not authorized');
+  if(!apiProviders)throw Error('Settings storage is not ready.');
+  return integrations.loadIntegrationsStatus(apiProviders.filePath);
+});
+
+ipcMain.handle('ramo:integrations:save',async(event,patch)=>{
+  if(!isProjectSender(event))throw Error('Not authorized');
+  if(!apiProviders)throw Error('Settings storage is not ready.');
+  apiProviders.reload();
+  const status=integrations.saveIntegrations(apiProviders.filePath,patch||{});
+  apiProviders.reload();
+  return status;
+});
+
+ipcMain.handle('ramo:integrations:test-discord',async event=>{
+  if(!isProjectSender(event))throw Error('Not authorized');
+  if(!apiProviders)throw Error('Settings storage is not ready.');
+  return integrations.testDiscordConnection({configPath:apiProviders.filePath,fetchImpl:createElectronFetch(net)});
+});
+
+ipcMain.handle('ramo:integrations:test-email',async event=>{
+  if(!isProjectSender(event))throw Error('Not authorized');
+  if(!apiProviders)throw Error('Settings storage is not ready.');
+  return integrations.testEmailConnection({configPath:apiProviders.filePath});
+});
+
+ipcMain.handle('ramo:integrations:tailscale',async event=>{
+  if(!isProjectSender(event))throw Error('Not authorized');
+  return integrations.tailscaleStatus();
+});
+
+ipcMain.handle('ramo:integrations:open',async(event,url)=>{
+  if(!isProjectSender(event))throw Error('Not authorized');
+  let parsed;try{parsed=new URL(String(url||''));}catch{throw Error('Invalid link.');}
+  const allowedHosts=new Set(['tailscale.com','www.tailscale.com','discord.com','discord.new','support.google.com','learn.microsoft.com','support.apple.com','help.yahoo.com','ollama.com']);
+  if(parsed.protocol!=='https:'||!allowedHosts.has(parsed.hostname.toLowerCase()))throw Error('That link is not on an approved help site.');
+  return shell.openExternal(parsed.href);
 });
 
 ipcMain.handle('ramo:api-providers:known-chat',async(event,provider,requestId,payload)=>{
@@ -2297,9 +2386,10 @@ app.on('window-all-closed', () => {
   }
 
   app.whenReady().then(() => {
+  configureSpellcheck(session.defaultSession, spellLog);
   manager = new ModelManager();
 
-  apiProviders = new RamoApiProviders({filePath:path.join(app.getPath('userData'),'api-providers.json'),safeStorage,fetchImpl:createElectronFetch(net)});
+  apiProviders = new RamoApiProviders({filePath:path.join(app.getPath('userData'),'api-providers.json'),fetchImpl:createElectronFetch(net)});
 
   systemAwareness = new SystemAwareness();
 

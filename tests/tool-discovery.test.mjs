@@ -22,7 +22,6 @@ const answer = (onChunk, text = 'Done.') =>
 	onChunk({choices: [{delta: {role: 'assistant', content: text}, finish_reason: 'stop'}], usage: {prompt_tokens: 20, completion_tokens: 2, total_tokens: 22}});
 const toolCall = (onChunk, name, args, id) =>
 	onChunk({choices: [{delta: {role: 'assistant', tool_calls: [{index: 0, id, type: 'function', function: {name, arguments: JSON.stringify(args)}}]}, finish_reason: 'tool_calls'}]});
-
 function fixture(t, chat, hostTool = async () => ({ok: true})) {
 	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ramo-discover-'));
 	const cwd = path.join(tmp, 'project');
@@ -43,7 +42,7 @@ const probe = {
 };
 
 test('core set is exactly the seven work tools, without codemode', () => {
-	assert.deepEqual([...CORE_TOOL_NAMES].sort(), ['edit', 'find', 'grep', 'ls', 'powershell', 'read', 'write'].sort());
+	assert.deepEqual([...CORE_TOOL_NAMES].sort(), ['automation_create', 'automation_delete', 'automation_list', 'edit', 'find', 'grep', 'ls', 'markdown_create', 'markdown_edit', 'powershell', 'read', 'recall_tool_output', 'social_read', 'write'].sort());
 	assert.equal(CORE_TOOL_NAMES.has('codemode'), false);
 	assert.equal(TOOL_INFO_DESCRIPTION.split(/[.;\n]/)[0].trim().length < 100, true, 'the describe tool stays one line');
 });
@@ -133,20 +132,39 @@ test('an unloaded tool call returns its schema, then the retry executes — firs
 	assert.equal(call, 3);
 });
 
-test('a repeated identical tool call is stopped and the model gets one answer turn', async (t) => {
+test('a repeated identical tool call is stopped after ten in a row and the model gets one answer turn', async (t) => {
 	let call = 0;
 	const {service, cwd} = fixture(t, async (_model, body, {onChunk}) => {
 		call += 1;
-		if (call <= 3) toolCall(onChunk, 'tool_info', {name: 'browser_navigate'}, 'loop' + call);
+		if (call <= 10) toolCall(onChunk, 'tool_info', {name: 'browser_navigate'}, 'loop' + call);
 		else answer(onChunk, 'I could not finish that, and here is what I know.');
 	});
 	await service.request('open', {cwd, trusted: true, permission: 'ask', mode: 'assistant', model: 'fixture'});
 	const state = await service.request('prompt', {text: 'Open x.com', model: 'fixture'});
-	assert.ok(call <= 4, `the loop was stopped after ${call} model calls`);
+	assert.ok(call <= 12, `the loop was stopped after ${call} model calls`);
 	assert.ok(state.messages.some((message) => message.role === 'toolResult'
 		&& JSON.stringify(message.content).includes('same tool call was repeated')), 'the repeated call got a short stop result');
 	assert.ok(state.messages.some((message) => message.role === 'assistant'
 		&& JSON.stringify(message.content).includes('I could not finish that')), 'the final answer came from the model');
+	// The forced-answer instruction is harness control, not the owner’s own message:
+	// it reaches the model but is not persisted into the transcript.
+	assert.ok(!state.messages.some((message) => JSON.stringify(message.content || '').includes('Stop calling tools now')), 'the guard instruction stays out of the transcript');
+});
+
+test('a long non-repeating tool run is not cut off by a total call budget', async (t) => {
+	let call = 0;
+	const {service, cwd} = fixture(t, async (_model, body, {onChunk}) => {
+		call += 1;
+		if (call <= 55) toolCall(onChunk, 'tool_info', {name: call % 2 ? 'browser_navigate' : 'browser_click'}, 'many' + call);
+		else answer(onChunk, 'Finished the long run.');
+	});
+	await service.request('open', {cwd, trusted: true, permission: 'ask', mode: 'assistant', model: 'fixture'});
+	const state = await service.request('prompt', {text: 'Do a long research run', model: 'fixture'});
+	assert.ok(call > 50, `the run continued past the old 48-call cap (${call} model calls)`);
+	assert.ok(state.messages.some((message) => message.role === 'assistant'
+		&& JSON.stringify(message.content).includes('Finished the long run')), 'the run finished normally');
+	assert.ok(!state.messages.some((message) => message.role === 'toolResult'
+		&& JSON.stringify(message.content).includes('too many tool calls')), 'no total-budget stop result');
 });
 
 test('a genuinely unknown tool still gets the normal bounded error, not a discovery result', async (t) => {

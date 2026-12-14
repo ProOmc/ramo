@@ -1,11 +1,15 @@
+import { useRamoDialog } from '../dialogs/RamoDialog';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { assistantApi, activeChat, conversationMessages } from '../lib/chat';
+import { assistantApi, activeChat, conversationMessages, chatTabTitle, currentModelName, type ChatRecord } from '../lib/chat';
 import { useShell } from '../lib/hooks';
 import { renderMarkdown } from '../lib/markdown';
 import { AsterSvg, ASTER_IDLE_VARS } from '../lib/core';
 import { MemoryIsland } from '../memory/MemoryIsland';
 import { useContextUsage } from '../lib/context';
 import { SetupScreen } from '../setup/SetupScreen';
+import { availableModelChoices } from '../lib/models';
+import { ConnectionsSettings } from './ConnectionsSettings';
+import { hasChatContent } from '../lib/conversations';
 
 function Shell({ title, subtitle, children }: { title: string; subtitle?: string; children: ReactNode }) {
   return (
@@ -43,26 +47,31 @@ export function ResearchPage() {
   const inputRef = useRef<HTMLInputElement>(null);
   const api = assistantApi();
 
-  // Saved research lives in the engine store's knowledge collection (published
-  // via research_publish / evidence). Displayed read-only, newest first.
-  const knowledge = useMemo(() => {
-    const rows = (api as unknown as { engine?: { store?: { data?: { knowledge?: KnowledgeRow[] } } } } | undefined)
-      ?.engine?.store?.data?.knowledge;
-    const list = Array.isArray(rows) ? [...rows] : [];
-    return list
-      .filter((row) => row && typeof row === 'object'
-        && (String(row?.title ?? row?.topic ?? '').trim() !== ''))
-      .sort((a, b) => Number(Date.parse(String(b?.checked_at ?? 0)) || 0) - Number(Date.parse(String(a?.checked_at ?? 0)) || 0))
-      .slice(0, 40);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatVersion]);
+  const [knowledge, setReports]=useState<KnowledgeRow[]>([]);
+  const [fault,setFault]=useState('');
+  const [researchChatId, setResearchChatId] = useState('');
+  const researchApi = api as any;
+  const researchChats = (researchApi?.engine?.store?.data?.chats ?? []).filter((chat: ChatRecord) => !chat.archived);
+  const target = researchChats.find((chat: ChatRecord) => chat.id === researchChatId);
+  const model=researchApi?.variable?.('Research Report Model') || target?.modelId || '';
+  useEffect(()=>{
+    let alive=true;
+    const local=(api as any)?.engine?.store?.data?.knowledge||[];
+    const rows=local.filter((r:any)=>r?.title||r?.topic).map((r:any)=>({...r,id:r.id||'legacy-'+(r.checked_at||'')+'-'+(r.title||r.topic),title:r.title||r.topic,content:r.content||r.summary,sources:Array.isArray(r.sources)?r.sources.map((s:any)=>s?.url||s).filter((s:any)=>typeof s==='string'&&/^https?:\/\//.test(s)):[]}));
+    setReports(rows);
+    (window as any).ramoDesktop?.work.request('reports',{rows}).then((saved:any[])=>{
+      if(alive&&Array.isArray(saved)){setReports(saved.sort((a,b)=>String(b.checked_at).localeCompare(String(a.checked_at))));setFault('')}
+    }).catch((e:Error)=>{if(alive)setFault(e.message)});
+    return ()=>{alive=false};
+  },[chatVersion]);
 
-  const start = (event?: FormEvent) => {
+  const start = async (event?: FormEvent) => {
     event?.preventDefault?.();
     const text = topic.trim();
-    if (!text || busy) return;
+    if (!text || busy || !target) return;
     try {
-      const request = window.RamoApplication.prompt(api, text, { research: true });
+      await researchApi.selectChatSession(target.id);
+      const request = window.RamoApplication.prompt(api, text, { research: true, model: model || undefined });
       setTopic('');
       setPage('home');
       showToast('Research started — watch the activity rows in this chat.');
@@ -72,9 +81,17 @@ export function ResearchPage() {
 
   return (
     <Shell title="Research">
+      <label className="oc-page-field">Research in
+        <select value={researchChatId} onChange={event=>setResearchChatId(event.target.value)}>
+          <option value="">Choose a conversation</option>
+          {researchChats.map((chat: ChatRecord)=><option key={chat.id} value={chat.id}>{chat.title || 'Untitled conversation'}</option>)}
+        </select>
+      </label>
+      {target&&<p className="oc-page-note">{target.pi?.mode==='project'?target.pi.cwd:'Assistant'} · {target.memoryIsolation?'Personal memory off':'Shared memory'}</p>}
+      {fault&&<p role="alert">{fault}</p>}
       <form className="oc-page-row" onSubmit={start}>
         <input ref={inputRef} className="oc-page-input" placeholder="Research a topic…" aria-label="Research topic" value={topic} onChange={(event) => setTopic(event.target.value)} />
-        <button type="submit" className="oc-shell-button" disabled={busy || !topic.trim()} title={busy ? 'Finish the active request first' : undefined}>Start research</button>
+        <button type="submit" className="oc-shell-button" disabled={busy || !topic.trim() || !target} title={busy ? 'Finish the active request first' : undefined}>Start research</button>
       </form>
       {knowledge.length === 0 ? (
         <div className="oc-research-empty">
@@ -82,7 +99,7 @@ export function ResearchPage() {
             <AsterSvg vars={ASTER_IDLE_VARS} />
           </div>
           <h2>No saved research yet</h2>
-          <button type="button" className="oc-shell-button" onClick={() => inputRef.current?.focus()}>New research</button>
+          <p className="oc-page-note">Enter a topic above and choose Start research.</p>
         </div>
       ) : (
         <section className="oc-research-saved" aria-label="Saved research">
@@ -102,10 +119,11 @@ export function ResearchPage() {
                     <summary>
                       <span className="oc-research-title" title={title}>{title}</span>
                       <span className="oc-research-meta">
-                        {when}{when ? ' · ' : ''}{sources.length} source{sources.length === 1 ? '' : 's'}
+                        {String(item.status||'Saved')} · {when}{when ? ' · ' : ''}{sources.length} source{sources.length === 1 ? '' : 's'}
                       </span>
                     </summary>
-                    <div className="oc-research-body" dangerouslySetInnerHTML={{ __html: renderMarkdown(body) }} />
+                    <ul>{sources.map((url:string,i:number)=><li key={i}>{String(url)}</li>)}</ul>
+                    <div className="oc-research-body"  dangerouslySetInnerHTML={{ __html: renderMarkdown(body) }} />
                   </details>
                 </li>
               );
@@ -117,68 +135,9 @@ export function ResearchPage() {
   );
 }
 
-function SettingsFiles() {
-  const { showToast } = useShell();
-  const [documents, setDocuments] = useState<Array<{ id: string; name: string; content: string }>>(() => {
-    try { return JSON.parse(localStorage.getItem('RAMO_TEXT_WORKSPACE_DOCS') || '[]'); } catch { return []; }
-  });
-  const [current, setCurrent] = useState({ name: '', content: '' });
-  const openRef = useRef<HTMLInputElement>(null);
-  const save = () => {
-    const name = current.name.trim() || 'untitled.txt';
-    const next = [...documents, { id: 'doc-' + Date.now(), name, content: current.content }];
-    setDocuments(next);
-    try { localStorage.setItem('RAMO_TEXT_WORKSPACE_DOCS', JSON.stringify(next)); } catch { /* old docs stay */ }
-    setCurrent({ name: '', content: '' });
-    showToast('Saved locally.');
-  };
-  const download = (doc: { name: string; content: string }) => {
-    const blob = new Blob([doc.content], { type: 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = doc.name;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-  const openTextFile = (file: File | undefined) => {
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => setCurrent({ name: file.name, content: String(reader.result ?? '') });
-    reader.readAsText(file);
-  };
-  return (
-    <div>
-      <div className="oc-files-head">
-        <input ref={openRef} type="file" accept=".txt,text/plain" hidden className="oc-image-input" aria-label="Open a text file" onChange={(event) => { openTextFile(event.target.files?.[0]); if (openRef.current) openRef.current.value = ''; }} />
-        <button type="button" className="oc-shell-button" onClick={() => openRef.current?.click()}>Open a text file</button>
-        <div className="oc-files-actions">
-          <button type="button" className="oc-shell-button" onClick={save}>Save locally</button>
-          <button type="button" className="oc-shell-button" disabled={!current.content} onClick={() => download(current)}>Download .txt</button>
-        </div>
-      </div>
-      <label className="oc-page-field">File name
-        <input value={current.name} onChange={(event) => setCurrent({ ...current, name: event.target.value })} placeholder="untitled.txt" aria-label="File name" />
-      </label>
-      <textarea className="oc-page-editor" aria-label="Document text" value={current.content} onChange={(event) => setCurrent({ ...current, content: event.target.value })} placeholder="Paste or write text here…" rows={14} />
-      {documents.length > 0 && (
-        <details className="oc-files-saved">
-          <summary>Saved documents ({documents.length})</summary>
-          <ul className="oc-page-list">
-            {documents.map((doc) => (
-              <li key={doc.id}>
-                <button type="button" className="oc-shell-button-quiet" onClick={() => download(doc)}>{doc.name}</button>
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
-    </div>
-  );
-}
-
 export function SystemPage() {
-  const { showToast, busy, messages } = useShell();
+  const { confirmAction } = useRamoDialog();
+  const { showToast, busy, messages, activeChatId } = useShell();
   const api = assistantApi();
   const theme = String(document.documentElement.dataset.ramoTheme || 'graphite');
   const toggleTheme = () => {
@@ -196,6 +155,13 @@ export function SystemPage() {
       setOllama('unreachable');
       showToast('Ollama check failed: ' + String(error));
     }
+  };
+  const unloadAllModels = async () => {
+    try {
+      const result = await window.ramoDesktop.vram?.unloadAll() as { cleared?: { id: string }[] } | undefined;
+      const cleared = result?.cleared || [];
+      showToast(cleared.length ? `Unloaded: ${cleared.map((item) => item.id).join(', ')}. VRAM frees until the next chat.` : 'No model was loaded — VRAM already free.');
+    } catch (error) { showToast(error instanceof Error ? error.message : String(error)); }
   };
   const modelSet = (key: string) => (event: { target: { value?: string } }) => {
     try {
@@ -275,7 +241,11 @@ export function SystemPage() {
   const electronLine = /Electron\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? '45.3.3';
 
   const [section, setSection] = useState(() => {
-    try { const saved = localStorage.getItem('ramo-settings-section-v1'); return saved || 'general'; } catch { return 'general'; }
+    try {
+      const saved = localStorage.getItem('ramo-settings-section-v1');
+      const valid = ['setup', 'general', 'memory', 'models', 'voice', 'tools', 'session', 'discord', 'connections', 'hardware', 'about'];
+      return saved && valid.includes(saved) ? saved : 'general';
+    } catch { return 'general'; }
   });
   const harnessContext = (() => {
     try {
@@ -287,20 +257,85 @@ export function SystemPage() {
   const currentModel = String((window as unknown as { RamoState?: { get?: (k: string) => string } }).RamoState?.get?.('Assistant Model') ?? 'assistant').split('/').pop() ?? 'assistant';
   const chatTitle = String(activeChat()?.title ?? 'Main');
   const ramRequest = (method: string, params?: Record<string, unknown>) => (window as unknown as { RamoRuntime?: { request?: (m: string, p?: Record<string, unknown>) => Promise<unknown> } }).RamoRuntime?.request?.(method, params);
+  // Page independence: the Session controls name their target chat on this
+  // page and open its kernel session explicitly before acting — they never
+  // inherit whichever chat happens to be open in the background.
+  const chatList = ((assistantApi()?.engine?.store?.data?.chats ?? []) as ChatRecord[]).filter((c) => !c.archived && hasChatContent(c));
+  const [pickedChatId, setPickedChatId] = useState(activeChatId);
+  useEffect(() => { setPickedChatId(activeChatId); }, [activeChatId]);
+  const [,redraw]=useState(0);
+  const pickedChat = chatList.find((c) => c.id === pickedChatId) ?? activeChat();
+  const chatLabel = (c: ChatRecord) => `${chatTabTitle(c, c.id)} · ${c.messages?.length || 0} messages${c.id === activeChatId ? ' (open)' : ''}`;
+  const ensureChatSession = async (chat: ChatRecord) => {
+    try {
+      const state = await ramRequest('state',{chatId:chat.id}) as { sessionId?: string } | undefined;
+      if (state?.sessionId && chat.pi?.id && state.sessionId === chat.pi.id) return state;
+    } catch { /* no kernel session yet: open below */ }
+    const isProject = chat.pi?.mode === 'project';
+    const cwd = isProject ? String(chat.pi?.cwd || '') : String(await ramRequest('assistantHome') ?? '');
+    const history = (chat.messages || []).slice(chat.contextStartIndex || 0).flatMap((m) => [{ role: 'user', content: String(m.user || ''), images: [] }, { role: 'assistant', content: String(m.assistant || '') }]);
+    const model = (chat as any).modelId || currentModelName() || String((globalThis as unknown as { __ramoModelRegistry?: Array<{ tier?: string; model?: string }> }).__ramoModelRegistry?.find((p) => p.tier === 'fast')?.model || '');
+    if (!model) throw Error('Choose a model first, then branch/compact/export.');
+    const result = await ramRequest('open', { chatId:chat.id,cwd, mode: isProject ? 'project' : 'assistant', model, thinking: 'off', sessionId: chat.pi?.id, history, permission: chat.pi?.permission, memoryIsolation: !!(chat as any).memoryIsolation }) as { sessionId?: string; cwd?: string } | undefined;
+    chat.pi = { ...chat.pi, id: result?.sessionId || chat.pi?.id, cwd: result?.cwd || cwd, mode: isProject ? 'project' : 'assistant', fingerprint: chat.pi?.fingerprint };
+    try { assistantApi()?.engine?.store?.save?.(); } catch { /* store re-saves later */ }
+    return result;
+  };
+  const requirePickedSession = async () => {
+    if (!pickedChat) throw Error('Pick a conversation first.');
+    await ensureChatSession(pickedChat);
+  };
+  const pickChat = (id: string) => {
+    setPickedChatId(id);
+    const chat = chatList.find((c) => c.id === id);
+    if (!chat || id === activeChatId) return;
+    void (async () => {
+      try {
+        await (assistantApi() as unknown as { selectChatSession?: (cid: string) => Promise<unknown> })?.selectChatSession?.(id);
+        await ensureChatSession(chat);
+      } catch (error) { showToast(error instanceof Error ? error.message : String(error)); }
+    })();
+  };
+  // Discord bot (desktop↔web parity): the bot lives in the gateway process;
+  // the main process probes it and spawns the gateway when it is off.
+  const [discordStatus, setDiscordStatus] = useState<{ gateway?: boolean; configured?: boolean; running?: boolean; connected?: boolean; problem?: string | null } | null>(null);
+  const [discordBusy, setDiscordBusy] = useState(false);
+  const [discordNote, setDiscordNote] = useState('');
+  const discordBridge = () => (window as unknown as { ramoDesktop?: { discord?: { status?: () => Promise<unknown>; start?: () => Promise<unknown>; stop?: () => Promise<unknown> } } }).ramoDesktop?.discord;
+  const loadDiscord = useCallback(async () => {
+    try { setDiscordStatus(await discordBridge()?.status?.() as never); }
+    catch { setDiscordStatus({ gateway: false, problem: 'unreachable' }); }
+  }, []);
+  useEffect(() => { if (section === 'discord') void loadDiscord(); }, [section, loadDiscord]);
+  const toggleDiscord = async (start: boolean) => {
+    setDiscordBusy(true); setDiscordNote('');
+    try {
+      const result = await (start ? discordBridge()?.start?.() : discordBridge()?.stop?.()) as { problem?: string | null } | undefined;
+      setDiscordStatus(result as never);
+      setDiscordNote(result?.problem ? `Discord: ${String(result.problem).replace(/-/g, ' ')}.` : (start ? 'Discord bot started.' : 'Discord bot stopped.'));
+    } catch (error) { setDiscordNote(error instanceof Error ? error.message : String(error)); await loadDiscord(); }
+    finally { setDiscordBusy(false); }
+  };
   const [undoPoints, setUndoPoints] = useState<{ id: string; label: string; at: number; files: string[] }[]>([]);
   const loadUndo = useCallback(async () => {
     try {
-      const list = await ramRequest('undo_status');
+      const list = await ramRequest('undo_status',{chatId:pickedChatId});
       setUndoPoints(Array.isArray(list) ? list as typeof undoPoints : []);
     } catch { setUndoPoints([]); }
-  }, []);
-  useEffect(() => { if (section === 'session') void loadUndo(); }, [section, loadUndo]);
+  }, [pickedChatId]);
+  useEffect(() => { if (section === 'session') void loadUndo(); }, [section, loadUndo, pickedChatId]);
   const rewind = async (id?: string) => {
     const point = id ? undoPoints.find((entry) => entry.id === id) : undoPoints[0];
     if (!point) { showToast('No undo points in this conversation yet.'); return; }
-    if (!window.confirm(`Restore the files from "${point.label}" and rewind the conversation to before that turn? Later messages on this branch are kept only in the session tree.`)) return;
+    if (!await confirmAction({
+      title: 'Restore files and rewind?',
+      description: 'Restore files from “' + point.label + '”. Later messages will stay in the session tree.',
+      accept: 'Restore and rewind',
+      danger: true,
+    })) return;
     try {
-      const result = await ramRequest('undo', { entryId: point.id });
+      await requirePickedSession();
+      const result = await ramRequest('undo', {chatId:pickedChatId, entryId: point.id });
       const restored = (result as { restored?: string[] } | undefined)?.restored?.length ?? 0;
       showToast(`Restored ${restored} file${restored === 1 ? '' : 's'} and rewound the conversation.`);
       await loadUndo();
@@ -309,19 +344,22 @@ export function SystemPage() {
   const compactNow = async () => {
     try {
       showToast('Compacting…');
-      await ramRequest('compact');
+      await requirePickedSession();
+      await ramRequest('compact',{chatId:pickedChatId});
       showToast('Context compacted. The full saved session remains.');
     } catch (error) { showToast('Compaction failed: ' + (error instanceof Error ? error.message : String(error))); }
   };
   const branchNow = async () => {
     try {
-      await ramRequest('fork');
+      await requirePickedSession();
+      await ramRequest('fork',{chatId:pickedChatId});
       showToast('Conversation branched.');
     } catch (error) { showToast('Branch failed: ' + (error instanceof Error ? error.message : String(error))); }
   };
   const exportSession = async () => {
     try {
-      await ramRequest('exportFile');
+      await requirePickedSession();
+      await ramRequest('exportFile',{chatId:pickedChatId});
     } catch (error) { showToast('Export failed: ' + (error instanceof Error ? error.message : String(error))); }
   };
   const exportMarkdown = () => {
@@ -348,7 +386,8 @@ export function SystemPage() {
     { id: 'voice', label: 'Voice' },
     { id: 'tools', label: 'Tools' },
     { id: 'session', label: 'Session' },
-    { id: 'files', label: 'Files' },
+    { id: 'discord', label: 'Discord' },
+    { id: 'connections', label: 'Connections' },
     { id: 'hardware', label: 'Hardware' },
     { id: 'about', label: 'About' },
   ] as const;
@@ -356,10 +395,11 @@ export function SystemPage() {
     general: '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2.2" fill="var(--oc-paper,#282b2d)"/><circle cx="15" cy="12" r="2.2" fill="var(--oc-paper,#282b2d)"/><circle cx="7" cy="17" r="2.2" fill="var(--oc-paper,#282b2d)"/></svg>',
     memory: '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 3v3M15 3v3M3 9h3M3 15h3M18 9h3M18 15h3M9 18v3M15 18v3"/></svg>',
     session: '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h7v7H4z"/><path d="M13 6h7v7h-7z" stroke-dasharray="2.4 2.4"/><path d="M4 15h7v4H4z"/><path d="M13 15h7v4h-7z" stroke-dasharray="2.4 2.4"/></svg>',
+    discord: '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4z"/><circle cx="9" cy="10.5" r="1.1" fill="currentColor" stroke="none"/><circle cx="15" cy="10.5" r="1.1" fill="currentColor" stroke="none"/></svg>',
+    connections: '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a5 5 0 0 0 7.1 0l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7"/><path d="M14 10a5 5 0 0 0-7.1 0l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"/></svg>',
     models: '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="4" y="4" width="16" height="6.5" rx="2"/><rect x="4" y="13.5" width="16" height="6.5" rx="2"/></svg>',
     voice: '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.8 11.4v.6a6.2 6.2 0 0 0 12.4 0v-.6M12 18.4V21M9 21h6"/></svg>',
     tools: '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.7 2.7-2.3-2.3z"/></svg>',
-    files: '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v5h5"/></svg>',
     hardware: '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M2 9h4M2 15h4M18 9h4M18 15h4M9 22v-4M15 22v-4"/></svg>',
     about: '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 8h.01"/></svg>',
   };
@@ -400,18 +440,14 @@ export function SystemPage() {
             <div>
               <label className="oc-page-field">Assistant model
                 <select className="oc-chat-model-select" defaultValue={String(window.RamoState?.get?.('Assistant Model') ?? '')} onChange={modelSet('Assistant Model')} aria-label="Assistant model">
-                  {(((globalThis as unknown as { __ramoModelRegistry?: Array<{ tier?: string; model?: string; label?: string }> }).__ramoModelRegistry || [])).filter((profile) => profile.tier).map((profile) => <option key={profile.tier} value={profile.model}>{profile.label} · {profile.model}</option>)}
-                </select>
-              </label>
-              <label className="oc-page-field">Research report model
-                <select defaultValue={String(window.RamoState?.get?.('Research Report Model') ?? '')} onChange={modelSet('Research Report Model')} aria-label="Research report model">
-                  {(((globalThis as unknown as { __ramoModelRegistry?: Array<{ tier?: string; model?: string; label?: string }> }).__ramoModelRegistry || [])).filter((profile) => profile.tier).map((profile) => <option key={profile.tier} value={profile.model}>{profile.label} · {profile.model}</option>)}
+                  {availableModelChoices().length === 0 ? <option value="">No models reported — manage model servers below</option> : availableModelChoices().map((choice) => <option key={choice.name} value={choice.name}>{choice.label} · {choice.name}</option>)}
                 </select>
               </label>
               <div className="oc-page-row">
                 <button type="button" className="oc-shell-button" onClick={() => void checkOllama()}>Check Ollama</button>
                 <span className="oc-page-note-inline" role="status">{ollama}</span>
                 <button type="button" className="oc-shell-button-quiet" onClick={() => window.ramoDesktop.openModelManager()}>Manage model servers</button>
+                <button type="button" className="oc-shell-button-quiet" onClick={() => void unloadAllModels()}>Unload all models</button>
               </div>
             </div>
           ) : null}
@@ -451,13 +487,26 @@ export function SystemPage() {
           ) : null}
           {section === 'session' ? (
             <div>
+              {pickedChat&&<label className="oc-page-field"><input type="checkbox" checked={!!(pickedChat as any).memoryIsolation} onChange={async e=>{
+                const chat=pickedChat as any;
+                try{
+                  const memoryIsolation=e.target.checked;
+                  const result=await (window as any).ramoDesktop.work.request('memoryScope',{chatId:chat.id,expectedRevision:chat.revision||0,memoryIsolation});
+                  chat.memoryIsolation=memoryIsolation;chat.revision=result.chat.revision;assistantApi()?.engine?.store?.save?.();redraw(i=>i+1);
+                }catch(err){showToast(String(err))}
+              }}/> Isolate {pickedChat.title||'Main'} from personal memory</label>}
               <div className="oc-settings-row">
                 <span className="oc-settings-row-label">Model</span>
-                <span className="oc-settings-row-control"><span className="oc-settings-row-value">{currentModel}</span></span>
+                <span className="oc-settings-row-control"><span className="oc-settings-row-value">{(pickedChat as any)?.modelId||currentModel} · {pickedChat?.pi?.cwd||"Assistant"}</span></span>
               </div>
+              <label className="oc-page-field">Conversation to act on
+                <select value={pickedChat?.id || ''} aria-label="Conversation to act on" onChange={(event) => pickChat(event.target.value)}>
+                  {chatList.length === 0 ? <option value="">No chats yet</option> : chatList.map((c) => <option key={c.id} value={c.id}>{chatLabel(c)}</option>)}
+                </select>
+              </label>
               <div className="oc-settings-row">
-                <span className="oc-settings-row-label">Conversation</span>
-                <span className="oc-settings-row-control"><span className="oc-settings-row-value">{chatTitle}</span></span>
+                <span className="oc-settings-row-label">Acting on</span>
+                <span className="oc-settings-row-control"><span className="oc-settings-row-value" title={pickedChat ? chatLabel(pickedChat) : ''}>{pickedChat ? chatLabel(pickedChat) : chatTitle}</span></span>
               </div>
               <div className="oc-settings-row">
                 <span className="oc-settings-row-label">Activity</span>
@@ -499,8 +548,26 @@ export function SystemPage() {
               </div>
             </div>
           ) : null}
-          {section === 'files' ? (
-            <SettingsFiles />
+          {section === 'discord' ? (
+            <div>
+              <div className="oc-settings-row">
+                <span className="oc-settings-row-label">Status</span>
+                <span className="oc-settings-row-control"><span className="oc-settings-row-value">{discordStatus === null ? 'Checking…' : !discordStatus.gateway ? 'Gateway off — the bot lives in the Ramo Web gateway process; starting it below launches the gateway too.' : !discordStatus.configured ? 'No Discord token saved yet — add it in Settings → Connections.' : discordStatus.connected ? 'Connected — answers DMs/mentions; feed reports & reminders deliver here.' : discordStatus.running ? 'Running, connecting…' : 'Configured — bot is off.'}</span></span>
+              </div>
+              <div className="oc-settings-row">
+                <span className="oc-settings-row-label">Discord bot</span>
+                <span className="oc-settings-row-control">
+                  {discordStatus?.running
+                    ? <button type="button" className="oc-shell-button" disabled={discordBusy} onClick={() => void toggleDiscord(false)}>{discordBusy ? 'Working…' : 'Stop Discord bot'}</button>
+                    : <button type="button" className="oc-shell-button" disabled={discordBusy || discordStatus?.configured === false} onClick={() => void toggleDiscord(true)}>{discordBusy ? 'Working…' : 'Start Discord bot'}</button>}
+                  <button type="button" className="oc-shell-button-quiet" disabled={discordBusy} onClick={() => void loadDiscord()}>Refresh status</button>
+                </span>
+              </div>
+              {discordNote ? <p className="oc-page-note" role="status">{discordNote}</p> : null}
+            </div>
+          ) : null}
+          {section === 'connections' ? (
+            <ConnectionsSettings />
           ) : null}
           {section === 'hardware' ? (
             <div>
@@ -552,8 +619,10 @@ export function SystemPage() {
                         <span className="oc-hw-gpu-name">{gpu.name}</span>
                         {gpu.source === 'NVIDIA driver' ? <span className="oc-hw-badge cuda">CUDA</span> : null}
                       </header>
-                      <div className="oc-hw-vram-label"><span>VRAM</span><span>{totalGiB === null ? 'Unavailable' : freeGiB!.toFixed(2) + ' GB free of ' + totalGiB!.toFixed(2) + ' GB'}</span></div>
-                      <div className={'oc-hw-bar vram' + (usedTotal ? '' : ' empty')} aria-hidden="true"><span className="oc-hw-bar-fill" style={{ width: String(vramPct) + '%' }} /></div>
+                      {usedTotal ? <>
+                        <div className="oc-hw-vram-label"><span>VRAM</span><span>{freeGiB!.toFixed(2) + ' GB free of ' + totalGiB!.toFixed(2) + ' GB'}</span></div>
+                        <div className="oc-hw-bar vram" aria-hidden="true"><span className="oc-hw-bar-fill" style={{ width: String(vramPct) + '%' }} /></div>
+                      </> : null}
                       <dl className="oc-hw-gpu-meta">
                         {gpu.driverVersion ? <div><dt>Driver Version</dt><dd>{gpu.driverVersion}</dd></div> : null}
                         {gpu.computeCapability ? <div><dt>Compute Capability</dt><dd>{gpu.computeCapability}</dd></div> : null}

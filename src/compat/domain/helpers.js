@@ -19,8 +19,7 @@ function ocCoreCountInput(body){
 function ocCoreReasoningMode(think){
     if(think===false||think===0||/^(false|off|none|0)$/i.test(String(think)))return 'off';
     if(think===true)return 'on';
-    if(typeof think==='string'&&/^(high|xhigh|extra[_ -]?high|maximum)$/i.test(think))return 'high';
-    if(typeof think==='string'&&/^(low|medium|on|true)$/i.test(think))return 'on';
+    if(typeof think==='string'&&/^(low|medium|high|xhigh|extra[_ -]?high|maximum|on|true)$/i.test(think))return 'on';
     return 'unspecified';
   }
 
@@ -601,7 +600,10 @@ const anySearchRelay=host=>{const configured=text(host?.variable?.('AnySearch Re
 
 const tavilyCredential=host=>{const scratch=text(host?.variable?.('Tavily API Key')||'').trim();if(scratch)return {key:scratch,source:'settings'};let stored='';try{stored=text(host&&typeof host._storageGet==='function'?host._storageGet(TAVILY_API_KEY_STORAGE):(typeof localStorage!=='undefined'?localStorage.getItem(TAVILY_API_KEY_STORAGE):'')||'').trim();}catch{}return stored?{key:stored,source:'local_storage'}:{key:'',source:'not_configured'};};
 
-const tavilySearchRequest=async(transport,host,query,options,signal)=>{const credential=tavilyCredential(host);if(!credential.key)throw Object.assign(Error('No Tavily API key is configured.'),{code:'TAVILY_KEY_REQUIRED'});const body={query:anySearchConstrainedQuery(query,options),max_results:clampInt(options.max_results,1,10,10),search_depth:'advanced',include_answer:false,include_raw_content:false};const result=await transport.get(TAVILY_SEARCH_ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+credential.key},body:JSON.stringify(body)},signal,30000);return {code:0,data:{results:researchArray(result?.results).map(row=>({title:row?.title,url:row?.url,snippet:row?.content,content:row?.content,score:row?.score,published_date:row?.published_date}))},_provider:'tavily',_provider_query:body.query,_transport_mode:'direct'};};
+const tavilySearchRequest=async(transport,host,query,options,signal)=>{const credential=tavilyCredential(host);if(!credential.key)throw Object.assign(Error('No Tavily API key is configured.'),{code:'TAVILY_KEY_REQUIRED'});// Reserve-provider depth: advanced by default (richest results), with
+// auto_parameters off so Tavily keeps the explicit depth and cost stays
+// predictable at 2 credits per search.
+const body={query:anySearchConstrainedQuery(query,options),max_results:clampInt(options.max_results,1,10,10),search_depth:options.search_depth||'advanced',auto_parameters:false,include_answer:false,include_raw_content:false,...(options.time_range?{time_range:options.time_range}:{}),...(options.max_age_hours?{max_age_hours:options.max_age_hours}:{})};const result=await transport.get(TAVILY_SEARCH_ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+credential.key},body:JSON.stringify(body)},signal,30000);return {code:0,data:{results:researchArray(result?.results).map(row=>({title:row?.title,url:row?.url,snippet:row?.content,content:row?.content,score:row?.score,published_date:row?.published_date}))},_provider:'tavily',_provider_query:body.query,_transport_mode:'direct'};};
 
 const anySearchRequest=async(transport,host,operation,body,signal,timeout)=>{const credential=anySearchCredential(host),relay=anySearchRelay(host),viaRelay=!!relay,isCloudflareRelay=viaRelay&&/\.workers\.dev(?::|\/|$)/i.test(relay),transportMode=viaRelay?(isCloudflareRelay?'cloudflare_relay':'relay'):'direct',url=viaRelay?relay+(operation==='extract'?'/extract':'/search'):(operation==='extract'?ANYSEARCH_EXTRACT_ENDPOINT:ANYSEARCH_SEARCH_ENDPOINT),headers={'Content-Type':'application/json'};if(credential.key)headers[viaRelay?'X-AnySearch-Key':'Authorization']=viaRelay?credential.key:'Bearer '+credential.key;try{const result=await transport.get(url,{method:'POST',headers,body:JSON.stringify(body)},signal,timeout);return {result,transport_mode:transportMode};}catch(e){if(e&&typeof e==='object'){e.transport_mode=transportMode;e.transport_endpoint=operation==='extract'?'extract':'search';if(viaRelay&&e.error_class==='network'){e.code='ANYSEARCH_RELAY_UNAVAILABLE';e.message='AnySearch relay unavailable: '+redactProviderMessage(e.message||'Failed to fetch');}}throw e;}};
 

@@ -147,7 +147,7 @@ html.oc-studio #ramo-composer-v180{border-radius:22px!important;background:var(-
 #ramo-composer-v180 #ramo-command-input-v180{font-size:14.5px!important;resize:none!important;overflow-y:hidden;overflow-x:hidden!important;line-height:1.5!important;min-height:24px!important;max-height:140px!important}
 #ramo-composer-v180.oc-composer-idle #ramo-composer-send{background:transparent!important;border:1px solid var(--oc-rule,#3e4545)!important;color:var(--oc-muted,#a0a8a5)!important;box-shadow:none!important}
 #ramo-composer-v180.oc-composer-ready #ramo-composer-send{background:var(--oc-accent,#a0c4b0)!important;border:1px solid transparent!important;color:var(--oc-bg,#1f2123)!important}
-#ramo-composer-v180.oc-composer-idle .oc-thinking-quick,#ramo-composer-v180.oc-composer-ready .oc-thinking-quick{border:1px solid var(--oc-rule,#3e4545)!important;border-radius:10px!important;color:var(--oc-soft,#d1d7d9)!important;font:500 11px/1 "Segoe UI",system-ui,sans-serif!important;padding:0 9px!important;height:36px!important;background:transparent!important}
+#ramo-composer-v180.oc-composer-idle .oc-thinking-quick,#ramo-composer-v180.oc-composer-ready .oc-thinking-quick{border:0!important;border-radius:0!important;color:var(--oc-soft,#d1d7d9)!important;font:500 11px/1 "Segoe UI",system-ui,sans-serif!important;padding:0 9px!important;height:36px!important;background:transparent!important}
 
 /* Chips that float above the composer: what the agent may touch. */
 #ramo-composer-v180 .oc-scope-chips{position:absolute;left:0;right:0;bottom:calc(100% + 9px);display:flex;align-items:center;gap:7px;flex-wrap:wrap;pointer-events:none}
@@ -157,7 +157,7 @@ html.oc-studio #ramo-composer-v180{border-radius:22px!important;background:var(-
 #ramo-composer-v180 .oc-scope-chip svg{width:12px;height:12px;flex:none;color:var(--oc-muted,#a0a8a5)}
 #ramo-composer-v180 .oc-scope-chip.oc-scope-approval{color:#e8c98a!important;border-color:rgba(232,201,138,.35)!important}
 #ramo-composer-v180 .oc-scope-chip.oc-scope-approval svg{color:#e8c98a}
-#ramo-composer-v180.oc-has-scope .oc-attached-text{bottom:calc(100% + 44px)!important}
+#ramo-composer-v180.oc-has-scope .oc-attached-text{bottom:calc(100% + 28px)!important}
 #ramo-composer-v180.oc-has-scope .oc-image-attachments{bottom:calc(100% + 44px)!important}
 
 /* Attach images as a chip in the scope row, not a floating pill. */

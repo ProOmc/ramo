@@ -1,0 +1,57 @@
+.ramo-chat-welcome {
+  width: min(100% - 24px, 470px); min-height: min(400px, 64vh); display: flex;
+  flex-direction: column; align-items: center; justify-content: center;
+  text-align: center; margin: 0 auto; padding: 32px 0;
+}
+.ramo-chat-welcome h1 {
+  margin: 16px 0 20px; font: 400 clamp(29px, 5vw, 43px)/1.12 Georgia, serif;
+  letter-spacing: -.035em; color: var(--oc-text);
+}
+.ramo-chat-recent { width: min(100%, 350px); margin-top: 8px; text-align: left; }
+.ramo-chat-recent h2 { margin: 0 0 7px; font-size: 13px; font-weight: 600; color: var(--oc-muted); }
+.ramo-chat-recent button {
+  width: 100%; min-height: 44px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 2px; color: var(--oc-text); border: 0; border-top: 1px solid var(--oc-rule);
+  background: transparent; text-align: left; cursor: pointer; font: inherit; font-size: 14px;
+}
+.ramo-chat-recent button:hover { color: var(--oc-accent); }
+.ramo-chat-recent button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ramo-chat-recent small { color: var(--oc-muted); flex: none; }
+.ramo-chat-title { display: flex; align-items: center; min-width: 0; }
+.ramo-chat-title strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 15px; font-weight: 600; }
+#ramo-workspace-content-v180 .oc-chat-workspace-bar { align-items: center; justify-content: space-between; gap: 12px; }
+#ramo-workspace-content-v180 .ramo-reading { box-sizing: border-box; }
+#ramo-workspace-pane-v180 #ramo-workspace-content-v180 .ramo-w-chat.user {
+  width: fit-content; max-width: min(90%, 640px); margin-left: auto; border-radius: 16px !important;
+  background: color-mix(in srgb, var(--oc-accent) 12%, var(--oc-surface)) !important;
+}
+#ramo-workspace-pane-v180 #ramo-workspace-content-v180 .ramo-w-chat.assistant {
+  width: 100%; max-width: 680px; line-height: 1.65;
+}
+.ramo-answer-options { display: flex; align-items: start; gap: 14px; }
+.ramo-message-options > summary { padding: 5px 0; color: var(--oc-muted); font-size: 12px; cursor: pointer; }
+.ramo-message-options[open] { max-width: 100%; }
+#ramo-composer-v180 .oc-model-compact-context { display: flex; flex-wrap: wrap; }
+#ramo-composer-v180 .oc-model-compact-context summary { cursor: pointer; }
+#ramo-composer-v180 .oc-model-compact-context p {
+  max-width: min(300px, 65vw); margin: 6px 0; white-space: normal; overflow-wrap: anywhere;
+}
+#ramo-workspace-pane-v180 .ramo-jobs, #ramo-workspace-pane-v180 .agent-screen {
+  box-sizing: border-box; padding: 20px clamp(14px, 3vw, 30px); min-height: 0;
+}
+#ramo-workspace-pane-v180 .oc-page-title { font: 400 34px/1.15 Georgia, serif; letter-spacing: -.03em; }
+@media(max-width:600px) {
+  #ramo-workspace-content-v180 .oc-chat-workspace-bar { padding-left: 50px; }
+  .ramo-chat-welcome { min-height: min(290px, 48vh); }
+}
+
+.oc-process { border: 0; border-radius: 0; background: transparent; margin: 4px 0; }
+.oc-process-head { width: fit-content; max-width: 100%; min-height: 32px; padding: 4px 6px; border-radius: 4px; color: var(--oc-muted); }
+.oc-process.done .oc-process-status { color: var(--oc-muted); }
+.oc-process-body { border-top: 0; border-left: 1px solid var(--oc-rule); margin-left: 7px; padding: 0 0 4px 12px; }
+
+#ramo-stage-overlay-v180 #ramo-composer-v180 .oc-chat-settings-button { width: 36px; justify-content: center; padding: 0; }
+#ramo-stage-overlay-v180 #ramo-composer-v180 .oc-chat-settings-button svg { display: block; width: 20px; height: 20px; }
+.oc-chat-workspace-options { margin: 4px 8px 6px; border-bottom: 1px solid var(--oc-rule); }
+.oc-chat-workspace-options > summary { padding: 9px 0; cursor: pointer; color: var(--oc-text); font-size: 12px; overflow-wrap: anywhere; }
+.oc-chat-workspace-options .oc-workspace-panel { position: static; width: auto; max-height: 165px; border: 0; border-radius: 0; background: transparent; box-shadow: none; }

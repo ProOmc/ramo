@@ -122,7 +122,7 @@ export function memoryCapabilities(options: MemoryCapabilityOptions): Capability
 		name: "memory_recall",
 		label: "Recall memory",
 		description:
-			"Search the user's memory files (the always-loaded MEMORY.md plus daily notes and saved topics) for a question. Returns matching lines as prose.",
+			"Search the user's memory files (the always-loaded MEMORY.md plus daily notes and saved topics) for a question. Returns matching lines as prose. Use this FIRST when the user asks what you remember or a fact about them — before session_search or document_search.",
 		parameters: {
 			type: "object",
 			properties: {
@@ -150,7 +150,7 @@ export function memoryCapabilities(options: MemoryCapabilityOptions): Capability
 		name: "memory_save",
 		label: "Save to memory",
 		description:
-			"Record one thing the user asked you to remember. Appends to today's daily note; the nightly consolidation promotes durable items into MEMORY.md. Never records secrets — name them instead.",
+			"Record one thing the user asked you to remember, long-term across ALL chats. Appends to today's daily note; the nightly consolidation promotes durable items into MEMORY.md. Call exactly once per fact. Use chat_note_save instead only for notes scoped to this conversation. Never records secrets — name them instead.",
 		parameters: {
 			type: "object",
 			properties: {

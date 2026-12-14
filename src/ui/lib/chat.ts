@@ -8,12 +8,26 @@ export interface ChatMessage {
   user?: string;
   assistant?: string;
   at?: string | number;
-  attempt?: { id?: string; status?: string };
+  attempt?: ChatAttempt;
   editedAt?: number;
   attachments?: Array<{ kind?: string; name?: string; images?: unknown[] }>;
+  /** Tool results recorded for this turn; part of the model context too. */
+  toolResults?: unknown[];
+  /** Artifact cards attached to this message (persisted with the conversation). */
+  files?: Array<{ path: string; at?: number }>;
   activity?: unknown;
   index?: number;
   status?: string;
+}
+/** The persisted in-flight attempt of a chat (survives chat switches and restarts). */
+export interface ChatAttempt {
+  id?: string;
+  activity?: unknown;
+  status?: string;
+  user?: string;
+  partial?: string;
+  at?: number;
+  error?: string;
 }
 export interface ChatRecord {
   id: string;
@@ -23,7 +37,7 @@ export interface ChatRecord {
   pinned?: boolean;
   archived?: boolean;
   pi?: { cwd?: string; mode?: 'assistant' | 'project'; pinned?: boolean; [key: string]: unknown };
-  attempt?: { id?: string; activity?: unknown; status?: string };
+  attempt?: ChatAttempt;
   messages: ChatMessage[];
   tasks?: unknown[];
   branches?: unknown[];
@@ -53,7 +67,7 @@ export interface LegacyChatApi {
     controller?: AbortController;
     chatId?: string;
   } | null;
-  pendingDocument?: { kind?: string; images?: unknown[]; name?: string; content?: string } | null;
+  pendingDocument?: { kind?: string; images?: unknown[]; videos?: Array<{ data: string; mimeType: string; name: string }>; name?: string; content?: string } | null;
   clearContext?: () => void;
   liveThinking?: boolean;
   setLiveThinking?: (value: boolean) => Promise<unknown>;

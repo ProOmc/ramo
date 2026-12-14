@@ -29,6 +29,14 @@ export interface ImageBlock {
 	name?: string;
 }
 
+export interface VideoBlock {
+	type: "video";
+	/** Base64 encoded video bytes. Never a remote URL. */
+	data: string;
+	mimeType: string;
+	name?: string;
+}
+
 export interface ThinkingBlock {
 	type: "thinking";
 	thinking: string;
@@ -46,7 +54,7 @@ export interface ToolCallBlock {
 }
 
 export type AssistantBlock = TextBlock | ThinkingBlock | ToolCallBlock;
-export type UserBlock = TextBlock | ImageBlock;
+export type UserBlock = TextBlock | ImageBlock | VideoBlock;
 export type ResultBlock = TextBlock | ImageBlock;
 
 export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "aborted";
@@ -126,7 +134,14 @@ export interface ToolResultMessage {
 	durationMs?: number;
 }
 
-export type TranscriptMessage = SystemMessage | UserMessage | AssistantMessage | ToolResultMessage;
+export type TranscriptMessage = (SystemMessage | UserMessage | AssistantMessage | ToolResultMessage) & {
+	/**
+	 * Harness-only control message: it reaches the model in this request's
+	 * context but is never emitted, persisted to the session, or shown in the
+	 * transcript (for example the loop-guard "stop calling tools" note).
+	 */
+	internal?: boolean;
+};
 
 /** The message role names used on the wire with the OpenAI-compatible gateway. */
 export type WireRole = "system" | "user" | "assistant" | "tool";
@@ -144,7 +159,7 @@ export interface ToolReference {
 }
 
 /** Reasoning level requested for a response. */
-export type ThinkingLevel = "off" | "low" | "medium" | "high";
+export type ThinkingLevel = "off" | "on";
 
 /** How a batch of capability calls from one assistant message is executed. */
 export type CapabilityExecutionMode = "sequential" | "parallel";
@@ -219,6 +234,8 @@ export type KernelEvent =
 	| { type: "message_start"; message: TranscriptMessage }
 	| { type: "message_update"; message: TranscriptMessage; responseEvent: ResponseEvent }
 	| { type: "message_end"; message: TranscriptMessage }
+	/** A short model-written receipt/ack (turn-start or mid-turn steer), emitted after its message_end so hosts can forward it immediately (e.g. Discord). */
+	| { type: "receipt"; message: AssistantMessage }
 	| { type: "capability_start"; toolCallId: string; toolName: string; args: JsonObject }
 	| {
 			type: "capability_update";
@@ -327,6 +344,13 @@ export interface LoopConfig {
 	 * checkpoint, not to act.
 	 */
 	purpose?: "turn" | "summary";
+	/**
+	 * "Respond, work, respond": mid-turn steering gets a short model-written
+	 * ack with a progress snapshot (no fixed wording; the model answers in
+	 * its own words). There is no turn-start receipt template: the model may
+	 * acknowledge briefly in its own voice or simply start working.
+	 */
+	receipts?: boolean;
 	convertToLlm: (messages: TranscriptMessage[]) => WireMessage[];
 	/**
 	 * The capabilities the model may call.
@@ -377,7 +401,8 @@ export interface WireMessage {
 
 export type WireContentPart =
 	| { type: "text"; text: string }
-	| { type: "image_url"; image_url: { url: string } };
+	| { type: "image_url"; image_url: { url: string } }
+	| { type: "video_url"; video_url: { url: string } };
 
 export interface WireToolCall {
 	id: string;

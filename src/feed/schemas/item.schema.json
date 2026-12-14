@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ramo.local/feed/item.schema.json",
+  "title": "Feed item (one line of items.jsonl)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["post_id", "url", "date", "claim", "verdict", "source_url", "application", "importance", "action", "topic"],
+  "properties": {
+    "post_id": { "type": "string", "minLength": 1 },
+    "url": { "type": "string", "format": "uri", "pattern": "^https?://" },
+    "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+    "claim": { "type": "string", "minLength": 1, "description": "What is asserted." },
+    "verdict": { "enum": ["confirmed", "partly_true", "hype", "false", "unverifiable"] },
+    "source_url": {
+      "type": ["string", "null"],
+      "format": "uri",
+      "description": "Primary source, or null when unverifiable."
+    },
+    "application": { "type": "string", "minLength": 1, "description": "What it means for the owner." },
+    "importance": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "action": { "enum": ["none", "try", "download", "decide"] },
+    "topic": { "type": "string", "minLength": 1, "description": "e.g. watch: local models" },
+    "category": { "type": "string", "minLength": 1, "description": "Topic taxonomy id (optional; classifier fills it when the analyst omits it)." },
+    "model_family": { "type": "string", "minLength": 1, "description": "Model family when the item is about a model (optional)." }
+  },
+  "allOf": [
+    {
+      "if": { "required": ["verdict"], "properties": { "verdict": { "not": { "const": "unverifiable" } } } },
+      "then": { "required": ["source_url"], "properties": { "source_url": { "type": "string" } } }
+    }
+  ]
+}

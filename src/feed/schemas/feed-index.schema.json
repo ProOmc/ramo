@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ramo.local/feed/feed-index.schema.json",
+  "title": "Feed index (feed-index.json, generated from items.jsonl)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["generated_at", "items"],
+  "properties": {
+    "generated_at": {
+      "type": ["string", "null"],
+      "format": "date-time",
+      "description": "Null until the first report generates the index."
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "allOf": [
+          { "$ref": "item.schema.json" },
+          {
+            "type": "object",
+            "required": ["rank"],
+            "properties": { "rank": { "type": "integer", "minimum": 1 } }
+          }
+        ]
+      }
+    }
+  }
+}

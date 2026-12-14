@@ -133,7 +133,7 @@ class LocalSpeech {
           const lines=buffer.split(/\r?\n/);buffer=lines.pop()||'';
           if(buffer.length>131072){actualError=Error('Speech worker output too large');child.kill();return;}
           for(const line of lines){
-            let packet;try{packet=JSON.parse(line)}catch{return;}
+            let packet;try{packet=JSON.parse(line)}catch{continue;}
             if(packet.type==='status')this._emit('status',{message:String(packet.message||'')});
             if(packet.type==='ready'){this.phase='listening';this._emit('ready',{message:'Listening'});}
             if(packet.type==='partial'){
@@ -170,12 +170,21 @@ class LocalSpeech {
   }
   stop(){
     this.stopRequested=true;
+    // Grace kill: if a worker ignores `stop`, kill it after 5s so the
+    // pending session settles (via close) instead of wedging `busy` forever.
+    const graceKill=(child)=>{
+      if(!child)return;
+      const timer=setTimeout(()=>{try{if(child.exitCode===null&&!child.killed)child.kill();}catch(_){}} ,5000);
+      timer.unref?.();
+    };
     if(this.child && !this.child.killed){
       try{this.child.stdin.write('stop\n');}catch(_){}
       // Do not terminate immediately; allow the worker to flush final text.
+      graceKill(this.child);
     }
     if(this.hotChild && !this.hotChild.killed){
       try{this.hotChild.stdin.write('stop\n');}catch(_){}
+      graceKill(this.hotChild);
     }
     return true;
   }
@@ -228,9 +237,10 @@ class LocalSpeech {
     let buffer='';
     child.stdout.on('data',chunk=>{
       buffer+=String(chunk);
+      if(buffer.length>262144)buffer=buffer.slice(-262144);
       const lines=buffer.split(/\r?\n/);buffer=lines.pop()||'';
       for(const line of lines){
-        let packet;try{packet=JSON.parse(line)}catch{return;}
+        let packet;try{packet=JSON.parse(line)}catch{continue;}
         this._hotRoute(packet);
       }
     });
@@ -258,7 +268,13 @@ class LocalSpeech {
           if(this.hotReady||!this.hotChild||Date.now()-started>180000){clearInterval(timer);resolve();}
         },150);
       });
-      if(!this.hotReady)throw Error('Local speech worker did not warm up');
+      if(!this.hotReady){
+        // Kill the half-started worker: leaving it loading while the
+        // fallback spawns a second model process wastes the card.
+        try{this.hotChild?.kill();}catch(_){}
+        this.hotChild=null;
+        throw Error('Local speech worker did not warm up');
+      }
       return true;
     })().finally(()=>{this.hotPromise=null});
     return this.hotPromise;

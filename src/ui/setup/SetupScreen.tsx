@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { refreshApiRegistry } from '../lib/models';
+import { ConnectionsSettings } from '../pages/ConnectionsSettings';
 import appMode from '../../config/app-mode.json';
 
 interface OllamaModel { name: string; parameters?: string; size?: number }
@@ -77,7 +78,7 @@ function ProviderKeyFields({ onNotice, onChanged }: { onNotice: (text: string) =
   const status = (id: string) => rows.find((row) => row.provider === id);
   const save = async (id: string, name: string) => {
     const value = String(values[id] || '').trim(); if (!value) { onNotice(`Paste your ${name} key first.`); return; }
-    try { await window.ramoDesktop.apiProviders.knownSave(id, value); setValues((old) => ({ ...old, [id]: '' })); await refresh(); onChanged(); onNotice(`${name} key saved with encrypted local storage.`); }
+    try { await window.ramoDesktop.apiProviders.knownSave(id, value); setValues((old) => ({ ...old, [id]: '' })); await refresh(); onChanged(); onNotice(`${name} key saved in the local app-data folder.`); }
     catch (error) { onNotice(error instanceof Error ? error.message : String(error)); }
   };
   const clear = async (id: string, name: string) => { try { await window.ramoDesktop.apiProviders.knownClear(id); await refresh(); onChanged(); onNotice(`${name} key removed.`); } catch (error) { onNotice(error instanceof Error ? error.message : String(error)); } };
@@ -130,9 +131,12 @@ export function SetupScreen({ onComplete, embedded = false }: { onComplete?: () 
     finally { setLoading(false); }
   }, []);
   useEffect(() => { void refresh(); }, [refresh]);
-  const modelNames = useMemo(() => inventory.models?.map((model) => model.name) || [], [inventory]);
+  const pinnedLocal = useMemo(() => (['fast', 'smart', 'superSmart'] as const)
+    .map((tier) => String(setup.tiers[tier] || '').trim())
+    .filter((name) => name && !name.startsWith('api:')), [setup.tiers]);
+  const modelNames = useMemo(() => [...new Set([...(inventory.models?.map((model) => model.name) || []), ...pinnedLocal])], [inventory, pinnedLocal]);
   const candidates = useMemo(() => [...modelNames.map((name) => ({ value: name, label: name, cloud: false })), ...apiProfiles.map((profile) => ({ value: 'api:' + profile.id, label: `${profile.name || profile.label} · ${profile.providerModel}`, cloud: true }))], [modelNames, apiProfiles]);
-  const canFinish = candidates.length > 0 && (!modelNames.length || inventory.online);
+  const canFinish = candidates.length > 0 && (!inventory.models?.length || inventory.online || pinnedLocal.length > 0);
   const startOllama = async () => { setNotice('Starting Ollama without loading a model…'); try { await setupBridge().startOllama(); await refresh(); } catch (error) { setNotice(error instanceof Error ? error.message : String(error)); } };
   const finish = async () => {
     if (!canFinish) { setNotice('Connect Ollama with at least one installed model, or add a cloud model above.'); return; }
@@ -159,6 +163,7 @@ export function SetupScreen({ onComplete, embedded = false }: { onComplete?: () 
       {apiProfiles.length > 0 && <p className="oc-page-subtitle">{apiProfiles.length} cloud model profile{apiProfiles.length === 1 ? '' : 's'} available for tier assignment.</p>}
     </section>
     <section className="oc-setup-section"><h2>3. Search keys (optional)</h2><SearchKeyFields onNotice={setNotice} /></section>
+    <section className="oc-setup-section"><h2>4. Optional connections (phone, Discord, email)</h2><p>All optional, and all changeable later in Settings → Connections. Each card has a step-by-step guide — nothing here needs a terminal or file editing.</p><ConnectionsSettings /></section>
     <div className="oc-setup-footer"><p role="status">{notice || (loading ? 'Checking setup…' : 'Keys remain local and masked. They are never added to chats or exports.')}</p><button type="button" className="oc-shell-button primary" disabled={loading || !canFinish} onClick={() => void finish()}>Finish setup</button></div>
   </section>;
 }

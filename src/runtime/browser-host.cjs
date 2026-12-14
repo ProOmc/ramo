@@ -17,7 +17,7 @@
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
-const TOOLS = Object.freeze(['navigate', 'snapshot', 'click', 'type', 'read', 'screenshot', 'wait']);
+const TOOLS = Object.freeze(['navigate', 'snapshot', 'click', 'type', 'read', 'screenshot', 'wait', 'links', 'scroll']);
 const DENIED_PERMISSIONS = Object.freeze(['openExternal', 'notifications', 'display-capture', 'media']);
 const DEFAULT_BROWSER_URL = 'https://www.google.com';
 
@@ -55,13 +55,99 @@ function cssId(value) {
   return String(value).replace(/[^A-Za-z0-9_-]/g, ch => '\\' + ch);
 }
 
-/** Restrict every navigation to http(s). Everything else is refused in code. */
+/** Allow web pages and local artifacts; every other scheme is refused in code. */
 function safeUrl(raw) {
   const value = String(raw || '').trim();
   let url;
-  try { url = new URL(value); } catch { fail('A full http(s) URL is required'); }
-  if (!['http:', 'https:'].includes(url.protocol)) fail('Only http and https URLs are allowed');
+  try { url = new URL(value); } catch { fail('A full http(s) or file URL is required'); }
+  if (!['http:', 'https:', 'file:'].includes(url.protocol)) fail('Only http, https and file URLs are allowed');
   return url.toString();
+}
+
+/**
+ * The DOM backend id for an accessibility node. AX `nodeId` is a string in
+ * the AX id space — DOM commands reject it ("int32 expected") and even
+ * numeric coercion finds no DOM node there. `backendDOMNodeId` is the id
+ * every DOM.* command accepts (as the `backendNodeId` parameter).
+ */
+function backendIdForAxNode(node) {
+  if (typeof node?.backendDOMNodeId === 'number') return node.backendDOMNodeId;
+  const numeric = Number(node?.nodeId);
+  return Number.isInteger(numeric) && numeric > 0 ? numeric : null;
+}
+
+/**
+ * CDP addressing params for a stored ref target: backend ids address their
+ * node directly; CSS-selector targets (reader extraction) return null here
+ * and are resolved through DOM.querySelector by the caller.
+ */
+function refTargetParams(target) {
+  if (typeof target === 'number' && Number.isFinite(target)) return { backendNodeId: target };
+  if (typeof target === 'string' && /^\d+$/.test(target.trim())) return { backendNodeId: Number(target.trim()) };
+  return null;
+}
+
+/**
+ * Compact accessibility outline with inline refs, plus the ref map it minted.
+ * Eligible controls always get a line and an `eN` ref (name-less ones read
+ * `(no name)` — icon buttons must not vanish); other named roles render
+ * ref-less. Refs map to backendDOMNodeId (see backendIdForAxNode) and name
+ * keys alias the first match, mirroring the web host snapshot format.
+ */
+const AX_REF_ROLES = new Set(['button', 'link', 'textbox', 'combobox', 'checkbox', 'radio', 'heading']);
+/** First descendant static text of a nameless container (listitem/article). */
+function axSubtreeText(node, byId, cap = 120) {
+  let out = '';
+  const seen = new Set();
+  const stack = [...(node.childIds || [])];
+  while (stack.length && out.length < cap) {
+    const id = stack.shift();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const child = byId.get(id);
+    if (!child) continue;
+    const childRole = child.role && child.role.value;
+    if (childRole === 'StaticText' || childRole === 'Text') out += ` ${String((child.name && child.name.value) || '')}`;
+    else if (child.childIds) stack.push(...child.childIds);
+  }
+  return out.replace(/\s+/g, ' ').trim().slice(0, cap);
+}
+function buildAxSnapshot(tree, limit = 400) {
+  const refs = new Map();
+  const out = [];
+  let index = 0;
+  const byId = new Map((tree.nodes || []).map((node) => [String(node.nodeId), node]));
+  for (const node of tree.nodes || []) {
+    if (node.ignored) continue;
+    const role = node.role && node.role.value;
+    if (!role || role === 'generic' || role === 'none') continue;
+    if (['StaticText', 'Text', 'InlineTextBox', 'image'].includes(role)) continue;
+    const name = String((node.name && node.name.value) || '').trim();
+    if (AX_REF_ROLES.has(role)) {
+      const key = `e${++index}`;
+      const stored = backendIdForAxNode(node) ?? node.nodeId;
+      refs.set(key, stored);
+      if (name) {
+        const nameKey = name.slice(0, 80);
+        if (!refs.has(nameKey)) refs.set(nameKey, stored);
+      }
+      const state = (node.properties || []).filter((prop) => prop.name === 'disabled' || prop.name === 'checked').filter((prop) => prop.value && prop.value.value === true).map((prop) => prop.name);
+      out.push(`${role}: ${name ? name.slice(0, 200) : '(no name)'} [${key}]${state.length ? ` (${state.join(', ')})` : ''}`);
+    } else {
+      const text = name || ((role === 'listitem' || role === 'article') ? axSubtreeText(node, byId) : '');
+      if (!text) continue;
+      out.push(`${role}: ${text.slice(0, 200)}`);
+    }
+    if (out.length >= limit) break;
+  }
+  return { outline: out.join('\n') || '(no accessible controls found)', refs };
+}
+
+/** Bare hostnames ("example.com", "localhost:3000") get an https:// scheme; anything already schemed passes through for safeUrl to judge. */
+function normalizeNavigateUrl(raw) {
+  const value = String(raw || '').trim();
+  if (!value || value === 'about:blank') return value;
+  return /:\/\//.test(value) ? value : `https://${value}`;
 }
 
 function createBrowserHost({ app, userDataDir }) {
@@ -100,7 +186,7 @@ function createBrowserHost({ app, userDataDir }) {
     callback(!DENIED_PERMISSIONS.includes(permission));
   });
   isolated.setPermissionCheckHandler((_wc, permission) => !DENIED_PERMISSIONS.includes(permission));
-  // Explicit http(s) allowlist for this webContents only.
+  // Explicit http(s)/local-file allowlist for this webContents only.
   contents.on('will-navigate', (event, url) => {
     try { safeUrl(url); } catch { event.preventDefault(); }
   });
@@ -119,6 +205,11 @@ function createBrowserHost({ app, userDataDir }) {
   let controlMode = 'agent';
   let paneVisible = false;
   let lastTool = '';
+  // Takeover bookkeeping: the owner’s direct input (mouse/keys) lands in the same
+  // webContents the agent drives. The agent is told about it once it resumes.
+  let lastUserInputAt = 0;
+  let lastAgentActionAt = 0;
+  let pendingUserNote = '';
   const stateListeners = new Set();
   function cdp(method, params = {}) {
     if (!attached) fail('Browser debugger is not attached');
@@ -139,61 +230,50 @@ function createBrowserHost({ app, userDataDir }) {
     return node;
   }
   async function nodeForRef(ref) {
-    const selector = refs.get(String(ref));
-    if (!selector) fail('Unknown ref: ' + String(ref));
+    const target = refs.get(String(ref));
+    if (target === undefined || target === null) fail('Unknown ref: ' + String(ref));
+    // Backend-id targets are minted by buildRefs (index-based refs for
+    // elements without ids) and address their node directly; CSS-selector
+    // targets come from the reader extraction path.
+    const backendParams = refTargetParams(target);
+    if (backendParams) {
+      try { await cdp('DOM.describeNode', backendParams); } catch { fail('Element no longer present: ' + String(ref)); }
+      return backendParams;
+    }
+    const selector = target;
     const { nodeId } = await cdp('DOM.querySelector', { nodeId: (await documentNode()).nodeId, selector });
     if (!nodeId) fail('Element no longer present: ' + String(ref));
-    return nodeId;
+    return { nodeId };
   }
-  function compactAx(tree, limit = 400) {
-    const out = [];
-    for (const node of tree.nodes || []) {
-      if (node.ignored) continue;
-      const role = node.role && node.role.value;
-      const name = node.name && String(node.name.value || '').trim();
-      if (!role || !name || role === 'generic' || role === 'none') continue;
-      if (['StaticText', 'Text', 'InlineTextBox', 'image'].includes(role)) continue;
-      out.push(`${role}: ${name.slice(0, 200)}`);
-      if (out.length >= limit) break;
-    }
-    return out.join('\n') || '(no accessible controls found)';
-  }
-  function buildRefs(tree) {
-    refs = new Map();
-    let index = 0;
-    for (const node of tree.nodes || []) {
-      if (node.ignored) continue;
-      const role = node.role && node.role.value;
-      if (!['button', 'link', 'textbox', 'combobox', 'checkbox', 'radio', 'heading'].includes(role)) continue;
-      const name = node.name && String(node.name.value || '').trim();
-      const selector = node.properties ? node.properties.find(p => p.name === 'id') : null;
-      const attr = selector && selector.value && selector.value.value ? String(selector.value.value) : '';
-      const key = `e${++index}`;
-      // Only elements with a stable id receive an actionable ref. A typed
-      // click never guesses at an index-based selector in someone else's DOM.
-      if (attr) {
-        refs.set(key, `#${cssId(attr)}`);
-        if (name) refs.set(name.slice(0, 80), `#${cssId(attr)}`);
-      }
-    }
-  }
+  // Snapshots are built by the module-level buildAxSnapshot.
   async function bodyText() {
-    const node = await documentNode();
-    const { result } = await cdp('Runtime.callFunctionOn', {
-      objectId: (await cdp('DOM.resolveNode', { nodeId: node.nodeId })).object.objectId,
-      functionDeclaration: 'function(){return document.body ? document.body.innerText.slice(0,200000) : "";}',
+    // Direct evaluation, not DOM.getDocument(depth:-1) + resolveNode: on
+    // X-sized DOMs the full-tree fetch costs seconds per call and the
+    // collector polls reads every round. innerText via evaluate is the
+    // same string at a fraction of the cost.
+    const { result } = await cdp('Runtime.evaluate', {
+      expression: 'document.body ? document.body.innerText.slice(0,200000) : ""',
       returnByValue: true,
     });
     return String(result.value || '');
   }
   async function waitFor(condition, timeoutMs) {
     const deadline = Date.now() + Math.min(Number(timeoutMs) || 10000, 60000);
+    const wanted = String(condition.text || '');
     while (Date.now() < deadline) {
       const url = contents.getURL();
-      const text = await bodyText().catch(() => '');
-      if (String(condition.text || '') && text.includes(String(condition.text))) return { ok: true, url };
       if (condition.url && url.includes(String(condition.url))) return { ok: true, url };
       if (!Object.keys(condition).length && !contents.isLoading()) return { ok: true, url };
+      if (wanted) {
+        // Cheap textContent probe instead of a full innerText fetch per poll.
+        try {
+          const { result } = await cdp('Runtime.evaluate', {
+            expression: `document.body ? document.body.textContent.includes(${JSON.stringify(wanted)}) : false`,
+            returnByValue: true,
+          });
+          if (result.value === true) return { ok: true, url };
+        } catch { /* keep polling until the deadline */ }
+      }
       await new Promise(r => setTimeout(r, 250));
     }
     return { ok: false, url: contents.getURL() };
@@ -250,8 +330,10 @@ function createBrowserHost({ app, userDataDir }) {
         const controls = [];
         document.querySelectorAll('a[href],button,input,select,textarea,[role="button"],[role="link"],[role="textbox"]').forEach((el) => {
           if (hidden(el)) return;
-          const name = clean(el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || '');
+          const fieldValue = el.tagName === 'INPUT' && el.type === 'password' ? '' : (el.value || '');
+          const name = clean(el.getAttribute('aria-label') || el.innerText || fieldValue || el.getAttribute('placeholder') || '');
           if (!name) return;
+          if (controls.length >= 1000) return;
           controls.push({ kind: 'control', role: clean(el.getAttribute('role') || el.tagName).toLowerCase(), text: name.slice(0, 300), domPath: cssPath(el), selector: el.id ? '#' + el.id : '' });
         });
         return { units, controls };
@@ -268,7 +350,8 @@ function createBrowserHost({ app, userDataDir }) {
       const ref = 'e' + (index + 1);
       item.ref = ref;
       refs.set(ref, item.selector);
-      refs.set(item.text.slice(0, 80), item.selector);
+      const nameKey = item.text.slice(0, 80);
+      if (!refs.has(nameKey)) refs.set(nameKey, item.selector);
     });
     return {
       ok: true,
@@ -301,13 +384,24 @@ function createBrowserHost({ app, userDataDir }) {
   for (const event of ['did-start-loading', 'did-finish-load', 'did-navigate', 'page-title-updated']) {
     contents.on(event, () => emitState());
   }
+  // Persisted per-host zoom (e.g. Ctrl++ during an earlier takeover) reapplies
+  // on navigation and makes pages render oversized/cropped in the pane.
+  // The pane always presents at zoom 1, whatever the page stored before.
+  contents.on('did-finish-load', () => { try { contents.setZoomFactor(1); } catch { /* best-effort */ } });
+  // One browser, two users: any real input into the view (the owner clicking,
+  // typing or scrolling himself) is recorded. It is not an agent action.
+  contents.on('before-input-event', () => { lastUserInputAt = Date.now(); });
   function viewRect(bounds) {
     const value = bounds && typeof bounds === 'object' ? bounds : {};
+    const size = (raw, fallback) => {
+      const number = Number(raw);
+      return Math.max(1, Math.round(Number.isFinite(number) && number > 0 ? number : fallback));
+    };
     const rect = {
       x: Math.max(0, Math.round(Number(value.x) || 0)),
       y: Math.max(0, Math.round(Number(value.y) || 0)),
-      width: Math.max(320, Math.round(Number(value.width) || 720)),
-      height: Math.max(240, Math.round(Number(value.height) || 560)),
+      width: size(value.width, 720),
+      height: size(value.height, 560),
     };
     lastRequestedBounds = rect;
     boundsLog.push({ at: Date.now(), ...rect });
@@ -332,11 +426,17 @@ function createBrowserHost({ app, userDataDir }) {
     if (viewMounted && parent && !parent.isDestroyed()) parent.removeBrowserView(view);
     viewMounted = false;
   }
-  function showPane(bounds, parentWindow) {
+  function showPane(bounds, parentWindow, options = {}) {
+    // A leftover per-host zoom (e.g. Ctrl++ while taking control earlier)
+    // makes the page render oversized and center-cropped in the pane.
+    // The pane always presents at zoom 1; the page's own layout then fits
+    // the pane bounds exactly, like a normal browser tab surface.
+    try { contents.setZoomFactor(1); } catch { /* best-effort */ }
     // First reveal loads the default page here in the host, before any caller's
     // subsequent navigate IPC. Doing this in the renderer would race with an
-    // agent or harness navigate and could overwrite it with the default.
-    if (!defaultLoaded && (!contents.getURL() || contents.getURL() === 'about:blank')) {
+    // agent or harness navigate and could overwrite it with the default. Never
+    // load it while a navigation is already in flight.
+    if (!options.skipDefaultLoad && !defaultLoaded && !contents.isLoading() && (!contents.getURL() || contents.getURL() === 'about:blank')) {
       defaultLoaded = true;
       try { void contents.loadURL(DEFAULT_BROWSER_URL); } catch { /* next open can retry */ }
     }
@@ -353,13 +453,23 @@ function createBrowserHost({ app, userDataDir }) {
   }
   function setPaneBounds(bounds) {
     if (!paneVisible || !bounds) return paneState();
-    if (parent && viewMounted) view.setBounds(viewRect(bounds));
+    // The renderer sends visible:false when the pane's rectangle is scrolled
+    // out of view. The native view cannot be clipped by the scrolling DOM, so
+    // it hides instead of being pinned to the top of the screen.
+    if (bounds.visible === false) { unmountView(); return paneState(); }
+    if (parent && !parent.isDestroyed()) mountView(parent, viewRect(bounds));
     return paneState();
   }
   function setControlMode(mode) {
     controlMode = mode === 'user' ? 'user' : 'agent';
     if (controlMode === 'user' && viewMounted) {
       try { contents.focus(); } catch { /* focus is best-effort */ }
+    }
+    if (controlMode === 'agent' && lastUserInputAt > lastAgentActionAt) {
+      // the owner touched the page while he had control: old refs may be stale and
+      // the agent gets one explicit note on its next tool result.
+      refs = new Map();
+      pendingUserNote = 'the owner used the browser while he had control; the page may have changed. Take a fresh snapshot before relying on earlier refs.';
     }
     emitState();
     return paneState();
@@ -380,33 +490,66 @@ function createBrowserHost({ app, userDataDir }) {
     // The debugger target only exists once a document is loaded. Attaching on
     // about:blank makes CDP enable commands hang on this Electron build.
     if (tool === 'navigate') {
-      const url = safeUrl(args.url);
+      const url = safeUrl(normalizeNavigateUrl(args.url));
+      refs = new Map();
       await contents.loadURL(url);
-      return { ok: true, url };
+      // Report the FINAL url (after redirects), not the requested one, so
+      // the capability layer's domain policy sees where the page landed.
+      return { ok: true, url: contents.getURL() };
     }
     await ensureAttached();
     if (tool === 'snapshot') {
       const response = await cdp('Accessibility.getFullAXTree');
       // Chromium variants return either {tree:{nodes}} or {nodes} directly.
       const tree = response.tree || { nodes: response.nodes || [] };
-      buildRefs(tree);
-      return { ok: true, url: contents.getURL(), title: contents.getTitle(), outline: compactAx(tree, Number(args.limit) || 400) };
+      const snap = buildAxSnapshot(tree, Number(args.limit) || 400);
+      refs = snap.refs;
+      return { ok: true, url: contents.getURL(), title: contents.getTitle(), outline: snap.outline };
     }
     if (tool === 'read') {
       return { ok: true, url: contents.getURL(), title: contents.getTitle(), text: await bodyText() };
     }
+    // Read-only link harvest for the feed collector: status URLs live in
+    // hrefs, which innerText/snapshot never carry. Runtime.evaluate on the
+    // page context — no full-DOM fetch, cheap enough to poll.
+    if (tool === 'links') {
+      const { result } = await cdp('Runtime.evaluate', {
+        expression: '[...document.querySelectorAll(\'a[href*="/status/"]\')].slice(0,1000).map(a=>({href:a.href,text:String(a.textContent||a.getAttribute("aria-label")||"").replace(/\\s+/g," ").trim().slice(0,300),articleText:String(a.closest(\'article\')?.innerText||"").replace(/\\s+/g," ").trim().slice(0,600)}))',
+        returnByValue: true,
+      });
+      return { ok: true, url: contents.getURL(), links: Array.isArray(result.value) ? result.value : [] };
+    }
+    if (tool === 'scroll') {
+      const dy = Math.round(Number(args.dy) || 0);
+      // Real wheel events, not scrollBy: X's virtualized timeline loads on
+      // wheel interaction (the owner scrolling manually rendered posts live
+      // while scripted scrollBy produced none). Fall back to scrollBy on
+      // the window + primary column if the wheel dispatch fails.
+      try {
+        const bounds = view.getBounds();
+        await cdp('Input.dispatchMouseEvent', { type: 'mouseWheel', x: Math.round(bounds.width / 2), y: Math.round(bounds.height / 2), deltaX: 0, deltaY: dy });
+      } catch { /* fall through to scrollBy */ }
+      const { result } = await cdp('Runtime.evaluate', {
+        expression: `(() => { const col = document.querySelector('[data-testid="primaryColumn"]'); if (col) col.scrollBy(0, ${dy}); window.scrollBy(0, ${dy}); return window.scrollY; })()`,
+        returnByValue: true,
+      });
+      return { ok: true, url: contents.getURL(), y: result.value };
+    }
     if (tool === 'click') {
-      const nodeId = await nodeForRef(args.ref);
-      await cdp('DOM.scrollIntoViewIfNeeded', { nodeId });
-      const { object } = await cdp('DOM.resolveNode', { nodeId });
+      const nodeParams = await nodeForRef(args.ref);
+      const beforeUrl = contents.getURL();
+      await cdp('DOM.scrollIntoViewIfNeeded', nodeParams);
+      const { object } = await cdp('DOM.resolveNode', nodeParams);
       await cdp('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: 'function(){this.click();}' });
-      return { ok: true, ref: String(args.ref) };
+      const afterUrl = contents.getURL();
+      if (afterUrl !== beforeUrl) refs = new Map();
+      return { ok: true, ref: String(args.ref), url: afterUrl };
     }
     if (tool === 'type') {
-      const nodeId = await nodeForRef(args.ref);
-      await cdp('DOM.focus', { nodeId });
+      const nodeParams = await nodeForRef(args.ref);
+      await cdp('DOM.focus', nodeParams);
       await cdp('Input.insertText', { text: String(args.text ?? '').slice(0, 100000) });
-      return { ok: true, ref: String(args.ref), chars: String(args.text ?? '').length };
+      return { ok: true, ref: String(args.ref), chars: String(args.text ?? '').length, url: contents.getURL() };
     }
     if (tool === 'screenshot') {
       const shot = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: !!args.fullPage });
@@ -419,8 +562,13 @@ function createBrowserHost({ app, userDataDir }) {
     fail('Unreachable browser operation');
   }
   async function runTool(tool, args = {}) {
-    try { return await runToolInner(tool, args); }
-    finally { emitState(); }
+    lastAgentActionAt = Date.now();
+    try {
+      const result = await runToolInner(tool, args);
+      // The one note after a takeover rides on the first result the agent sees.
+      if (pendingUserNote && result && typeof result === 'object') { result.userNote = pendingUserNote; pendingUserNote = ''; }
+      return result;
+    } finally { emitState(); }
   }
 
   function metrics() {
@@ -472,4 +620,4 @@ function createBrowserHost({ app, userDataDir }) {
   });
 }
 
-module.exports = { createBrowserHost, TOOLS, DENIED_PERMISSIONS, safeUrl, sanitizeUnits };
+module.exports = { createBrowserHost, TOOLS, DENIED_PERMISSIONS, safeUrl, normalizeNavigateUrl, sanitizeUnits, backendIdForAxNode, refTargetParams, buildAxSnapshot };

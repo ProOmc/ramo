@@ -1,4 +1,4 @@
-/* API keys for cloud providers. Simple on purpose: one encrypted field per
+/* API keys for cloud providers. Simple on purpose: one plain-text field per
    provider, saved on this computer, never read back into the screen. The
    provider configuration (src/native/ramo-api-providers.js) owns the
    key; this dialog is only the doorway. Keys are never rendered, never
@@ -111,7 +111,7 @@
     close.addEventListener('click', () => window.RamoOverlays?.close?.());
     head.append(h2, close);
     panel.append(head);
-    panel.append(el('p', 'Keys stay on this computer, encrypted by Windows. They unlock the matching provider and are never written to chats, exports or screenshots.', 'oc-keys-note'));
+    panel.append(el('p', "Keys are stored as plain text in this computer's app-data folder so scripts can configure Ramo. Anything that can read that folder can read them. They are never written to chats, exports or screenshots.", 'oc-keys-note'));
     const fields = el('div', undefined, 'oc-keys-list');
     const rows = KNOWN.map((provider) => { const row = buildRow(panel, provider); fields.append(row); return row; });
     panel.append(fields);

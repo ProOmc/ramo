@@ -1,0 +1,92 @@
+.feed-page.web-settings, .feed-page.oc-page-scroll {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  height: 100%;
+  overflow-y: auto;
+  padding: clamp(20px, 5vw, 50px) clamp(16px, 4vw, 36px) 42px;
+  color: var(--oc-text);
+}
+.feed-page .feed-edition { width: 100%; max-width: 740px; margin: 0 auto; }
+.feed-edition-header {
+  display: flex; align-items: end; justify-content: space-between; gap: 18px; flex-wrap: wrap;
+  border-top: 3px solid var(--oc-accent); padding: 16px 0 14px;
+}
+.feed-page .feed-edition-header h1 {
+  margin: 0; font: 400 clamp(34px, 6vw, 51px)/1 "Georgia", serif; letter-spacing: -.04em;
+}
+.feed-date { margin: 8px 0 0; color: var(--oc-muted); font-size: 13px; }
+.feed-page button, .feed-page select, .feed-page textarea {
+  box-sizing: border-box; font: inherit; color: var(--oc-text);
+  background: var(--oc-field); border: 1px solid var(--oc-rule); border-radius: 7px;
+}
+.feed-page button { min-height: 42px; padding: 7px 13px; font-size: 13px; cursor: pointer; }
+.feed-page button:hover:not(:disabled) { background: var(--oc-hover); }
+.feed-page button:disabled { opacity: .62; cursor: default; }
+.feed-page button.feed-primary, .feed-page button[aria-pressed="true"] {
+  background: var(--oc-accent); color: var(--oc-accent-ink); border-color: var(--oc-accent); font-weight: 650;
+}
+.feed-page button.feed-primary:hover:not(:disabled), .feed-page button[aria-pressed="true"]:hover:not(:disabled) {
+  filter: brightness(1.08); background: var(--oc-accent);
+}
+.feed-page :is(button,select,textarea,summary,a):focus-visible {
+  outline: 2px solid var(--oc-focus); outline-offset: 3px;
+}
+.feed-page :is(.feed-progress,.feed-empty,.feed-page-error) {
+  margin: 0 0 14px; padding: 10px 12px; border-left: 2px solid var(--oc-accent);
+  background: var(--oc-paper); font-size: 13px; line-height: 1.5;
+}
+.feed-page .feed-page-error { border-color: #cd7a71; }
+.feed-page .feed-edition-controls {
+  display: flex; align-items: start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  border-top: 1px solid var(--oc-rule); border-bottom: 1px solid var(--oc-rule);
+}
+.feed-edition-controls > details { flex: 1 1 245px; }
+.feed-disclosure > summary, .feed-story-review > summary {
+  width: fit-content; padding: 11px 0; color: var(--oc-soft); font-weight: 550;
+  font-size: 13px; cursor: pointer;
+}
+.feed-archive {
+  display: flex; gap: 8px; align-items: center; padding: 5px 0; color: var(--oc-muted); font-size: 12px;
+}
+.feed-archive select { min-height: 32px; max-width: 180px; padding: 3px 6px; }
+.feed-interests, .feed-story-review[open] {
+  max-width: 520px; padding: 12px; margin: 0 0 12px; background: var(--oc-paper);
+  border: 1px solid var(--oc-rule); border-radius: 8px;
+}
+.feed-story-review[open] > summary { padding-top: 0; }
+.feed-interests p, .feed-story-review p { margin: 0 0 9px; color: var(--oc-soft); font-size: 13px; line-height: 1.5; }
+.feed-interests p:last-child { margin: 10px 0 0; }
+.feed-page :is(.feed-story-review,.feed-interests) label { display: block; font-size: 13px; }
+.feed-page textarea {
+  display: block; width: 100%; margin: 5px 0 10px; padding: 8px;
+  font-size: 16px; line-height: 1.4; resize: vertical;
+}
+.feed-page .feed-stories { margin: 0; }
+.feed-story { padding: 24px 0 10px; border-bottom: 1px solid var(--oc-rule); min-width: 0; }
+.feed-page .feed-story h3 {
+  margin: 0 0 9px; max-width: 68ch; color: var(--oc-text);
+  font: 400 clamp(19px, 3.4vw, 26px)/1.28 "Georgia", serif; overflow-wrap: anywhere;
+}
+.feed-why { max-width: 71ch; margin: 0 0 9px; color: var(--oc-soft); font-size: 15px; line-height: 1.65; overflow-wrap: anywhere; }
+.feed-why strong { color: var(--oc-text); font-size: 13px; margin-right: 4px; }
+.feed-story-links, .feed-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 15px; }
+.feed-story-links { color: var(--oc-muted); font-size: 13px; }
+.feed-story-links a, .feed-saved-links a { color: var(--oc-accent); text-underline-offset: 3px; }
+.feed-story-review { margin-top: 4px; }
+.feed-story-review .feed-row { margin-bottom: 9px; }
+.feed-activity { margin-top: 11px; color: var(--oc-muted); font-size: 13px; }
+.feed-activity > details { margin-left: 16px; }
+.feed-run-details, .feed-saved-links { padding-left: 16px; overflow-wrap: anywhere; }
+.feed-run-details li, .feed-saved-links li { margin: 6px 0; }
+.feed-activity .agent-screen { min-height: 0; padding: 8px 0; }
+@media (max-width: 420px) {
+  .feed-edition-header { align-items: start; gap: 12px; }
+  .feed-edition-controls { gap: 0; }
+  .feed-edition-controls > details { flex-basis: 100%; }
+}
+
+.feed-full-finding { margin: 0 0 6px; }
+.feed-full-finding > summary { padding: 4px 0; }
+.feed-full-finding p { max-width: 68ch; }

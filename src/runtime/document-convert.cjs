@@ -2,7 +2,7 @@
 /**
  * Local document-to-Markdown conversion for Ramo. Node side of the Python
  * ramo-markitdown-worker.py process. No cloud calls, API keys or LLMs.
- * OCRia-nano-1 is installed on first OCR use and runs on CPU through LiteParse.
+ * OCRia-nano-1.5 is installed on first OCR use and runs on CPU through LiteParse.
  *
  * Used by two paths:
  *  - web results: an unsupported fetched type (PDF/DOCX/...) is downloaded to
@@ -12,6 +12,7 @@
  * The OCR fallback only calls an Ollama already listening on loopback; it never
  * starts a server, and the worker unloads the vision model after use.
  */
+const dns = require('node:dns');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -61,6 +62,50 @@ function contentTypeLooksSupported(contentType) {
   return /^text\//i.test(String(contentType || '')) || /^application\/json/i.test(String(contentType || ''));
 }
 
+/** True for loopback/private/link-local/reserved hosts and address literals. */
+function isPrivateHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
+  if (host === '::1' || host === '0.0.0.0') return true;
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]); const b = Number(ipv4[2]);
+    return a === 10 || a === 127 || a === 0
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 169 && b === 254)
+      || (a === 100 && b >= 64 && b <= 127);
+  }
+  if (host.includes(':')) {
+    const first = host.split(':')[0];
+    return first === 'fe80' || first === 'fc' || first === 'fd' || first === '::';
+  }
+  return false;
+}
+
+/**
+ * Refuse private/local targets (including after DNS resolution) so a public
+ * URL cannot bounce the fetcher into loopback/LAN/metadata services.
+ * RAMO_DOCUMENT_ALLOW_PRIVATE_URLS=1 is the explicit opt-in for LAN docs.
+ */
+async function assertPublicHost(target) {
+  if (process.env.RAMO_DOCUMENT_ALLOW_PRIVATE_URLS === '1') return;
+  const refusal = () => Error('Refusing to fetch a document from a private or local address');
+  if (isPrivateHost(target.hostname)) throw refusal();
+  try {
+    const lookup = dns.promises.lookup(target.hostname, { all: true });
+    lookup.catch(() => {}); // a losing race must not surface later
+    const records = await Promise.race([
+      lookup,
+      new Promise((resolve) => setTimeout(() => resolve([]), 1500)),
+    ]);
+    for (const record of records) if (isPrivateHost(record.address)) throw refusal();
+  } catch (error) {
+    if (String(error?.message || '').startsWith('Refusing')) throw error;
+    // DNS failure here surfaces at fetch time; do not block on it twice.
+  }
+}
+
 /** Create a converter. spawnProcess and fetchImpl are injectable for tests. */
 function createConverter({ spawnProcess = spawn, fetchImpl = globalThis.fetch, dataDir = '', setupRuntime } = {}) {
   const prepare = setupRuntime || (async (dir, ocr) => {
@@ -71,7 +116,27 @@ function createConverter({ spawnProcess = spawn, fetchImpl = globalThis.fetch, d
     throw Error('The app-managed document runtime is missing. Reinstall Ramo.');
   });
   const tempFiles = new Set();
-  const cleanup = () => { for (const file of tempFiles) { try { fs.unlinkSync(file); } catch (_) {} } tempFiles.clear(); };
+  const cleanup = () => {
+    for (const file of tempFiles) {
+      try { fs.unlinkSync(file); } catch (_) {}
+      try { fs.rmdirSync(path.dirname(file)); } catch (_) {}
+    }
+    tempFiles.clear();
+  };
+  // Per-conversion mkdtemp dir + exclusive create: no predictable names,
+  // no truncation-following writes, no same-millisecond collisions.
+  const writeTempDocument = (name, bytes) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ramo-md-'));
+    const file = path.join(dir, safeName(name));
+    fs.writeFileSync(file, bytes, { flag: 'wx' });
+    tempFiles.add(file);
+    return { dir, file };
+  };
+  const removeTempDocument = ({ dir, file }) => {
+    try { fs.unlinkSync(file); } catch (_) {}
+    try { fs.rmdirSync(dir); } catch (_) {}
+    tempFiles.delete(file);
+  };
   const runWorker = async (file, name, ocr) => {
     await prepare(dataDir, ocr);
     return new Promise((resolve, reject) => {
@@ -80,11 +145,22 @@ function createConverter({ spawnProcess = spawn, fetchImpl = globalThis.fetch, d
     const args = ['-u', workerPath(), '--file', file, '--name', safeName(name)];
     if (ocr) args.push('--ocr');
     const child = spawnProcess(python, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '', err = '', done = false;
+    let out = '', err = '', done = false, outBytes = 0;
     const finish = (fn, value) => { if (done) return; done = true; fn(value); };
     const timer = setTimeout(() => { try { child.kill(); } catch (_) {} finish(reject, Error('MarkItDown conversion timed out')); }, 300000);
-    child.stdout?.on('data', chunk => { out += chunk.toString(); });
-    child.stderr?.on('data', chunk => { err += chunk.toString(); });
+    child.stdout?.on('data', chunk => {
+      outBytes += chunk.length;
+      if (outBytes > 64 * 1024 * 1024) {
+        try { child.kill(); } catch (_) {}
+        finish(reject, Error('MarkItDown conversion output exceeded the size limit'));
+        return;
+      }
+      out += chunk.toString();
+    });
+    child.stderr?.on('data', chunk => {
+      err += chunk.toString();
+      if (err.length > 131072) err = err.slice(-65536);
+    });
     child.on('error', error => { clearTimeout(timer); finish(reject, error); });
     child.on('close', () => {
       clearTimeout(timer);
@@ -113,10 +189,8 @@ function createConverter({ spawnProcess = spawn, fetchImpl = globalThis.fetch, d
       if (!bytes.length) throw Error('Document is empty');
       if (bytes.length > MAX_BYTES) throw Error('Document exceeds the 40 MB local conversion limit');
       const name = safeName(input.name);
-      const file = path.join(os.tmpdir(), 'ramo-md-' + Date.now() + '-' + name);
-      fs.writeFileSync(file, bytes);
-      tempFiles.add(file);
-      try { return await convertFile({ file, name, ocr }); } finally { try { fs.unlinkSync(file); } catch (_) {} tempFiles.delete(file); }
+      const temp = writeTempDocument(name, bytes);
+      try { return await convertFile({ file: temp.file, name, ocr }); } finally { removeTempDocument(temp); }
     }
     if (input.file) {
       if (!fs.existsSync(input.file)) throw Error('Document not found');
@@ -126,23 +200,66 @@ function createConverter({ spawnProcess = spawn, fetchImpl = globalThis.fetch, d
       let url;
       try { url = new URL(input.url); } catch (_) { throw Error('Invalid document URL'); }
       if (!['http:', 'https:'].includes(url.protocol)) throw Error('Only http(s) document URLs are supported');
-      const response = await fetchImpl(url.href, { redirect: 'follow', signal: input.signal });
-      if (!response.ok) throw Error('Download failed: HTTP ' + response.status);
-      const contentType = response.headers?.get?.('content-type') || '';
-      const name = input.name || path.basename(url.pathname) || 'document';
-      if (!isConvertibleDocument({ name, contentType }) && !contentTypeLooksSupported(contentType) && !ocr) {
-        throw Error('Unsupported document type: ' + (contentType || extOf(name)));
+      // Bounded download: caller signal (or a 60s deadline) plus manual
+      // redirect handling so every hop is re-validated against the
+      // private-address policy, and the body streams under a hard cap.
+      const controller = new AbortController();
+      const downloadTimer = setTimeout(() => controller.abort(new Error('Document download timed out')), 60000);
+      const forwardAbort = () => controller.abort(input.signal?.reason);
+      if (input.signal?.aborted) forwardAbort();
+      else input.signal?.addEventListener('abort', forwardAbort, { once: true });
+      try {
+        let current = url;
+        let response;
+        for (let hop = 0; hop <= 5; hop++) {
+          await assertPublicHost(current);
+          response = await fetchImpl(current.href, { redirect: 'manual', signal: controller.signal });
+          if (![301, 302, 303, 307, 308].includes(response.status)) break;
+          const location = response.headers?.get?.('location');
+          if (!location) break;
+          current = new URL(location, current);
+          if (!['http:', 'https:'].includes(current.protocol)) throw Error('Only http(s) document URLs are supported');
+          if (hop === 5) throw Error('Document download redirected too many times');
+        }
+        if (!response.ok) throw Error('Download failed: HTTP ' + response.status);
+        const contentType = response.headers?.get?.('content-type') || '';
+        const name = input.name || path.basename(current.pathname) || 'document';
+        if (!isConvertibleDocument({ name, contentType }) && !contentTypeLooksSupported(contentType) && !ocr) {
+          throw Error('Unsupported document type: ' + (contentType || extOf(name)));
+        }
+        if (Number(response.headers?.get?.('content-length') || 0) > MAX_BYTES) {
+          throw Error('Downloaded document exceeds the 40 MB local conversion limit');
+        }
+        let bytes;
+        if (response.body?.getReader) {
+          const reader = response.body.getReader();
+          const chunks = [];
+          let total = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            total += value.length;
+            if (total > MAX_BYTES) {
+              try { await reader.cancel(); } catch (_) {}
+              throw Error('Downloaded document exceeds the 40 MB local conversion limit');
+            }
+            chunks.push(Buffer.from(value));
+          }
+          bytes = Buffer.concat(chunks, total);
+        } else {
+          bytes = Buffer.from(await response.arrayBuffer());
+        }
+        if (!bytes.length) throw Error('Downloaded document is empty');
+        if (bytes.length > MAX_BYTES) throw Error('Downloaded document exceeds the 40 MB local conversion limit');
+        const temp = writeTempDocument(name, bytes);
+        try { return await convertFile({ file: temp.file, name, ocr }); } finally { removeTempDocument(temp); }
+      } finally {
+        clearTimeout(downloadTimer);
+        input.signal?.removeEventListener('abort', forwardAbort);
       }
-      const bytes = Buffer.from(await response.arrayBuffer());
-      if (!bytes.length) throw Error('Downloaded document is empty');
-      if (bytes.length > MAX_BYTES) throw Error('Downloaded document exceeds the 40 MB local conversion limit');
-      const file = path.join(os.tmpdir(), 'ramo-md-' + Date.now() + '-' + safeName(name));
-      fs.writeFileSync(file, bytes);
-      tempFiles.add(file);
-      try { return await convertFile({ file, name, ocr }); } finally { try { fs.unlinkSync(file); } catch (_) {} tempFiles.delete(file); }
     }
     throw Error('Provide a document url, file path, or base64 data');
   };
   return { convert, isConvertibleDocument, cleanup };
 }
-module.exports = { CONVERTIBLE_EXT, isConvertibleDocument, extOf, safeName, createConverter, convertDocument: (...args) => createConverter().convert(...args) };
+module.exports = { CONVERTIBLE_EXT, isConvertibleDocument, extOf, safeName, isPrivateHost, createConverter, convertDocument: (...args) => createConverter().convert(...args) };

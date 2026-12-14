@@ -50,7 +50,8 @@ import {
 import {
 	buildLedger,
 	checkFidelity,
-	extractAtoms,
+	supersededKeys,
+	countGenuineRepetition,
 	groupIntoChunks,
 	parseChunkOutput,
 	planBudget,
@@ -66,12 +67,24 @@ export interface DreamRequest {
 	prompt: string;
 	examples?: { role: "user" | "assistant"; content: string }[];
 	signal?: AbortSignal;
-	/** Hard output cap for this call, in model tokens. */
+	/**
+	 * Hard output cap for this call, in ANSWER (non-thinking) model tokens.
+	 *
+	 * Answer-only cap. Thinking runs free and is never counted toward it; a
+	 * very high separate safety cap only stops a model that would generate
+	 * forever. The model layer streams and aborts when the answer exceeds this.
+	 * `usage.output` (thinking + answer) is NOT what this is measured against.
+	 * If the answer still overflows, the safe fallback holds (previous memory kept).
+	 */
 	maxTokens?: number;
 	/** Thinking switch; the compression call turns it off. */
 	think?: boolean;
 	/** Ask the transport for JSON mode (the retainer does; the dream does not). */
 	json?: boolean;
+	/** Sampling override; absent preserves the existing local temperature 0. */
+	temperature?: number;
+	/** Nucleus-sampling override; absent preserves transport defaults. */
+	topP?: number;
 }
 
 export interface DreamAnswer {
@@ -79,6 +92,8 @@ export interface DreamAnswer {
 	usage: { input: number; output: number };
 	/** The transport reported that generation stopped at the output cap. */
 	truncated?: boolean;
+	/** Non-thinking tokens in `text`, when the model layer measured it. Thinking never counts. */
+	answerTokens?: number;
 }
 
 export interface DreamModel {
@@ -311,10 +326,19 @@ function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-/** The transport may have stopped at the cap even when it returned text. */
+/**
+ * Answer-only truncation. `maxTokens` caps ANSWER (non-thinking) tokens; thinking
+ * runs free under a separate very high safety cap. `usage.output` counts total
+ * completion (thinking + answer) and is NOT what this is measured against.
+ * `answer.truncated` (model layer aborted at the answer cap or hit the safety
+ * cap) always wins; otherwise compare answer-only token count. `answer.text` is
+ * the answer only; thinking is never in `text`.
+ */
 function wasTruncated(answer: DreamAnswer, maxTokens: number | undefined): boolean {
 	if (answer.truncated) return true;
-	return typeof maxTokens === "number" && maxTokens > 0 && answer.usage.output >= maxTokens;
+	if (typeof maxTokens !== "number" || maxTokens <= 0) return false;
+	const answerTokens = typeof answer.answerTokens === "number" ? answer.answerTokens : estimateTokens(answer.text);
+	return answerTokens >= maxTokens;
 }
 
 /**
@@ -436,15 +460,17 @@ async function compressRound(
 					const parsed = parseChunkOutput(answer.text, chunk.sections.map((section) => section.name));
 					const bodies = parsed.bodies;
 					const bodyText = [...bodies.values()].join("\n");
-					const digits = extractAtoms(bodyText);
+					// NOT flag a value in BOTH prose AND facts table (that is the format).
+					// Real repetition = same content printed twice within the SAME text/section.
+					const repeats = countGenuineRepetition(bodyText);
 					const tokens = chunk.sections.reduce(
 						(sum, section) => sum + estimateTokens(`## ${section.name}\n${bodies.get(section.name) ?? ""}`),
 						0,
 					);
 					if (!parsed.ok) throw new Error(parsed.reason);
 					if (wasTruncated(answer, cap)) throw new Error(`the chunk was truncated at its ${cap}-token cap`);
-					if (digits.length) {
-						throw new Error(`the compressed prose repeated ${digits.length} exact value(s) the table already carries (${digits.slice(0, 3).map((atom) => atom.display).join(", ")})`);
+					if (repeats.length) {
+						throw new Error(`the same content is printed twice within one section (${repeats.slice(0, 3).map((atom) => atom.display).join(", ")})`);
 					}
 					if (tokens > budget) {
 						throw new Error(`the compressed chunk is ~${tokens} tokens, over its ${budget}-token share`);
@@ -656,7 +682,7 @@ export async function runDream(options: DreamOptions): Promise<DreamResult> {
 
 	// The merge must not lose or invent a value. It may grow; it may not rewrite.
 	const mergeSource = `${current}\n${dailyText}`;
-	const mergeReport = checkFidelity(mergeSource, mergedHot, buildLedger(current));
+	const mergeReport = checkFidelity(mergeSource, mergedHot, buildLedger(current), supersededKeys(current, dailyText, mergedHot));
 	if (!mergeReport.ok) {
 		staging.merged = writeStaging(paths, `${id}.merge.md`, mergedHot);
 		return build({

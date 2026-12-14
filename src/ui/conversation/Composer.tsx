@@ -6,28 +6,38 @@ import { useContextUsage } from '../lib/context';
 import {
   MAX_FILES, prepare, source, type RamoImage,
 } from '../lib/image-core';
-import { availableModelChoices, refreshApiRegistry, type ModelChoice } from '../lib/models';
+import { availableModelChoices, pickDefaultModelChoice, refreshApiRegistry, type ModelChoice } from '../lib/models';
+import { useChatDraft } from '../lib/useChatDraft';
 import { useDialogFocus } from '../lib/useDialogFocus';
+import { WorkspacePicker } from './WorkspacePicker';
 
-const ICON_SHIELD = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3 4.5 6v6c0 4.6 3 7.8 7.5 9 4.5-1.2 7.5-4.4 7.5-9V6z"/><path d="m9.5 12 2 2 3.5-3.5"/></svg>';
 const ICON_PAPERCLIP = '<svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05 12.25 20.24a6 6 0 0 1-8.49-8.49l7.8-7.79a4 4 0 0 1 5.65 5.66l-7.78 7.8a2 2 0 0 1-2.83-2.84l7.07-7.07"/></svg>';
 const ICON_MIC = '<svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.8 11.4v.6a6.2 6.2 0 0 0 12.4 0v-.6M12 18.4V21M9 21h6"/></svg>';
 const ICON_SEND = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12L20 4l-5 16-3.1-7.9L4 12z"/><path d="m12 12 8-8"/></svg>';
-const ICON_STOP = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.6" fill="#1f2123"/></svg>';
-const ICON_CHEVRON = '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
+const ICON_STOP = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect class="oc-stop-glyph" x="6.5" y="6.5" width="11" height="11" rx="2.4"/></svg>';
+const ICON_MORE = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>';
 const ICON_SEARCH = '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21 21-4.3-4.3M17 10.6a6.4 6.4 0 1 1-12.8 0 6.4 6.4 0 0 1 12.8 0z"/></svg>';
-const ICON_GEAR = '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.1"/><path d="M12 2.8v3.2M12 18v3.2M2.8 12H6M18 12h3.2M5 5l2.3 2.3M16.7 16.7 19 19M5 19l2.3-2.3M16.7 7.3 19 5"/></svg>';
+const ICON_GEAR = '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.1"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
 
 import { ApiModelDialog } from '../dialogs/ApiModelDialog';
 
-const permissionLabel = (value: string) => (value === 'full' ? 'Full access' : value === 'read' ? 'Read only' : 'Ask before changes');
 
 export function Composer() {
   const {
     busy, showToast, chatVersion, bumpChat, submitPendingUser,
-    messages, setPage,
+    messages, setPage, activeChatId, draftChat, endDraftChat,
   } = useShell();
-  const [value, setValue] = useState('');
+  const [isolateDraft,isolate]=useState(false);
+  const [draftCwd, setDraftCwd] = useState('');
+  const draftModel = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!draftChat) { draftModel.current = undefined; setDraftCwd(''); isolate(false); }
+  }, [draftChat]);
+  const targetId = draftChat ? '__draft' : String(activeChatId);
+  const { draft: value, setDraft: setValue, beginSend } = useChatDraft(targetId);
+  // What a message sent while Ramo works does: wait for the turn (queue) or
+  // join it now (steer).
+  const [queueMode, setQueueMode] = useState<'follow' | 'steer'>('follow');
   const [sttActive, setSttActive] = useState(false);
   const [sttNote, setSttNote] = useState<string | null>(null);
   const [sttPhase, setSttPhase] = useState<'setup' | 'listening' | 'processing' | 'error'>('setup');
@@ -66,27 +76,26 @@ export function Composer() {
     }).catch(() => setPalette([]));
   }, []);
   const api = assistantApi() as unknown as {
-    session?: unknown;
-    pendingDocument?: { kind?: string; images?: RamoImage[]; name?: string; content?: string; originalCharacters?: number; truncated?: boolean; attachedAt?: string } | null;
+    session?: { chatId?: string } | null;
+    pendingDocument?: { kind?: string; images?: RamoImage[]; videos?: Array<{ data: string; mimeType: string; name: string }>; name?: string; content?: string; originalCharacters?: number; truncated?: boolean; attachedAt?: string } | null;
     askAI?: (args: Record<string, unknown>) => Promise<unknown>;
+    createChatSession?: () => Promise<string>;
     cancel?: () => unknown;
     liveThinking?: boolean;
     setLiveThinking?: (value: boolean) => Promise<unknown>;
     modelName?: () => string;
   };
 
-  // Populate the shared model registry (local runtime + saved API keys), then
-  // clamp a stored choice that no longer resolves (legacy _syncModelPickers did this too).
+  // Keep an unavailable saved choice visible until the user changes it.
   useEffect(() => {
     void refreshApiRegistry(true).then(() => {
       setRegistryVersion((v) => v + 1);
       try {
         const saved = window.RamoState?.get?.('Assistant Model');
-        if (saved) {
-          const known = availableModelChoices().some((choice) => choice.name === saved)
-            || ((globalThis as unknown as { __ramoModelRegistry?: Array<{ model?: string; id?: string }> }).__ramoModelRegistry ?? [])
-              .some((p) => p?.model === saved || p?.id === saved);
-          if (!known) (window.RamoState as unknown as { set?: (k: string, v: string) => void } | undefined)?.set?.('Assistant Model', availableModelChoices()[0]?.name || '');
+        const allChoices = availableModelChoices();
+        if (!saved) {
+          const pick = pickDefaultModelChoice(allChoices);
+          if (pick) (window.RamoState as unknown as { set?: (k: string, v: string) => void } | undefined)?.set?.('Assistant Model', pick.name);
         }
       } catch { /* non-fatal: the picker still works with its defaults */ }
     });
@@ -135,6 +144,7 @@ export function Composer() {
   };
 
   const isImageFile = (file: File) => file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|heic|heif|avif)$/i.test(file.name);
+  const isVideoFile = (file: File) => file.type.startsWith('video/') || /\.(mp4|mov|webm|m4v)$/i.test(file.name);
   const isTextFile = (file: File) => file.type.startsWith('text/')
     || ['application/json', 'application/xml', 'application/x-yaml', 'application/yaml', 'application/javascript', 'application/ecmascript', 'application/sql', 'image/svg+xml'].includes(file.type)
     || /\.(txt|md|markdown|json|jsonl|csv|tsv|log|xml|ya?ml|toml|ini|conf|cfg|html?|xhtml|css|less|scss|js|jsx|mjs|cjs|ts|tsx|py|rs|go|java|c|h|cc|cpp|hpp|hh|rb|php|sh|bash|zsh|ps1|psm1|sql|svg|gradle|properties|env)$/i.test(file.name);
@@ -143,8 +153,33 @@ export function Composer() {
     if (!files.length) return;
     if (busy) { setImageError('Stop the active response before adding files.'); return; }
     const images = files.filter(isImageFile);
-    const texts = files.filter(isTextFile);
-    const rejected = files.length - images.length - texts.length;
+    const videos = files.filter(isVideoFile);
+    const texts = files.filter((file) => !isVideoFile(file) && isTextFile(file));
+    const rejected = files.length - images.length - texts.length - videos.length;
+    if (videos.length) {
+      if (files.length !== videos.length) { setImageError('Attach videos on their own.'); return; }
+      if (api?.pendingDocument && api.pendingDocument.kind !== 'videos') { setImageError('Remove the current attachment before adding a video.'); return; }
+      const existing = api?.pendingDocument?.kind === 'videos' ? api.pendingDocument.videos ?? [] : [];
+      if (existing.length + videos.length > 2) { setImageError('Attach up to two videos.'); return; }
+      const oversize = videos.find((file) => file.size > 25 * 1024 * 1024);
+      if (oversize) { setImageError(`“${oversize.name}” is larger than the 25 MB video limit.`); return; }
+      try {
+        const prepared = [];
+        for (const file of videos) {
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          let binary = '';
+          for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+          prepared.push({ data: btoa(binary), mimeType: file.type || 'video/mp4', name: file.name });
+        }
+        if (api) api.pendingDocument = { kind: 'videos', name: prepared.length === 1 ? prepared[0].name : prepared.length + ' videos', videos: [...existing, ...prepared], content: '' };
+        setImageError('');
+        bumpChat();
+      } catch {
+        setImageError('Could not read that video file.');
+      }
+      if (filePickerRef.current) filePickerRef.current.value = '';
+      return;
+    }
     if (images.length) await addFiles(images);
     if (texts.length) {
       if (api?.pendingDocument?.kind === 'images') { setImageError('Remove the attached images before attaching a text file.'); return; }
@@ -164,7 +199,7 @@ export function Composer() {
         setImageError(`Could not read “${file.name}” as text.`);
       }
     }
-    if (rejected > 0) setImageError('That file type is not supported — attach images or text/code files (.txt, .md, .json, .csv, .log, .html…).');
+    if (rejected > 0) setImageError('That file type is not supported — attach images, videos (MP4/MOV/WebM, max 25 MB), or text/code files (.txt, .md, .json, .csv, .log, .html…).');
     if (filePickerRef.current) filePickerRef.current.value = '';
   };
 
@@ -203,31 +238,99 @@ export function Composer() {
     const text = value.trim();
     setSttNote(null);
     if (busy) {
+      if (draftChat) { showToast('Ramo is answering in another chat. Open that chat to stop it, then send here.'); return; }
       if (!text) {
-        void api?.cancel?.();
-        bumpChat();
+        // Stop belongs to the chat that owns the running turn. In another chat
+        // the button is a no-op instead of aborting someone else's answer.
+        if (generatingHere) { void api?.cancel?.(); bumpChat(); }
+        else showToast('Ramo is answering in another chat. Open that chat to stop it.');
         return;
       }
-      if (images.length || api?.pendingDocument?.kind === 'images') {
-        showToast('Stop the current response before sending images.');
+      if (images.length || api?.pendingDocument?.kind === 'images' || api?.pendingDocument?.kind === 'videos') {
+        showToast('Stop the current response before sending images or videos.');
         return;
       }
-      // Queue semantics: a typed message while busy is a queued follow-up.
-      void Promise.resolve(window.RamoApplication.enqueue?.(text, undefined))
-        .then(() => showToast('Message queued for after this response.'))
-        .catch((error) => showToast(error instanceof Error ? error.message : String(error)));
-      setValue('');
+      if (queueMode === 'steer' && api?.pendingDocument) {
+        showToast('Steer sends text only. Remove the attachment or switch to Queue.');
+        return;
+      }
+      // Queue semantics: a typed message while busy is a queued follow-up
+      // (its attached text document travels with it), or steers the running
+      // turn when that mode is chosen.
+      const queuedDocument = api?.pendingDocument ?? undefined;
+      const finishDraft = beginSend();
+      void Promise.resolve(window.RamoApplication.enqueue?.(text, queuedDocument, undefined, queueMode))
+        .then(() => { finishDraft(true); if (queuedDocument && api) api.pendingDocument = null; showToast(queueMode === 'steer' ? 'Steering the running answer.' : 'Message queued for after this response.'); bumpChat(); })
+        .catch(error => { finishDraft(false); showToast(error instanceof Error ? error.message : String(error)); });
       return;
     }
-    if (!text && images.length === 0) return;
-    const payload = { TEXT: text };
-    submitPendingUser(text);
-    setValue('');
+    if (!text && images.length === 0 && !api?.pendingDocument) return;
+    const currentModel = (draftChat ? draftModel.current : undefined) ?? api?.modelName?.() ?? String(window.RamoState?.get?.('Assistant Model') ?? '');
+    if (/bonsai/i.test(currentModel)) {
+      showToast('Bonsai2 is the Pet model, not a main chat model. Choose a chat model in Chat settings.');
+      setModelMenuOpen(true);
+      return;
+    }
+    const registryRows = (globalThis as unknown as { __ramoModelRegistry?: Array<{ model?: string; id?: string }> }).__ramoModelRegistry ?? [];
+    const modelKnown = !!currentModel && (registryRows.some((p) => p?.model === currentModel || p?.id === currentModel) || availableModelChoices().some((choice) => choice.name === currentModel));
+    if (!modelKnown) {
+      showToast(currentModel ? `The selected model (“${currentModel}”) is not available. Choose a model in Chat settings.` : 'Choose a model in Chat settings first.');
+      setModelMenuOpen(true);
+      return;
+    }
+    // Attachments belong to THIS message: clear them as it is sent so they can
+    // never ride along on the next one, and restore them only if sending failed.
+    const sentImages = images;
+    const sentDocument = api?.pendingDocument ?? null;
+    const attachmentSummary = [
+      ...sentImages.map((image) => ({ kind: 'image', name: image.name })),
+      ...(sentDocument ? [{ kind: String(sentDocument.kind || 'file'), name: String(sentDocument.name || 'Attachment') }] : []),
+    ];
+    let destination=targetId;
+    let finishDraft = beginSend();
+    const payload = { TEXT: text, attachment: sentDocument, model: currentModel };
+    const sendNow = async () => {
+      const thinking = api?.liveThinking ? 'on' : 'off';
+      // A draft becomes a real chat only now, on its first sent message:
+      // creating it earlier made sidebar rows spawn and vanish.
+      if (draftChat) {
+        await api?.createChatSession?.();
+        const created=(api as any)?.engine?.store?.activeChat();
+        if (created) {
+          destination = created.id;
+          if (value) {
+            setValue(value, destination);
+            setValue(current => current === value ? '' : current, targetId);
+            finishDraft = beginSend(destination);
+          }
+          created.memoryIsolation = isolateDraft;
+          created.modelId = currentModel;
+          created.thinking = thinking;
+          if (draftCwd) created.pi = { ...created.pi, mode: 'project', cwd: draftCwd };
+          (api as any).engine.store.save();
+        }
+        isolate(false);
+        endDraftChat();
+        bumpChat();
+      }
+      submitPendingUser(text, attachmentSummary);
+      await api?.askAI?.(payload);
+    };
+    updateImages([]);
     if (inputRef.current) inputRef.current.style.height = 'auto';
-    void Promise.resolve(api?.askAI?.(payload))
+    void sendNow()
+      .then(() => finishDraft(true))
       .catch((error) => {
-        // A rejected turn must not eat the draft or leave a phantom pending row.
-        setValue(text);
+        // A rejected turn must not eat the draft, its attachments or leave a phantom pending row.
+        finishDraft(false);
+        const store=(api as any)?.engine?.store;
+        if(store?.activeChat()?.id===destination&&!api?.pendingDocument){
+          updateImages(sentImages);
+          if(api&&sentDocument)api.pendingDocument=sentDocument;
+        }else if(sentDocument&&store?.activeChat()?.id!==destination){
+          const chat=store?.data?.chats?.find((c:any)=>c.id===destination);
+          if(chat&&!chat.pendingDocument){chat.pendingDocument=sentDocument;store.save()}
+        }
         submitPendingUser('');
         showToast(error instanceof Error ? error.message : String(error));
       })
@@ -236,7 +339,7 @@ export function Composer() {
 
   const toggleThinking = () => {
     const next = !api?.liveThinking;
-    void Promise.resolve(api?.setLiveThinking?.(next)).then(() => bumpChat()).catch((error) => showToast(String(error)));
+    void Promise.resolve(api?.setLiveThinking?.(next)).then(() => {const chat=(api as any)?.engine?.store?.activeChat();if(chat&&!draftChat)chat.thinking=next?'on':'off';bumpChat()}).catch((error) => showToast(String(error)));
   };
 
   const stopStt = async () => {
@@ -327,7 +430,11 @@ export function Composer() {
         return;
       }
       const layers = [composer, ...Array.from(composer.querySelectorAll<HTMLElement>(':scope > .oc-scope-chips, :scope > .oc-image-attachments, :scope > .oc-attached-text, :scope > .oc-stt-status:not([hidden])'))];
-      const top = Math.min(...layers.map((node) => node.getBoundingClientRect().top).filter(Number.isFinite));
+      // Hidden layers report a 0,0 rect; including them would reserve the
+      // whole window height and collapse the chat pane to nothing.
+      const rects = layers.map((node) => node.getBoundingClientRect()).filter((rect) => rect.height > 0 && Number.isFinite(rect.top));
+      if (!rects.length) { root.style.setProperty('--oc-composer-space', '140px'); return; }
+      const top = Math.min(...rects.map((rect) => rect.top));
       root.style.setProperty('--oc-composer-space', `${Math.max(140, Math.ceil(window.innerHeight - top + 12))}px`);
     };
     const observer = new ResizeObserver(measure);
@@ -347,19 +454,30 @@ export function Composer() {
     const position = () => {
       const menu = modelMenuOpen ? modelMenuRef.current : paletteMenuRef.current;
       const wrap = composerRef.current;
-      const chip = modelMenuOpen ? modelChipRef.current : wrap?.querySelector<HTMLElement>('.oc-command-chip');
+      const chip = modelMenuOpen ? modelChipRef.current : (wrap?.querySelector<HTMLElement>('.oc-command-chip') ?? inputRef.current);
       const scope = wrap?.querySelector<HTMLElement>('.oc-scope-chips');
       if (!menu || !chip || !wrap || !scope) return;
       const chipRect = chip.getBoundingClientRect();
       const wrapRect = wrap.getBoundingClientRect();
       const scopeRect = scope.getBoundingClientRect();
       const width = menu.getBoundingClientRect().width;
-      const left = Math.max(8, Math.min(chipRect.right - width, window.innerWidth - width - 8));
+      // Never cover the welcome Services block (bottom-right) or the core
+      // temperature readout: clamp the right edge left of Services and cap
+      // the height above the temperature readout when either is on screen.
+      const servicesRect = wrap.ownerDocument.querySelector('.oc-welcome-services')?.getBoundingClientRect();
+      const rightLimit = servicesRect && servicesRect.width > 0 ? servicesRect.left - 8 : window.innerWidth - 8;
+      const left = Math.max(8, Math.min(chipRect.right - width, rightLimit - width, window.innerWidth - width - 8));
       menu.style.left = `${Math.round(left - wrapRect.left)}px`;
       menu.style.right = 'auto';
-      const available = Math.max(120, scopeRect.top - 16);
-      menu.style.maxHeight = `${Math.floor(Math.min(480, available))}px`;
-      menu.style.bottom = `${Math.round(wrapRect.bottom - scopeRect.top + 8)}px`;
+      // The scope row hides when it has no buttons; its zero rect must not
+      // become the anchor (that parks the menu a full window height up).
+      const anchorTop = scopeRect.height > 0 ? scopeRect.top : wrapRect.top;
+      const available = Math.max(120, anchorTop - 16);
+      const tempRect = wrap.ownerDocument.querySelector('.oc-core-gpu-temperature')?.getBoundingClientRect();
+      const tempCap = tempRect && tempRect.height > 0 ? anchorTop - tempRect.bottom - 16 : available;
+      const capped = Math.min(480, available, tempCap);
+      menu.style.maxHeight = `${Math.floor(capped >= 120 ? capped : available)}px`;
+      menu.style.bottom = `${Math.round(wrapRect.bottom - anchorTop + 8)}px`;
     };
     position();
     window.addEventListener('resize', position);
@@ -375,20 +493,29 @@ export function Composer() {
     node.style.overflowY = node.scrollHeight > 140 ? 'auto' : 'hidden';
   };
 
-  const model = api?.modelName?.() ?? '';
+  const model = (draftChat ? draftModel.current : undefined) ?? api?.modelName?.() ?? '';
   const registry = (globalThis as unknown as { __ramoModelRegistry?: Array<{ model?: string; id?: string; label?: string; kind?: string; ready?: boolean }> }).__ramoModelRegistry ?? [];
   const registryMatch = registry.find((entry) => entry?.model === model || entry?.id === model);
   const choices = useMemo(() => availableModelChoices(), [registryVersion]);
-  const activeChoice = choices.find((choice) => choice.name === model);
+  const activeChoice = choices.find((choice) => choice.name === model || choice.id === model);
   const modelLabel = activeChoice?.label ?? registryMatch?.label ?? activeChoice?.label ?? (model ? String(model).split('/').pop() : 'Model');
   const thinking = !!api?.liveThinking;
-  const toolAccess = String((window as unknown as { RamoState?: { get?: (k: string) => string } }).RamoState?.get?.('Tool Access') ?? 'ask') || 'ask';
   const ready = value.trim().length > 0 || images.length > 0 || busy;
+  // The running turn belongs to one chat; switching tabs must not re-target it.
+  const sessionChatId = api?.session?.chatId;
+  const generatingHere = busy && (!sessionChatId || sessionChatId === activeChatId);
   const queuedFollowUps = window.RamoApplication?.queuedFollowUps?.() ?? [];
-  const restoreFollowUp = () => {
-    if (value.trim() || images.length || api?.pendingDocument) { showToast('Send or clear the current draft and attachments before restoring a queued message.'); return; }
-    const next = window.RamoApplication?.restoreFollowUp?.();
+  const canTakeQueued = () => {
+    if (value.trim() || images.length || api?.pendingDocument) { showToast('Send or clear the current draft and attachments before restoring a queued message.'); return false; }
+    return true;
+  };
+  const restoreFollowUpAt = (index: number) => {
+    if (!canTakeQueued()) return;
+    const next = window.RamoApplication?.restoreFollowUpAt?.(index) ?? null;
     if (next) { setValue(next); inputRef.current?.focus(); bumpChat(); }
+  };
+  const removeFollowUp = (index: number) => {
+    if (window.RamoApplication?.removeFollowUp?.(index)) bumpChat();
   };
 
   // Context fill of the harness window, computed from the live session —
@@ -399,6 +526,9 @@ export function Composer() {
       return Number.isFinite(value) ? value : undefined;
     } catch { return undefined; }
   })());
+  // Hover readout: what fills the window and how fast the last call ran.
+  const tps = (value: number | null) => value ? `${Math.round(value).toLocaleString()} t/s` : '—';
+  const contextTitle = `${contextInfo.used.toLocaleString()} / ${contextInfo.ctxWindow.toLocaleString()} tokens · projected next request${contextInfo.measured ? ' (anchored on the last model call)' : ' (estimated, includes tool output)'}${contextInfo.measured ? ` · prefill ${tps(contextInfo.prefillTps)} · decode ${tps(contextInfo.decodeTps)}` : ''}`;
 
   const toggleModelMenu = () => {
     setPaletteOpen(false);
@@ -412,6 +542,8 @@ export function Composer() {
     setModelQuery('');
     const apiAny = assistantApi() as unknown as { setVariable?: (name: string, value: string) => void };
     apiAny.setVariable?.('Assistant Model', choice.name);
+    const chat=(api as any)?.engine?.store?.activeChat();if (draftChat) draftModel.current = choice.name;
+    else if (chat) chat.modelId = choice.name;
     bumpChat();
   };
   const openModelSettings = () => {
@@ -428,14 +560,22 @@ export function Composer() {
   return (
     <div ref={composerRef} id="ramo-composer-v180" className={ready ? 'oc-composer-ready' : 'oc-composer-idle'} data-stt-active={sttActive ? '1' : '0'} role="group" aria-label="Ramo command composer">
       <div className="oc-scope-chips" id="oc-scope-chips">
-        <button type="button" className="oc-scope-chip oc-scope-approval" title="Change tool access in Settings · Tools" onClick={() => { try { localStorage.setItem('ramo-settings-section-v1', 'tools'); } catch { /* memory-only */ } setPage('system'); }}>
-          <span dangerouslySetInnerHTML={{ __html: ICON_SHIELD }} />{permissionLabel(toolAccess)}
-        </button>
-        <button ref={commandChipRef} type="button" className="oc-scope-chip oc-command-chip" aria-haspopup="dialog" aria-expanded={paletteOpen} title="Saved slash commands and skills" onClick={() => { setModelMenuOpen(false); setPaletteOpen((open) => !open); setPaletteQuery(value.startsWith('/') ? value.slice(1) : ''); }}>
-          ⌘ Commands{palette.length ? ` · ${palette.length}` : ''}
-        </button>
-        {queuedFollowUps.length > 0 ? <button type="button" className="oc-scope-chip oc-queued-chip" title={`Next queued message: ${queuedFollowUps[0]}`} onClick={restoreFollowUp}>{queuedFollowUps.length} queued · Restore next</button> : null}
-        <input ref={filePickerRef} type="file" className="oc-image-input" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif,image/heic,text/*,application/json,application/xml,application/x-yaml,application/yaml,application/javascript,application/sql,image/svg+xml,.md,.markdown,.json,.jsonl,.csv,.tsv,.log,.xml,.yaml,.yml,.toml,.ini,.conf,.cfg,.html,.htm,.xhtml,.css,.less,.scss,.js,.jsx,.mjs,.cjs,.ts,.tsx,.py,.rs,.go,.java,.c,.h,.cc,.cpp,.hpp,.rb,.php,.sh,.bash,.zsh,.ps1,.sql,.svg,.gradle,.properties,.env" aria-label="Attach images or text files" onChange={(event) => void addAnyFiles(Array.from(event.target.files ?? []))} />
+        {busy ? <span className="oc-queue-mode" role="group" aria-label="How to send while Ramo works">
+          <button type="button" aria-pressed={queueMode === 'follow'} onClick={() => setQueueMode('follow')} title="Wait until this answer finishes">Queue</button>
+          <button type="button" aria-pressed={queueMode === 'steer'} onClick={() => setQueueMode('steer')} title="Join the running answer now">Steer</button>
+        </span> : null}
+        {queuedFollowUps.length > 0 ? (
+          <div className="oc-queued-list" role="list" aria-label="Queued messages">
+            <span className="oc-queued-head">{queuedFollowUps.length} queued</span>
+            {queuedFollowUps.map((text: string, index: number) => (
+              <span className="oc-queued-item" role="listitem" key={`${index}-${text.slice(0, 24)}`}>
+                <button type="button" className="oc-queued-text" title={`Restore: ${text}`} onClick={() => restoreFollowUpAt(index)}>{text}</button>
+                <button type="button" className="oc-queued-remove" aria-label="Remove queued message" title="Remove from queue" onClick={() => removeFollowUp(index)}>×</button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+        <input ref={filePickerRef} type="file" className="oc-image-input" hidden multiple accept="video/mp4,video/webm,video/quicktime,image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif,image/heic,text/*,application/json,application/xml,application/x-yaml,application/yaml,application/javascript,application/sql,image/svg+xml,.md,.markdown,.json,.jsonl,.csv,.tsv,.log,.xml,.yaml,.yml,.toml,.ini,.conf,.cfg,.html,.htm,.xhtml,.css,.less,.scss,.js,.jsx,.mjs,.cjs,.ts,.tsx,.py,.rs,.go,.java,.c,.h,.cc,.cpp,.hpp,.rb,.php,.sh,.bash,.zsh,.ps1,.sql,.svg,.gradle,.properties,.env" aria-label="Attach images, video or text files" onChange={(event) => void addAnyFiles(Array.from(event.target.files ?? []))} />
       </div>
       {images.length > 0 && (
         <div className="oc-image-attachments has-images" data-processing={String(processing)}>
@@ -456,17 +596,16 @@ export function Composer() {
           <button type="button" aria-label="Remove attached text" onClick={() => { api.pendingDocument = null; bumpChat(); }}>×</button>
         </div>
       ) : null}
-      <button type="button" id="ramo-composer-attach" aria-label="Attach files or images" title="Attach images or text files — photos, .txt, .md, .json, .csv, code, logs… (up to 4 images)" onClick={() => filePickerRef.current?.click()} disabled={processing || busy} dangerouslySetInnerHTML={{ __html: ICON_PAPERCLIP }} />
+      {api?.pendingDocument?.kind === 'videos' ? (
+        <div className="oc-attached-text">
+          <span>{api.pendingDocument.name || 'Attached video (Qwen 4 Basalt)'}</span>
+          <button type="button" aria-label="Remove attached videos" onClick={() => { api.pendingDocument = null; bumpChat(); }}>×</button>
+        </div>
+      ) : null}
+      <button type="button" id="ramo-composer-attach" aria-label="Attach files or images" title="Attach images, video or text files — photos, .txt, .md, .json, .csv, code, logs… (up to 4 images)" onClick={() => filePickerRef.current?.click()} disabled={processing || busy} dangerouslySetInnerHTML={{ __html: ICON_PAPERCLIP }} />
       <button type="button" id="ramo-composer-mic" aria-pressed={sttActive} aria-label={sttActive ? 'Stop speech recognition' : 'Start speech recognition'} onClick={() => void toggleStt()} dangerouslySetInnerHTML={{ __html: ICON_MIC }} />
-      <textarea id="ramo-command-input-v180" ref={inputRef} rows={1} placeholder="Ask Ramo…" aria-label="Ask Ramo" title="Enter to send · Shift+Enter for a new line" value={value} onChange={(event) => { setValue(event.target.value); autoGrow(event.target); }} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); onSubmit(); } }} />
-      <button type="button" className="oc-thinking-quick" aria-pressed={thinking} aria-label={thinking ? 'Thinking on' : 'Thinking off'} onClick={toggleThinking}>Thinking {thinking ? 'on' : 'off'}</button>
-      {/* The legacy ⋯ Session-settings menu is hidden by the studio chrome
-          (ramo-studio.css display:none !important); refresh models and the
-          research model live in System now. */}
-      <button ref={modelChipRef} type="button" className="oc-model-chip" aria-label="Choose the model" aria-haspopup="dialog" aria-expanded={modelMenuOpen} data-value={model} onClick={toggleModelMenu}>
-        <span>{modelLabel}</span>
-        <span dangerouslySetInnerHTML={{ __html: ICON_CHEVRON }} />
-      </button>
+      <textarea id="ramo-command-input-v180" ref={inputRef} rows={1} placeholder="Ask Ramo…" aria-label="Ask Ramo" spellCheck autoCorrect="on" title="Enter to send · Shift+Enter for a new line · Type / for commands and skills" value={value} onChange={(event) => { const next = event.target.value; setValue(next); autoGrow(event.target); if (/^\/[^\s]*$/.test(next)) { setModelMenuOpen(false); setPaletteOpen(true); setPaletteQuery(next.slice(1)); } else if (paletteOpen && !next.startsWith('/')) setPaletteOpen(false); }} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); onSubmit(); } }} />
+      <button ref={modelChipRef} type="button" className="oc-model-chip oc-chat-settings-button" aria-label="Chat settings" aria-haspopup="dialog" aria-expanded={modelMenuOpen} onClick={toggleModelMenu} dangerouslySetInnerHTML={{ __html: ICON_MORE }} />
       {modelMenuOpen && (() => {
         const q = modelQuery.trim().toLowerCase();
         const filtered = choices.filter((choice) => !q
@@ -476,8 +615,8 @@ export function Composer() {
         const local = filtered.filter((choice) => choice.group !== 'api');
         const apiGroup = filtered.filter((choice) => choice.group === 'api');
         const renderRow = (choice: ModelChoice) => (
-          <div key={choice.name} className={`oc-model-row${choice.name === model ? ' active' : ''}`}>
-            <button type="button" className="oc-model-pick" aria-pressed={choice.name === model} onClick={() => pickModel(choice)}>
+          <div key={choice.name} className={`oc-model-row${(choice.name === model || choice.id === model) ? ' active' : ''}`}>
+            <button type="button" className="oc-model-pick" aria-pressed={choice.name === model || choice.id === model} onClick={() => pickModel(choice)}>
               <strong>{choice.label}</strong>
               <span>{choice.details || choice.name}</span>
             </button>
@@ -485,14 +624,17 @@ export function Composer() {
           </div>
         );
         return (
-          <div ref={modelMenuRef} tabIndex={-1} className="oc-model-choices" role="dialog" aria-label="Choose the model">
+          <div ref={modelMenuRef} tabIndex={-1} className="oc-model-choices" role="dialog" aria-label="Chat settings">
+            <WorkspacePicker key={targetId} draftCwd={draftCwd} onDraftChange={setDraftCwd} />
+            {draftChat && <label className="oc-page-field"><input type="checkbox" checked={isolateDraft} onChange={e=>isolate(e.target.checked)}/> Isolate memory</label>}
+            <div className="oc-model-group">Model · {modelLabel}</div>
             <div className="oc-model-searchwrap">
               <span className="oc-model-search-icon" dangerouslySetInnerHTML={{ __html: ICON_SEARCH }} />
-              <input className="oc-model-search" autoFocus type="text" placeholder="Search models…" aria-label="Search models" value={modelQuery} onChange={(event) => setModelQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setModelMenuOpen(false); } }} />
+              <input className="oc-model-search" autoFocus type="text" spellCheck={false} placeholder="Search models…" aria-label="Search models" value={modelQuery} onChange={(event) => setModelQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setModelMenuOpen(false); } }} />
             </div>
             <div className="oc-model-compact-context">
               <button type="button" onClick={toggleThinking} aria-pressed={thinking}>Thinking {thinking ? 'on' : 'off'}</button>
-              <span title={`${contextInfo.used.toLocaleString()} / ${contextInfo.ctxWindow.toLocaleString()} tokens`}>Context {contextInfo.percent}%</span>
+              <details><summary>Context {contextInfo.percent}%</summary><p>{contextTitle}</p></details>
             </div>
             {local.length > 0 && <div className="oc-model-group">Local</div>}
             {local.map(renderRow)}
@@ -518,7 +660,7 @@ export function Composer() {
         return (
           <div ref={paletteMenuRef} tabIndex={-1} className="oc-model-choices oc-palette-choices" role="dialog" aria-label="Commands and skills">
             <div className="oc-model-searchwrap">
-              <input className="oc-model-search" autoFocus type="text" placeholder="Search commands and skills…" aria-label="Search commands and skills" value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setPaletteOpen(false); } }} />
+              <input className="oc-model-search" autoFocus type="text" placeholder="Search commands and skills…" aria-label="Search commands and skills" value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setPaletteOpen(false); setPaletteQuery(''); setValue(''); inputRef.current?.focus(); } else if (event.key === 'Enter' && filtered[0]) { event.preventDefault(); pick(filtered[0]); } }} />
             </div>
             {filtered.map((item) => (
               <div key={`${item.kind}:${item.name}`} className="oc-model-row">
@@ -533,8 +675,8 @@ export function Composer() {
           </div>
         );
       })()}
-      <span className="oc-context-chip" role="status" title={`${contextInfo.used.toLocaleString()} / ${contextInfo.ctxWindow.toLocaleString()} tokens${contextInfo.measured ? ' · last model call' : ' · estimated from this conversation'}`} aria-label={`Context used: ${contextInfo.percent} percent`}>{contextInfo.percent}%</span>
-      <button type="button" id="ramo-composer-send" aria-label={busy ? 'Stop' : 'Send'} title={busy ? 'Stop response (Ctrl+Shift+X)' : 'Send (Enter)'} onClick={() => onSubmit()} dangerouslySetInnerHTML={{ __html: busy ? ICON_STOP : ICON_SEND }} />
+       {generatingHere && value.trim() && <button type="button" className="oc-shell-button" onClick={()=>onSubmit()}>{queueMode==='steer'?'Steer':'Queue'}</button>}
+      <button type="button" id="ramo-composer-send"  aria-label={generatingHere ? 'Stop' : 'Send'} title={generatingHere ? 'Stop response (Ctrl+Shift+X)' : busy ? 'Send (queues behind the running answer)' : 'Send (Enter)'} onClick={() => generatingHere ? void api?.cancel?.() : onSubmit()} dangerouslySetInnerHTML={{ __html: generatingHere ? ICON_STOP : ICON_SEND }} />
       <div className="oc-stt-status" data-phase={sttPhase} role="status" hidden={!sttNote}>
         <span className="oc-stt-dot" aria-hidden="true" />
         <span className="oc-stt-message">{sttNote}</span>

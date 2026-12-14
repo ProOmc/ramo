@@ -1,0 +1,49 @@
+/* Chat-inline live browser view, using the existing project theme. */
+.ramo-chat-browser-card{
+  position:relative;
+  display:block;
+  width:100%;
+  max-width:min(760px,100%);
+  margin:12px 0;
+  padding:0;
+  border-radius:12px;
+  border:1px solid var(--oc-rule,#3e4545);
+  background:var(--oc-paper,#282b2d);
+  box-shadow:none;
+  color:var(--oc-text,#eef0ef);
+  overflow:hidden;
+}
+.ramo-chat-browser-head{display:flex;align-items:center;gap:9px;padding:12px 12px 0;font-size:13px;}
+.ramo-chat-browser-icon{width:24px;height:24px;display:grid;place-items:center;flex:none;border-radius:7px;background:var(--oc-field,#313538);color:var(--oc-muted,#a0a8a5);font-size:14px;}
+.ramo-chat-browser-dot{width:7px;height:7px;border-radius:50%;background:var(--oc-muted,#64748b);margin-left:auto;flex:none;}
+.ramo-chat-browser-dot.live{background:var(--oc-accent,#a0c4b0);box-shadow:0 0 7px rgba(160,196,176,.32);}
+.ramo-chat-browser-status{margin:8px 12px 0;font-size:12px;color:var(--oc-muted,#a0a8a5);}
+.ramo-chat-browser-url{margin:4px 12px 10px;font-size:11px;color:var(--oc-soft,#d1d7d9);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.ramo-chat-browser-preview{
+  margin:0;
+  height:clamp(280px,36vw,440px);
+  border:0;
+  border-top:1px solid var(--oc-rule,#3e4545);
+  border-radius:0;
+  background:var(--oc-bg,#1f2123);
+  overflow:hidden;
+  display:grid;
+  place-items:center;
+  color:var(--oc-muted,#a0a8a5);
+  font-size:11px;
+}
+.ramo-chat-browser-preview img{display:block;width:100%;height:100%;object-fit:contain;object-position:top;}
+.ramo-chat-browser-open{
+  display:inline-flex;
+  margin:0;
+  padding:8px 14px;
+  border:0;
+  border-top:1px solid var(--oc-rule,#3e4545);
+  border-radius:0;
+  background:var(--oc-surface,#303437);
+  color:var(--oc-soft,#d1d7d9);
+  font:500 12px "Segoe UI",system-ui,sans-serif;
+  cursor:pointer;
+}
+.ramo-chat-browser-open:hover{background:var(--oc-field,#313538);color:var(--oc-text,#eef0ef);}
+@media(max-width:780px){.ramo-chat-browser-card{max-width:100%;}.ramo-chat-browser-preview{height:300px;}}

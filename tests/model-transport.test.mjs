@@ -103,6 +103,54 @@ function startTimedServer() {
 
 const profile = { id: 'fixture', model: 'fixture', label: 'Fixture', context: 16384, outputTokens: 1024, vision: false };
 
+/** Headers arrive now; the streamed body deliberately outlives the header bound. */
+function startSlowBodyServer() {
+	const server = http.createServer(async (req, res) => {
+		req.resume();
+		res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+		res.write('data: ' + JSON.stringify({ choices: [{ delta: { role: 'assistant', reasoning_content: 'thinking' } }] }) + '\n\n');
+		for (const text of ['long', ' streamed', ' answer']) {
+			await new Promise((r) => setTimeout(r, 60));
+			res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] }) + '\n\n');
+		}
+		res.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n');
+		res.write('data: [DONE]\n\n');
+		res.end();
+	});
+	return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
+}
+
+test('The header timeout does not abort a response body that is still streaming', async t => {
+	const { server, port } = await startSlowBodyServer();
+	t.after(() => server.close());
+	const stream = streamResponse(
+		{ profile, messages: [{ role: 'user', content: 'hello' }] },
+		{ baseUrl: `http://127.0.0.1:${port}/v1`, token: 'token' },
+		{ headerTimeoutMs: 75, maxAttempts: 1 },
+	);
+	const events = [];
+	for await (const event of stream) events.push(event);
+	const last = events.at(-1);
+	assert.equal(last.type, 'done');
+	assert.equal(last.message.content.filter((block) => block.type === 'text').map((block) => block.text).join(''), 'long streamed answer');
+});
+
+test('Aborting mid-stream cancels body streaming (Stop actually stops)', async t => {
+	const { server, port } = await startSlowBodyServer();
+	t.after(() => server.close());
+	const controller = new AbortController();
+	const stream = streamResponse(
+		{ profile, messages: [{ role: 'user', content: 'hello' }] },
+		{ baseUrl: `http://127.0.0.1:${port}/v1`, token: 'token' },
+		{ signal: controller.signal, maxAttempts: 1 },
+	);
+	const started = Date.now();
+	setTimeout(() => controller.abort(), 120);
+	const message = await stream.result();
+	assert.equal(message.stopReason, 'aborted', 'mid-stream abort settles as aborted, not as a completed answer');
+	assert.ok(Date.now() - started < 4000, 'abort settles promptly instead of waiting for the full stream');
+});
+
 test('A streamed response with no timing fields is timed client-side', async t => {
 	const { server, port } = await startNoTimingServer();
 	t.after(() => server.close());
@@ -211,4 +259,43 @@ test('A stopped task is not retried', async t => {
 	assert.equal(last.type, 'error');
 	assert.equal(last.error.stopReason, 'aborted');
 	assert.equal(count(), 1, 'a stopped task was sent again');
+});
+
+/** A server that rejects an over-large max_tokens once, exactly like Basalt, then answers. */
+function startRoomServer() {
+	const seen = [];
+	const server = http.createServer(async (req, res) => {
+		let raw = '';
+		for await (const chunk of req) raw += chunk;
+		seen.push(JSON.parse(raw || '{}'));
+		if (seen.length === 1) {
+			res.writeHead(400, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'request exceeds the context window: prompt (21099 tokens) + max tokens (110388) exceeds the context (131072); requests are never truncated. Send a smaller max_tokens (at most 109965 here), or start the server with --fit-max-tokens' } }));
+			return;
+		}
+		res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+		res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'fits.' } }] }) + '\n\n');
+		res.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n');
+		res.write('data: [DONE]\n\n');
+		res.end();
+	});
+	return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, seen })));
+}
+
+test('an over-large output budget is retried with the room the server reports', async t => {
+	const { server, port, seen } = await startRoomServer();
+	t.after(() => server.close());
+	const stream = streamResponse(
+		{ profile, messages: [{ role: 'user', content: 'hello' }], transformPayload: (payload) => ({ ...payload, max_tokens: 110388 }) },
+		{ baseUrl: `http://127.0.0.1:${port}/v1`, token: 'token' },
+		{ maxAttempts: 1 },
+	);
+	const events = [];
+	for await (const event of stream) events.push(event);
+	const last = events.at(-1);
+	assert.equal(last.type, 'done');
+	assert.equal(seen.length, 2, 'one rejected request, then the retry');
+	assert.equal(seen[0].max_tokens, 110388);
+	assert.equal(seen[1].max_tokens, 109965 - 512, 'retried with the server room minus a margin');
+	assert.equal(last.message.content.filter((b) => b.type === 'text').map((b) => b.text).join(''), 'fits.');
 });

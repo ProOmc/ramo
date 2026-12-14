@@ -16,7 +16,7 @@
  * (command-scan.ts, modeled on OpenCode's shell scanner).
  */
 
-import { scanPowerShellInvocations } from "./command-scan.js";
+import { scanPowerShellInvocations, unscannedPowerShellSegments } from "./command-scan.js";
 
 /** R = read-only restricted; B = broad shell (MoE profiles). */
 export type ShellTier = "R" | "B";
@@ -25,17 +25,29 @@ export type ShellTier = "R" | "B";
 export const SHELL_REFUSAL = "Blocked: read-only tier. Ask the user in chat to switch models.";
 
 /**
- * Profile ids with broad shell access. Everything else — including unknown
- * ids, extra Ollama models and every `api:` profile — defaults to R.
- * the user promotes a MoE profile here deliberately; there is no auto-routing.
+ * Profile ids with broad shell access. Qwen4 and Unbound/Inkling are deep
+ * local models with broad shell access; everything else — weak 4B/9B models,
+ * unknown ids, extra Ollama models and every `api:` profile — defaults to R.
+ * The hard denylist still binds every tier; there is no auto-routing.
  */
 const BROAD_PROFILE_IDS: ReadonlySet<string> = new Set<string>([
 	"qwen36", // Super Smart — the local 35B-A3B CPU-MoE llama.cpp profile.
+	"qwen4", // Qwen4 deep model.
+	"qwen4-35b-a3b", // Qwen4-35B-A3B UD-IQ2_M deep MoE profile.
+	"qwen4-basalt", // Qwen4-35B-A3B on the Basalt engine (web profile id).
+	"qwen4basalt", // Qwen4-35B-A3B on the Basalt engine (desktop manager id).
+	"inkling-unbound-v3", // Unbound v3 / Inkling-2-Mini local agent.
+	"inkling-unbound-v3-polystrata", // Unbound v3 PolyStrata profile.
+	"inkling-2-mini", // Inkling-2-Mini local agent.
 ]);
 
 /** Resolve the shell tier from the harness-side profile-id map. */
 export function shellTierForProfile(profileId: string): ShellTier {
-	return BROAD_PROFILE_IDS.has(String(profileId || "")) ? "B" : "R";
+	const id = String(profileId || "");
+	// the owner’s rule (Dec 6): Qwen4 gets full permissions — every Qwen4
+	// profile id (any engine: PolyStrata, Basalt, future) is tier B.
+	if (id.toLowerCase().includes("qwen4")) return "B";
+	return BROAD_PROFILE_IDS.has(id) ? "B" : "R";
 }
 
 /**
@@ -98,6 +110,12 @@ export interface ShellAccessDecision {
 export function checkShellAccess(command: string, profileId: string): ShellAccessDecision {
 	if (shellTierForProfile(profileId) === "B") return { allowed: true };
 	const invocations = scanPowerShellInvocations(command);
+	// Segments the scanner cannot attribute (`&$x`, `$(…)`, scriptblocks)
+	// may run anything — tier R must not wave them through beside a scanned
+	// read-only program.
+	if (unscannedPowerShellSegments(command).length > 0) {
+		return { allowed: false, reason: SHELL_REFUSAL };
+	}
 	if (invocations.length === 0 && String(command || "").trim()) {
 		return { allowed: false, reason: SHELL_REFUSAL };
 	}

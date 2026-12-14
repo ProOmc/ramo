@@ -31,6 +31,7 @@ import type {
 	PermissionDecision,
 	ResponseEvent,
 	ResultAdjustment,
+	TextBlock,
 	ToolCallBlock,
 	ToolDeclaration,
 	ToolResultMessage,
@@ -73,6 +74,10 @@ export function runKernel(
 		stream.push(event);
 	}, signal, respond).then((messages) => {
 		stream.end(messages);
+	}).catch(() => {
+		// Defence in depth: the stream must always end, or the host's
+		// for-await wedges with the session stuck busy forever.
+		stream.end([]);
 	});
 	return stream;
 }
@@ -98,6 +103,8 @@ export function runKernelContinue(
 		stream.push(event);
 	}, signal, respond).then((messages) => {
 		stream.end(messages);
+	}).catch(() => {
+		stream.end([]);
 	});
 	return stream;
 }
@@ -117,14 +124,20 @@ export async function runKernelLoop(
 		messages: [...context.messages, ...initialMessages],
 	};
 
-	await emit({ type: "run_start" });
-	await emit({ type: "turn_start" });
-	for (const message of initialMessages) {
-		await emit({ type: "message_start", message });
-		await emit({ type: "message_end", message });
-	}
+	try {
+		await emit({ type: "run_start" });
+		await emit({ type: "turn_start" });
+		for (const message of initialMessages) {
+			await emit({ type: "message_start", message });
+			await emit({ type: "message_end", message });
+		}
 
-	await runTurns(currentContext, newMessages, config, signal, emit, respond);
+		await runTurns(currentContext, newMessages, config, signal, emit, respond);
+	} catch {
+		// Any escape from the loop (a throwing respond/transform/persist)
+		// must still end the run exactly once, or the host wedges busy.
+		try { await emit({ type: "run_end", messages: newMessages }); } catch { /* stream wrapper ends it */ }
+	}
 	return newMessages;
 }
 
@@ -142,10 +155,14 @@ export async function runKernelLoopContinue(
 	const newMessages: TranscriptMessage[] = [];
 	const currentContext: TurnContext = { ...context };
 
-	await emit({ type: "run_start" });
-	await emit({ type: "turn_start" });
+	try {
+		await emit({ type: "run_start" });
+		await emit({ type: "turn_start" });
 
-	await runTurns(currentContext, newMessages, config, signal, emit, respond);
+		await runTurns(currentContext, newMessages, config, signal, emit, respond);
+	} catch {
+		try { await emit({ type: "run_end", messages: newMessages }); } catch { /* stream wrapper ends it */ }
+	}
 	return newMessages;
 }
 
@@ -157,6 +174,9 @@ function createKernelStream(): EventStream<KernelEvent, TranscriptMessage[]> {
 }
 
 /** The main loop, shared by the prompt and continuation entry points. */
+/** How many identical tool-call batches in a row before the loop guard fires. */
+const LOOP_GUARD_REPEAT_LIMIT = 10;
+
 async function runTurns(
 	initialContext: TurnContext,
 	newMessages: TranscriptMessage[],
@@ -169,7 +189,20 @@ async function runTurns(
 	let config = initialConfig;
 	let lastCompletedTurn: TurnCompletion | undefined;
 	let explicitContinuation = false;
-	let pendingMessages: TranscriptMessage[] = (await config.getSteeringMessages?.()) || [];
+	const executedTools: string[] = [];
+	let steerAckPending = false;
+	// A loop-guard instruction must survive prepareNextTurn's context rebuild:
+	// it travels in pendingMessages (inserted after preparation), not only in
+	// the context copy that preparation replaces.
+	let pendingGuard: TranscriptMessage | undefined;
+	const drainSteering = async (): Promise<TranscriptMessage[]> => {
+		const msgs = (await config.getSteeringMessages?.()) || [];
+		if (msgs.length > 0) steerAckPending = true;
+		return msgs;
+	};
+	const progressSnapshot = (hasMore: boolean): string =>
+		`Progress so far: ${totalToolCalls} tool call(s) executed${executedTools.length ? ` (${[...new Set(executedTools)].slice(-8).join(", ")})` : ""}. Current step: ${hasMore ? "tool results are in, work continues" : "finishing the answer"}.`;
+	let pendingMessages: TranscriptMessage[] = await drainSteering();
 	// Loop guard: a repeat of the same tool-call batch, or too many calls in one
 	// answer, is stopped with a short result instead of spinning forever.
 	let previousBatchSignature = "";
@@ -196,17 +229,48 @@ async function runTurns(
 				// Preparation can be long-running, for example compaction. Pick up
 				// steering queued while it ran, but only poll again when the earlier
 				// poll returned nothing.
-				if (pendingMessages.length === 0) pendingMessages = (await config.getSteeringMessages?.()) || [];
+				if (pendingMessages.length === 0) pendingMessages = await drainSteering();
 				await emit({ type: "turn_start" });
 			}
 
 			for (const message of declareCapabilityChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
+				// Internal control messages reach the model in this request but
+				// stay out of the visible/persisted transcript (the loop guard
+				// was showing up as a green user bubble).
+				if (message.internal) { currentContext.messages.push(message); continue; }
 				await emit({ type: "message_start", message });
 				await emit({ type: "message_end", message });
 				currentContext.messages.push(message);
 				newMessages.push(message);
 			}
 			pendingMessages = [];
+
+			// Mid-turn steer ack: the owner messaged while work was running. The
+			// steering text is already in context as a labelled system
+			// message; give it a brief model-written visible ack (with a
+			// progress snapshot for status questions) before continuing.
+			if (config.receipts && steerAckPending && totalToolCalls > 0) {
+				const ackInstruction: TranscriptMessage = {
+					role: "system",
+					content: `the owner just sent steering message(s) while you work (labelled above). Reply briefly in your own words (1-2 sentences): acknowledge advice or corrections, or answer a status question. ${progressSnapshot(hasMoreCapabilityCalls)} Do not call tools in this reply.`,
+					timestamp: Date.now(),
+				};
+				const ackMsg = await streamResponse(
+					{ ...currentContext, messages: [...currentContext.messages, ackInstruction] },
+					{ ...config, capabilities: () => [], thinkingLevel: "off", receipts: false },
+					signal, emit, respond, true,
+				);
+				const ackText = ackMsg.content.filter((b): b is TextBlock => b.type === "text").map((b) => b.text).join("").trim();
+				if (ackText && ackMsg.stopReason !== "error" && ackMsg.stopReason !== "aborted") {
+					// Clear only once an ack actually landed, so a failed or
+					// empty ack call can be retried on a later turn.
+					steerAckPending = false;
+					const cleaned = { ...ackMsg, content: ackMsg.content.filter((b) => b.type !== "toolCall") };
+					currentContext.messages.push(cleaned);
+					newMessages.push(cleaned);
+					await emit({ type: "receipt", message: cleaned });
+				}
+			}
 
 			const requestUpdate = await config.prepareRequest?.(
 				{
@@ -248,19 +312,21 @@ async function runTurns(
 				identicalBatches = signature === previousBatchSignature ? identicalBatches + 1 : 0;
 				previousBatchSignature = signature;
 				totalToolCalls += capabilityCalls.length;
-				const repeated = identicalBatches >= 2;
-				const exhausted = totalToolCalls > 24;
-				guardedTurn = repeated || exhausted;
+				executedTools.push(...capabilityCalls.map((c) => c.name));
+				// No total tool-call budget: a long research run may call tools as
+				// often as it needs. Only a genuinely repeating call is guarded -
+				// the same batch (same tool(s), same arguments) LOOP_GUARD_REPEAT_LIMIT
+				// times in a row.
+				const repeated = identicalBatches + 1 >= LOOP_GUARD_REPEAT_LIMIT;
+				guardedTurn = repeated;
 				// A "length" stop means the output was cut off by the token limit, so
 				// every capability call in the message may carry truncated arguments.
 				// Fail them all instead of executing potentially broken calls.
 				const batch =
-					repeated || exhausted
+					repeated
 						? await failRepeatedBatch(
 								capabilityCalls,
-								exhausted
-									? "Stopped: too many tool calls in this answer. Answer from what you have."
-									: "Stopped: the same tool call was repeated. Answer from what you have or ask the user.",
+								"Stopped: the same tool call was repeated. Answer from what you have or ask the user.",
 								emit,
 							)
 						: message.stopReason === "length"
@@ -283,27 +349,46 @@ async function runTurns(
 			// stop calling tools and answer from what it has. If it loops again,
 			// the run ends rather than spinning forever. The instruction is a
 			// turn control message, not a canned answer — all visible answer text
-			// still comes from the model.
+			// still comes from the model. It is `internal`: sent to the model by
+			// pendingGuard, never persisted or rendered as the owner’s own message.
 			if (guardedTurn) {
 				guardRounds += 1;
-				if (guardRounds >= 2) {
+				if (guardRounds >= 3) {
 					await emit({ type: "run_end", messages: newMessages });
 					return;
 				}
-				currentContext.messages.push({
+				pendingGuard = {
 					role: "user",
-					content: "Stop calling tools now. Answer the user in plain text from what you have already done. Do not make another tool call.",
+					content: guardRounds >= 2
+						? "Do not use any more tools. Answer the user in plain text from what you have already done. No more tool calls allowed."
+						: "Stop calling tools now. Answer the user in plain text from what you have already done. Do not make another tool call.",
 					timestamp: Date.now(),
-				});
+					internal: true,
+				};
 			}
 
 			if (decision?.action === "end") {
+				// A steering or follow-up message queued during this final
+				// answer must still run before the run settles. The drains
+				// below only execute on the continuation path, so check the
+				// queues here too — otherwise the queued text is dropped
+				// (and, until now, left stale to fire in a later prompt).
+				const queuedSteering = await drainSteering();
+				const queuedFollowUps = (await config.getFollowUpMessages?.()) || [];
+				const queuedMessages = [...queuedSteering, ...queuedFollowUps];
+				if (queuedMessages.length > 0) {
+					explicitContinuation = false;
+					pendingMessages = pendingGuard ? [pendingGuard, ...queuedMessages] : queuedMessages;
+					pendingGuard = undefined;
+					continue;
+				}
 				await emit({ type: "run_end", messages: newMessages });
 				return;
 			}
 
 			explicitContinuation = decision?.action === "continue";
-			pendingMessages = (await config.getSteeringMessages?.()) || [];
+			pendingMessages = [...(pendingGuard ? [pendingGuard] : []), ...(await drainSteering())];
+			pendingGuard = undefined;
 			if (hasMoreCapabilityCalls || pendingMessages.length > 0) explicitContinuation = false;
 		}
 
@@ -372,26 +457,38 @@ function declareCapabilityChanges(
 	return [...pendingMessages.slice(0, index), update, ...pendingMessages.slice(index)];
 }
 
-/** Copy a system message with its capability fields replaced. Empty lists omit the field. */
+/**
+ * Replace a system message's capability fields in place. Identity matters:
+ * host `persistTurn` drops queued steering by object identity, so returning
+ * a copy here would leave the original queued copy to be sent (and later
+ * persisted) a second time for the rest of the run.
+ */
 function withCapabilityChanges(
 	message: TranscriptMessage & { role: "system" },
 	changes: { capabilitiesAdded: ToolDeclaration[]; capabilitiesRemoved: { name: string }[] },
 ): TranscriptMessage & { role: "system" } {
-	const { capabilitiesAdded: _added, capabilitiesRemoved: _removed, ...rest } = message;
-	return {
-		...rest,
-		...(changes.capabilitiesAdded.length > 0 ? { capabilitiesAdded: changes.capabilitiesAdded } : {}),
-		...(changes.capabilitiesRemoved.length > 0 ? { capabilitiesRemoved: changes.capabilitiesRemoved } : {}),
-	};
+	delete message.capabilitiesAdded;
+	delete message.capabilitiesRemoved;
+	if (changes.capabilitiesAdded.length > 0) message.capabilitiesAdded = changes.capabilitiesAdded;
+	if (changes.capabilitiesRemoved.length > 0) message.capabilitiesRemoved = changes.capabilitiesRemoved;
+	return message;
 }
 
-/** Stream one assistant response and fold it into the transcript. */
+/**
+ * Stream one assistant response and fold it into the transcript.
+ *
+ * `internal` marks receipt/steer-ack side calls: their raw message events
+ * are suppressed (hosts render the single cleaned `receipt` event instead)
+ * so a host never shows the same text twice or renders tool-call blocks
+ * from a call that must not run tools.
+ */
 async function streamResponse(
 	context: TurnContext,
 	config: LoopConfig,
 	signal: AbortSignal | undefined,
 	emit: KernelEventSink,
 	respond: RespondFn,
+	internal = false,
 ): Promise<AssistantMessage> {
 	let messages = context.messages;
 	if (config.transformContext) messages = await config.transformContext(messages, signal);
@@ -408,7 +505,7 @@ async function streamResponse(
 				partialMessage = event.partial;
 				context.messages.push(partialMessage);
 				addedPartial = true;
-				await emit({ type: "message_start", message: { ...partialMessage } });
+				if (!internal) await emit({ type: "message_start", message: { ...partialMessage } });
 				break;
 
 			case "text_start":
@@ -423,11 +520,13 @@ async function streamResponse(
 				if (partialMessage) {
 					partialMessage = event.partial;
 					context.messages[context.messages.length - 1] = partialMessage;
-					await emit({
-						type: "message_update",
-						responseEvent: event,
-						message: { ...partialMessage },
-					});
+					if (!internal) {
+						await emit({
+							type: "message_update",
+							responseEvent: event,
+							message: { ...partialMessage },
+						});
+					}
 				}
 				break;
 
@@ -436,8 +535,10 @@ async function streamResponse(
 				const finalMessage = await result();
 				if (addedPartial) context.messages[context.messages.length - 1] = finalMessage;
 				else context.messages.push(finalMessage);
-				if (!addedPartial) await emit({ type: "message_start", message: { ...finalMessage } });
-				await emit({ type: "message_end", message: finalMessage });
+				if (!internal) {
+					if (!addedPartial) await emit({ type: "message_start", message: { ...finalMessage } });
+					await emit({ type: "message_end", message: finalMessage });
+				}
 				return finalMessage;
 			}
 		}
@@ -447,9 +548,9 @@ async function streamResponse(
 	if (addedPartial) context.messages[context.messages.length - 1] = finalMessage;
 	else {
 		context.messages.push(finalMessage);
-		await emit({ type: "message_start", message: { ...finalMessage } });
+		if (!internal) await emit({ type: "message_start", message: { ...finalMessage } });
 	}
-	await emit({ type: "message_end", message: finalMessage });
+	if (!internal) await emit({ type: "message_end", message: finalMessage });
 	return finalMessage;
 }
 
@@ -538,17 +639,25 @@ async function executeSequential(
 ): Promise<ExecutedBatch> {
 	const finalizedCalls: CapabilityOutcome[] = [];
 	const messages: ToolResultMessage[] = [];
+	const discoveryServedThisBatch = new Set<string>();
 
+	// Every call in the batch gets a paired result, even after an abort:
+	// breaking out here would persist an assistant message whose tool calls
+	// have no matching tool results, poisoning every later request.
 	for (const call of calls) {
 		await emit({ type: "capability_start", toolCallId: call.id, toolName: call.name, args: call.arguments });
 
-		const preparation = await prepareCall(currentContext, assistantMessage, call, config, signal);
 		let finalized: CapabilityOutcome;
-		if (preparation.kind === "immediate") {
-			finalized = { toolCall: call, result: preparation.result, isError: preparation.isError };
+		if (signal?.aborted) {
+			finalized = { toolCall: call, result: createErrorResult("Operation aborted"), isError: true };
 		} else {
-			const executed = await executePrepared(preparation, signal, emitCapabilityUpdate(call, emit));
-			finalized = await finalizeCall(currentContext, assistantMessage, preparation, executed, config, signal);
+			const preparation = await prepareCall(currentContext, assistantMessage, call, config, signal, undefined, discoveryServedThisBatch);
+			if (preparation.kind === "immediate") {
+				finalized = { toolCall: call, result: preparation.result, isError: preparation.isError };
+			} else {
+				const executed = await executePrepared(preparation, signal, emitCapabilityUpdate(call, emit));
+				finalized = await finalizeCall(currentContext, assistantMessage, preparation, executed, config, signal);
+			}
 		}
 
 		await emitCapabilityEnd(finalized, emit);
@@ -556,8 +665,6 @@ async function executeSequential(
 		await emitToolResultMessage(toolResultMessage, emit);
 		finalizedCalls.push(finalized);
 		messages.push(toolResultMessage);
-
-		if (signal?.aborted) break;
 	}
 
 	return { messages, terminate: shouldTerminateBatch(finalizedCalls) };
@@ -572,11 +679,25 @@ async function executeParallel(
 	emit: KernelEventSink,
 ): Promise<ExecutedBatch> {
 	const finalizedCalls: (CapabilityOutcome | (() => Promise<CapabilityOutcome>))[] = [];
+	const discoveryServedThisBatch = new Set<string>();
 
 	for (const call of calls) {
 		await emit({ type: "capability_start", toolCallId: call.id, toolName: call.name, args: call.arguments });
 
-		const preparation = await prepareCall(currentContext, assistantMessage, call, config, signal);
+		// After an abort, still finalise every remaining call with a paired
+		// result instead of dropping it (see executeSequential).
+		if (signal?.aborted) {
+			const finalized: CapabilityOutcome = {
+				toolCall: call,
+				result: createErrorResult("Operation aborted"),
+				isError: true,
+			};
+			await emitCapabilityEnd(finalized, emit);
+			finalizedCalls.push(finalized);
+			continue;
+		}
+
+		const preparation = await prepareCall(currentContext, assistantMessage, call, config, signal, undefined, discoveryServedThisBatch);
 		if (preparation.kind === "immediate") {
 			const finalized: CapabilityOutcome = {
 				toolCall: call,
@@ -585,7 +706,6 @@ async function executeParallel(
 			};
 			await emitCapabilityEnd(finalized, emit);
 			finalizedCalls.push(finalized);
-			if (signal?.aborted) break;
 			continue;
 		}
 
@@ -604,7 +724,6 @@ async function executeParallel(
 			await emitCapabilityEnd(finalized, emit);
 			return finalized;
 		});
-		if (signal?.aborted) break;
 	}
 
 	const ordered = await Promise.all(
@@ -652,6 +771,7 @@ async function prepareCall(
 	config: LoopConfig,
 	signal: AbortSignal | undefined,
 	capabilities: readonly Capability<any>[] = currentContext.capabilities ?? [],
+	discoveryServedThisBatch?: Set<string>,
 ): Promise<PreparedCall | ImmediateOutcome> {
 	const capability = capabilities.find((entry) => entry.name === call.name);
 	// Lazy discovery (spec §2.3): indexed tools are declared with a tiny schema
@@ -659,10 +779,23 @@ async function prepareCall(
 	// the full schema as a normal tool result for a retry; later calls execute.
 	// Marking the name served keeps a repeat miss from looping.
 	const discovery = config.discovery;
+	// Same-batch duplicate: the first call in this batch just returned the
+	// full schema, so a second identical call must not execute on arguments
+	// guessed against the minimal stub — defer it to the model's retry.
+	if (discovery && discoveryServedThisBatch?.has(call.name)) {
+		return {
+			kind: "immediate",
+			result: createErrorResult(
+				`Capability "${call.name}" was not executed in this batch: its full schema was just loaded by an earlier call in the same turn. Call it again now with the real arguments.`,
+			),
+			isError: true,
+		};
+	}
 	if (discovery && discovery.lazyNames.has(call.name) && !discovery.served.has(call.name)) {
 		const declaration = discovery.declarations().find((entry) => entry.name === call.name);
 		if (declaration) {
 			discovery.served.add(call.name);
+			discoveryServedThisBatch?.add(call.name);
 			const text =
 				`Full schema for ${call.name} loaded. Call ${call.name} directly with your real arguments. ` +
 				`Do not ask for this schema again.\n\n${discovery.describe(declaration)}`;

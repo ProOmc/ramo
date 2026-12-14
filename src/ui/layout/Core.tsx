@@ -1,76 +1,110 @@
-import { useEffect, useState, type CSSProperties, useRef } from 'react';
-import { useShell } from '../lib/hooks';
+import { useEffect, useRef, useState } from 'react';
+import { agent, type CoreStatus } from '../agent-client';
 import { AsterSvg, computeCoreState, useCoreMotion } from '../lib/core';
+import { gpuAmbient } from '../lib/gpu-ambient';
+import { cleanModelName } from '../lib/models';
+import './core.css';
 
-function dimsBox(dims: { w: number; h: number }) {
-  const docked = dims.w > 900 ? 216 : 0;
-  const avail = Math.max(280, dims.w - docked);
-  const width = Math.min(916, avail);
-  const left = Math.max(0, docked + Math.floor((avail - width) / 2));
-  return { left, width, center: left + width / 2 };
+const arc = 'M 87 362 A 210 210 0 0 0 473 362';
+
+export function useCoreStatus(enabled = true) {
+  const [snapshot, setSnapshot] = useState<CoreStatus | null>(null);
+  const [connectionLost, setConnectionLost] = useState(false);
+  useEffect(() => {
+    if (!enabled) return;
+    let mounted = true;
+    let timer: number;
+    const poll = async () => {
+      try {
+        if (document.hidden) return;
+        const value = await agent.coreStatus();
+        if (mounted) { setSnapshot(value); setConnectionLost(false); }
+      } catch {
+        if (mounted) { setSnapshot(null); setConnectionLost(true); }
+      } finally {
+        if (mounted) timer = window.setTimeout(poll, 4000);
+      }
+    };
+    void poll();
+    return () => { mounted = false; window.clearTimeout(timer); };
+  }, [enabled]);
+  return { snapshot, connectionLost };
 }
 
-/** Read the legacy variables the core historically cared about. */
-function readCoreState(): ReturnType<typeof computeCoreState> {
-  const getVar = (name: string, fallback: unknown = 0) => {
-    try { return window.RamoState?.get?.(name) ?? fallback; } catch { return fallback; }
-  };
-  return computeCoreState(getVar as never, getVar as never, 'home');
+type CoreReading = ReturnType<typeof useCoreStatus>;
+
+function taskLabel(task: CoreStatus['task'] | undefined) {
+  return task?.status === 'cancelling' ? 'Stopping' : task?.status === 'preparing' ? 'Preparing' : task ? 'Working' : 'Ready';
 }
 
-export function Core() {
-  const { page, messages, busy } = useShell();
-  const [dims, setDims] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }));
-  useEffect(() => {
-    const onResize = () => setDims({ w: window.innerWidth, h: window.innerHeight });
-    const mq = window.matchMedia('(max-width: 900px)');
-    mq.addEventListener('change', onResize);
-    window.addEventListener('resize', onResize);
-    return () => { mq.removeEventListener('change', onResize); window.removeEventListener('resize', onResize); };
-  }, []);
+export function CoreReadout({ reading, open, onToggle }: { reading: CoreReading; open: boolean; onToggle: () => void }) {
+  const { snapshot, connectionLost } = reading;
+  const task = snapshot?.task;
+  const ready = snapshot?.models.filter(model => model.ready) ?? [];
+  const model = task?.model ? snapshot?.models.find(entry => entry.id === task.model)?.label || cleanModelName(task.model) : ready.length === 1 ? ready[0].label : '';
+  const used = snapshot?.gpu.memoryUsed;
+  const total = snapshot?.gpu.memoryTotal;
+  const vram = snapshot?.gpu.available && used != null && total && total > 0
+    ? (used / 1024).toFixed(1) + '/' + (total / 1024).toFixed(1) + ' GB' : '';
+  const label = snapshot ? taskLabel(task) : connectionLost ? 'Offline' : 'Core';
+  const description = [label, model, vram && vram + ' VRAM'].filter(Boolean).join(' · ');
+  return <button type="button" className="ramo-core-readout" aria-label={'Core · ' + description}
+    aria-expanded={open} aria-controls="ramo-inline-core" data-has-vram={!!vram} title={description} onClick={onToggle}>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeWidth="1.8" strokeDasharray="6 3" fill="none" /><circle cx="12" cy="12" r="2.4" fill="currentColor" /></svg>
+    <span className="ramo-core-readout-status">{label}{model && <small>{model}</small>}</span>
+    {vram && <strong>VRAM {vram}</strong>}
+  </button>;
+}
 
-  // Poll the state machine -- the core reflects work happening anywhere in the app.
-  const [state, setState] = useState(() => readCoreState());
-  useEffect(() => {
-    const timer = window.setInterval(() => setState(readCoreState()), 400);
-    return () => window.clearInterval(timer);
-  }, []);
-  const ref = useRef<HTMLDivElement>(null);
-  useCoreMotion(ref, state);
-
-  const occupied = messages.some((m) => String(m.user || m.assistant || '').trim());
-  const pageHidden = page !== 'home';
-
-  const { center } = dimsBox(dims);
-  // Larger and a little higher than the original placement, while keeping
-  // clear of the welcome line above and the composer below.
-  const d = Math.min(380, Math.max(200, dims.h * 0.36));
-  const cy = Math.min(dims.h * 0.50, dims.h - 184);
-  // Keep the layer mounted off-home so the ASTER physics loop is continuous.
-  // Unmounting here restarted seconds/outerAngle/velocities at zero and visibly
-  // snapped the core; hiding instead makes page round trips pixel-stable.
-  // The core is an empty-home welcome element only. Once the conversation has
-  // a message it must be hidden on the home page too — returning an empty style
-  // left it sitting in the middle of the chat with no explicit coordinates.
-  const style: CSSProperties = occupied || pageHidden
-    ? { visibility: 'hidden', pointerEvents: 'none' }
-    : { position: 'absolute', left: Math.round(center - d / 2), top: Math.round(cy - d / 2), width: Math.round(d), height: Math.round(d) };
-
-  // The caption reads Ready / Thinking / Searching / Responding / Recalling / Listening / Attention needed.
-  const captions: Record<string, string> = {
-    idle: 'Ready', search: 'Searching', memory: 'Recalling',
-    think: 'Thinking', generate: 'Responding', speak: 'Listening', error: 'Attention needed',
-  };
-  const caption = captions[state.phase] || 'Working';
-  const wire = String(window.RamoState?.get?.('Assistant Model') ?? '');
-  const effort = ['idle', 'light', 'medium', 'high', 'extreme'][state.effort] || 'medium';
-  const note = `${wire ? wire.split('/').pop() : 'assistant'} · ${effort}`;
-
-  return (
-    <div id="ramo-core-layer" role="img" aria-label="Ramo activity core" aria-hidden={pageHidden || occupied || undefined} style={style} ref={ref}>
-      <AsterSvg />
-      <div className="oc-core-caption" aria-hidden="true">{caption}</div>
-      <div className="oc-core-note" aria-hidden="true">{note}</div>
-    </div>
+export function Core({ snapshot, connectionLost }: CoreReading) {
+  const task = snapshot?.task;
+  const models = snapshot?.models ?? [];
+  const availableModels = models.filter(model => model.ready || model.starting);
+  const animationModel = models.find(model => model.id === task?.model) ?? (!task && availableModels.length === 1 ? availableModels[0] : undefined);
+  const taskModel = task?.model ? models.find(model => model.id === task.model)?.label || cleanModelName(task.model) : null;
+  const status = snapshot ? taskLabel(task) : connectionLost ? 'Disconnected' : 'Connecting';
+  const gpu = snapshot?.gpu?.available ? snapshot.gpu : null;
+  const used = gpu?.memoryUsed;
+  const total = gpu?.memoryTotal;
+  const hasVram = used != null && total != null && total > 0;
+  const vram = hasVram ? Math.max(0, Math.min(100, used / total * 100)) : null;
+  const vramLabel = hasVram ? (used / 1024).toFixed(1) + ' / ' + (total / 1024).toFixed(1) + ' GB' : 'Unavailable';
+  const motion = useRef<HTMLDivElement>(null);
+  const tool = task?.tool?.replaceAll('_', ' ');
+  const activity = tool ? 'Reading ' + tool : task?.status === 'running' ? 'Responding' : task ? 'Thinking' : 'Ready';
+  const coreState = computeCoreState(
+    (name) => name === 'Assistant Model' ? (animationModel?.id || task?.model) : name === 'Core Activity' ? activity : undefined,
+    () => undefined, 'core',
   );
+  const ambient = gpuAmbient(gpu && {
+    name: gpu.name || 'PC GPU', percent: gpu.utilization ?? null, vramUsedMiB: gpu.memoryUsed ?? null,
+    vramTotalMiB: gpu.memoryTotal ?? null, temperatureC: gpu.temperature ?? null,
+  }, animationModel?.id || task?.model || '', !!animationModel?.ready);
+  useCoreMotion(motion, coreState, ambient);
+
+  return <section id="ramo-inline-core" className="ramo-core-panel" aria-label="Ramo Core">
+    <header><h2>Core</h2><p role="status">{status}{snapshot && snapshot.queued > 0 ? " · " + snapshot.queued + " queued" : null}</p></header>
+    <div className="ramo-core-art" ref={motion} aria-hidden="true">
+      <AsterSvg />
+      {vram !== null && <svg viewBox="0 0 560 560" className="ramo-core-vram-arc">
+        <path d={arc} pathLength="100" />
+        <path d={arc} pathLength="100" strokeDasharray={String(vram) + ' 100'} style={{ stroke: ambient.color }} />
+      </svg>}
+    </div>
+    {connectionLost && <p>Ramo is reconnecting. Live readings will return when the PC is reachable.</p>}
+    {snapshot && <div className="ramo-core-readouts">
+      <div className="ramo-core-hardware">
+        <dl className="ramo-core-metrics">
+        <div><dt>VRAM used</dt><dd>{vramLabel}</dd></div>
+        <div><dt>GPU load</dt><dd>{gpu?.utilization != null ? Math.round(gpu.utilization) + '%' : '—'}</dd></div>
+        <div><dt>Temperature</dt><dd>{gpu?.temperature != null ? Math.round(gpu.temperature) + ' °C' : '—'}</dd></div>
+        </dl>
+        {gpu?.name && <p className="ramo-core-gpu-name">{gpu.name}</p>}
+      </div>
+      <dl className="ramo-core-info">
+        <div><dt>Current task</dt><dd>{task?.title || 'No task running'}{tool && <small>Using {tool}</small>}</dd></div>
+        <div><dt>{taskModel ? 'Task model' : 'Available models'}</dt><dd>{taskModel || (availableModels.length ? availableModels.map(model => model.label + (model.starting ? ' (starting)' : '')).join(', ') : 'None ready')}</dd></div>
+      </dl>
+    </div>}
+  </section>;
 }

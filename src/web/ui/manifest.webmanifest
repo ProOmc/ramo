@@ -1,0 +1,14 @@
+{
+  "id": "/",
+  "name": "Ramo",
+  "short_name": "Ramo",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#1f2123",
+  "theme_color": "#242628",
+  "icons": [
+    { "src": "/ramo-icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/ramo-icon.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

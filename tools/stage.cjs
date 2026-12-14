@@ -28,6 +28,8 @@ fs.rmSync(path.join(dev,'release/Ramo/ramoresearchresponsiveuinativeeditor.exe')
 // The Electron executable is the public entry point; no launcher script is needed.
 fs.rmSync(path.join(dev,'release/Ramo/Start Ramo.bat'),{force:true});
 fs.rmSync(path.join(dev,'release/Ramo/debug.log'),{force:true});
+// Provider keys belong only in Electron's per-user app-data directory.
+fs.rmSync(path.join(appDest,'api-providers.json'),{force:true});
 for(const file of ['LICENSE','NOTICE'])fs.copyFileSync(path.join(dev,file),path.join(dev,'release/Ramo',file));
 fs.copyFileSync(path.join(dev,'vendor/THIRD-PARTY-NOTICES.txt'),path.join(dev,'release/Ramo/THIRD-PARTY-NOTICES.txt'));
 console.log('Standalone application staged.');

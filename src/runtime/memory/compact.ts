@@ -442,14 +442,58 @@ export function parseChunkOutput(
 	};
 }
 
+/**
+ * Keys (atom keys) that the source still carries but an UPDATE in `daily`
+ * supersedes, so requiring the old value to survive verbatim is wrong. e.g.
+ * `$140→$120`. NOT rewording of the same fact; NOT lost-and-not-updated.
+ *
+ * Conservative + deterministic: `key` must be present in `current`, NOT present
+ * in `output`, NOT itself re-stated in `daily`, AND `daily` must introduce at
+ * least one NEW key `output` has that `current` did not (the replacement value).
+ * Genuine loss (no replacement appears) still requires the original to survive.
+ */
+export function supersededKeys(current: string, daily: string, output: string): string[] {
+	const currentKeys = new Set(extractAtoms(current).map((occurrence) => occurrence.key));
+	const dailyKeys = new Set(extractAtoms(daily).map((occurrence) => occurrence.key));
+	const outputKeys = new Set(extractAtoms(output).map((occurrence) => occurrence.key));
+	// a replacement value introduced (in daily or output) that current did not have
+	const hasReplacement = [...dailyKeys, ...outputKeys].some((key) => !currentKeys.has(key));
+	if (!hasReplacement) return [];
+	return [...currentKeys].filter((key) => !outputKeys.has(key) && !dailyKeys.has(key));
+}
+
+/**
+ * GENUINE repetition only. A value in BOTH prose summary AND facts table is the
+ * format, NOT repetition. Real repetition = the same content printed twice
+ * within the SAME text/section. Returns atoms whose key recurs in one section.
+ */
+export function countGenuineRepetition(text: string): AtomOccurrence[] {
+	const occurrences = extractAtoms(text);
+	const bySection = new Map<string, AtomOccurrence[]>();
+	for (const occurrence of occurrences) {
+		const key = `${occurrence.section}\u0000${occurrence.key}`;
+		const list = bySection.get(key) ?? [];
+		list.push(occurrence);
+		bySection.set(key, list);
+	}
+	const repeated: AtomOccurrence[] = [];
+	for (const list of bySection.values()) {
+		// distinct LINES in the same section sharing one key => printed twice
+		const distinctLines = new Set(list.map((o) => o.lineIndex));
+		if (distinctLines.size >= 2) repeated.push(...list);
+	}
+	return repeated;
+}
+
 /** Everything that must survive: every ledger atom and every polarity rule. */
-export function checkFidelity(source: string, output: string, ledger?: Ledger): FidelityReport {
+export function checkFidelity(source: string, output: string, ledger?: Ledger, superseded: Iterable<string> = []): FidelityReport {
 	const sourceAtoms = extractAtoms(source);
 	const expected = ledger ?? buildLedger(source);
 	const sourceKeys = new Set(sourceAtoms.map((occurrence) => occurrence.key));
 	const outputAtoms = extractAtoms(output);
 	const outputKeys = new Set(outputAtoms.map((occurrence) => occurrence.key));
-	const absent = expected.atoms.filter((key) => !outputKeys.has(key));
+	const supersededSet = new Set(superseded);
+	const absent = expected.atoms.filter((key) => !outputKeys.has(key) && !supersededSet.has(key));
 	const unknown = [...outputKeys].filter((key) => !sourceKeys.has(key));
 
 	const outputLines = String(output ?? "").split(/\r?\n/);
@@ -478,6 +522,7 @@ export function checkFidelity(source: string, output: string, ledger?: Ledger): 
 		const words = new Set(contentWords(line));
 		const lineKeys = new Set(atoms.map((atom) => atom.key));
 		for (const atom of atoms) {
+			if (supersededSet.has(atom.key)) continue; // explicitly updated by the delta; old value not required
 			const candidates = sourceByKey.get(atom.key) ?? [];
 			const anchored = candidates.some((candidate) => contentWords(candidate.line).some((word) => words.has(word)));
 			if (!anchored) {

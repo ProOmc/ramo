@@ -56,10 +56,19 @@ function fixture(t, profileId, chat) {
 	return {service, cwd, events};
 }
 
-test('shell tier map: 4B and 9B are R, qwen36 is B, unknown and API ids default to R', () => {
+test('shell tier map: 4B and 9B are R, qwen36/Qwen4/Unbound are B, unknown and API ids default to R', () => {
 	assert.equal(shellTierForProfile(R_ID), 'R');
 	assert.equal(shellTierForProfile('ollama:heretic-9b-vision'), 'R');
 	assert.equal(shellTierForProfile(B_ID), 'B');
+	assert.equal(shellTierForProfile('qwen4-35b-a3b'), 'B');
+	assert.equal(shellTierForProfile('qwen4'), 'B');
+	// the owner’s rule: every Qwen4 profile (any engine) gets full permissions.
+	assert.equal(shellTierForProfile('qwen4-basalt'), 'B');
+	assert.equal(shellTierForProfile('qwen4basalt'), 'B');
+	assert.equal(shellTierForProfile('Qwen4-35B-A3B-NVFP4.basalt'), 'B');
+	assert.equal(shellTierForProfile('inkling-unbound-v3'), 'B');
+	assert.equal(shellTierForProfile('inkling-unbound-v3-polystrata'), 'B');
+	assert.equal(shellTierForProfile('inkling-2-mini'), 'B');
 	assert.equal(shellTierForProfile('api:anything'), 'R');
 	assert.equal(shellTierForProfile('bonsai2'), 'R');
 	assert.equal(shellTierForProfile(''), 'R');

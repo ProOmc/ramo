@@ -1,24 +1,43 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShell } from '../lib/hooks';
 import { Turn } from './Turn';
-import { assistantApi } from '../lib/chat';
-import { transcriptMatches } from '../lib/conversations';
+import { assistantApi, type ChatRecord } from '../lib/chat';
+import { attemptPartialText, chatTitle, filterAndSortChats, relativeChatDate, sameText, transcriptMatches } from '../lib/conversations';
 import { gatherInlineRuns, type ActivityRun } from '../lib/activity';
+import { Core, CoreReadout, useCoreStatus } from '../layout/Core';
 import { ActivityTimeline } from './ActivityTimeline';
 import { renderMarkdown } from '../lib/markdown';
 import { FileCards } from './FileCards';
+import { BrowserLiveCard } from '../browser/BrowserLiveCard';
+import { ChatWelcome } from './ChatWelcome';
+import { copyText } from '../lib/clipboard';
 
 function Welcome() {
-  return (
-    <div className="oc-empty-state">
-      <h1>What are we working on?</h1>
-      <p>Ask a question, attach a file, or tell Ramo what to build. Ctrl+N starts a fresh chat; Ctrl+/ shows every shortcut.</p>
-    </div>
-  );
+  const { chatVersion, bumpChat, setPage, showToast, endDraftChat } = useShell();
+  const assistant = assistantApi() as {
+    selectChatSession?: (id:string)=>Promise<string>;
+    engine?: {store?:{data?:{chats?:ChatRecord[];activeChatId?:string}}};
+  } | undefined;
+  const store = assistant?.engine?.store?.data;
+  const chats = store?.chats || [];
+  const active = store?.activeChatId || 'main';
+  const recent = useMemo(() => filterAndSortChats(chats, {visibility:'active',activeId:active})
+    .filter(chat=>chat.id!==active && chat.messages?.length).slice(0,3)
+    .map(chat=>({id:chat.id,title:chatTitle(chat),date:relativeChatDate(Number(chat.updated??chat.created??0),Date.now())})),
+  [chats,active,chatVersion]);
+
+  const openChat=async(id:string)=>{
+    try {endDraftChat();await assistant?.selectChatSession?.(id);bumpChat();setPage('home')}
+    catch(error){showToast(error instanceof Error?error.message:String(error))}
+  };
+  return <ChatWelcome recent={recent} onOpen={id=>void openChat(id)} />;
 }
 
 export function HomePage() {
-  const { messages, busy, liveText, liveThinking, chatVersion, activeChatId, pendingUser } = useShell();
+  const [coreOpen, setCoreOpen] = useState(false);
+  const core = useCoreStatus();
+
+  const { messages, busy, liveText, liveThinking, chatVersion, activeChatId, pendingUser, pendingChatId, pendingAttachments, chat } = useShell();
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const stickRef = useRef(true);
@@ -41,7 +60,7 @@ export function HomePage() {
       const block = button.closest('.oc-code-block');
       const code = block?.querySelector('pre code')?.textContent ?? '';
       if (!code) return;
-      void navigator.clipboard?.writeText(code).then(() => {
+      void copyText(code).then(() => {
         const previous = button.textContent ?? 'Copy block';
         button.textContent = 'Copied!';
         button.classList.add('is-copied');
@@ -55,10 +74,17 @@ export function HomePage() {
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return undefined;
+    let lastTop = el.scrollTop;
     const onScroll = () => {
-      const away = el.scrollHeight - el.scrollTop - el.clientHeight >= 240;
-      stickRef.current = !away;
-      setShowJump(away);
+      const top = el.scrollTop;
+      const distance = el.scrollHeight - top - el.clientHeight;
+      // Any upward scroll releases the stick immediately, even a few px;
+      // scrolling back to the very bottom re-engages it. (The old 240px
+      // threshold meant streaming updates always won the race back down.)
+      if (top < lastTop - 2) stickRef.current = false;
+      else if (distance <= 24) stickRef.current = true;
+      lastTop = top;
+      setShowJump(!stickRef.current);
     };
     el.addEventListener('scroll', onScroll, { passive: true });
     lengthRef.current = messages.length;
@@ -124,7 +150,30 @@ export function HomePage() {
     stickRef.current = true;
   };
 
-  const empty = messages.length === 0 && !busy;
+  const sessionChatId = assistantApi()?.session?.chatId;
+  const liveHere = !!sessionChatId && sessionChatId === activeChatId;
+  // The in-flight user message survives chat switches two ways: the optimistic
+  // row for this app run, and the persisted attempt (updated as the turn
+  // streams) so returning to the chat still shows what was sent.
+  const pendingHere = !!pendingUser && (!pendingChatId || pendingChatId === activeChatId);
+  const attempt = chat?.attempt;
+  const attemptState = String(attempt?.status || '');
+  const attemptShown = ['running', 'interrupted', 'failed', 'partial'].includes(attemptState);
+  const attemptUser = attemptShown ? String(attempt?.user || '') : '';
+  // The attempt is a fallback for a message not in the transcript yet; once the
+  // turn is persisted it must not render a second copy at the end.
+  // A stored attempt is only a fallback for a message the transcript does not
+  // already contain.
+  const attemptAlreadyShown = !!attemptUser && messages.some((message) => sameText(message.user, attemptUser));
+  const attemptFallback = attemptUser && !attemptAlreadyShown ? attemptUser : null;
+  const inFlightUser = pendingHere ? pendingUser : (liveHere || (attemptShown && attemptState !== 'running')) ? attemptFallback : null;
+  // Partial retention: a stopped or failed turn keeps the text it produced -
+  // but only while the turn has no saved answer. The saved answer sits on the
+  // same row as its user message, and the partial's segments are concatenated
+  // without separators, so the answer check and the text match live in one
+  // tested helper (attemptPartialText).
+  const attemptPartial = attemptPartialText(messages, attempt);
+  const empty = messages.length === 0 && !(busy && liveHere) && !(inFlightUser && (!sessionChatId || liveHere)) && !(liveHere && (liveText || liveThinking));
   const liveRun = (assistantApi() as { session?: { turn?: { activity?: ActivityRun } } } | undefined)?.session?.turn?.activity;
   const liveRows = liveRun ? gatherInlineRuns(activeChatId, messages, liveRun) : [];
   const liveRunRow = liveRows.find((row) => row.index === messages.length);
@@ -133,10 +182,12 @@ export function HomePage() {
 
   return (
     <div className="ramo-chat-shell">
+      <div className="oc-chat-workspace-bar"><div className="ramo-chat-title"><strong>{(chat && chat.title && messages.length) ? chatTitle(chat) : 'Ramo'}</strong></div><CoreReadout reading={core} open={coreOpen} onToggle={() => setCoreOpen(!coreOpen)} /></div>
+      {coreOpen && <Core {...core} />}
       {messages.length > 0 ? <button type="button" className="oc-transcript-find" title="Search this conversation (Ctrl+F)" aria-label="Search this conversation" aria-expanded={searchOpen} onClick={() => { setSearchOpen((open) => !open); if (!searchOpen) window.setTimeout(() => searchRef.current?.focus(), 0); }}>Find</button> : null}
       {searchOpen ? (
         <div className="oc-transcript-search" role="search">
-          <input ref={searchRef} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} onKeyDown={(event) => {
+          <input ref={searchRef} spellCheck={false} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} onKeyDown={(event) => {
             if (event.key === 'Enter') { event.preventDefault(); nextMatch(event.shiftKey ? -1 : 1); }
             if (event.key === 'Escape') { event.preventDefault(); setSearchOpen(false); }
           }} placeholder="Find in this chat" aria-label="Find in this chat" />
@@ -154,18 +205,26 @@ export function HomePage() {
               <Turn message={message} index={index} />
             </div>
           ))}
-          {pendingUser ? (
+          <BrowserLiveCard />
+          {inFlightUser && (!sessionChatId || liveHere) ? (
             <article className="ramo-w-chat user ramo-w-pending" data-pending="true">
-              <div className="oc-speaker">YOU · sending</div>
-              <div className="oc-response-body"><div dangerouslySetInnerHTML={{ __html: renderMarkdown(pendingUser) }} /></div>
+              <div className="oc-speaker">{pendingHere ? 'Sending…' : attemptState === 'running' ? 'In progress' : 'Incomplete'}</div>
+              <div className="oc-response-body"><div dangerouslySetInnerHTML={{ __html: renderMarkdown(inFlightUser) }} /></div>
+              {pendingHere && pendingAttachments.length ? <div className="oc-pending-attachments">{pendingAttachments.map((file, at) => <span key={at} className="oc-pending-attachment" data-kind={file.kind}>{file.name}</span>)}</div> : null}
             </article>
           ) : null}
-          {busy && !streaming && !showActivity ? (
+          {attemptPartial ? (
+            <article className="ramo-w-chat assistant ramo-w-attempt" data-attempt="true">
+              <div className="oc-speaker">{attemptState === 'failed' ? 'Reply failed' : 'Reply stopped'}</div>
+              <div className="oc-response-body"><div dangerouslySetInnerHTML={{ __html: renderMarkdown(attemptPartial) }} /></div>
+            </article>
+          ) : null}
+          {busy && liveHere && !streaming && !showActivity ? (
             <div className="oc-working-note" role="status"><span className="oc-working-dot" aria-hidden="true" />Ramo is working…</div>
           ) : null}
-          {busy && (streaming || showActivity) ? (
+          {busy && liveHere && (streaming || showActivity) ? (
             <article className="ramo-w-chat assistant ramo-w-chat-live" data-oc-turn-index={String(messages.length)}>
-              <div className="oc-speaker">RAMO · LIVE</div>
+              
               <div className="oc-response-body">
                 {liveText ? <div className="oc-live-text" dangerouslySetInnerHTML={{ __html: renderMarkdown(liveText) }} /> : null}
                 {showActivity ? <ActivityTimeline run={liveRunRow} busy /> : null}

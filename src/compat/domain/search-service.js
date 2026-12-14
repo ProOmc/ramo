@@ -5,7 +5,13 @@ class SearchService {
     constructor(host,transport,router){this.host=host;this.transport=transport;this.router=router;}
     async anySearch(query,signal,options={}){const {body,provider_query}=buildAnySearchSearchRequest(query,options);let result,transport_mode='';try{const response=await anySearchRequest(this.transport,this.host,'search',body,signal,30000);result=response.result;transport_mode=response.transport_mode;}catch(e){throw markAnySearchFailure(e,'search');}if(result?.code!==undefined&&Number(result.code)!==0)throw anySearchResponseError(result,'search');return {...result,_provider:'anysearch',_provider_query:provider_query,_transport_mode:transport_mode};}
 
-    async webSearch(query,signal,options={}){try{return await this.anySearch(query,signal,options);}catch(error){if(!tavilyCredential(this.host).key||signal?.aborted)throw error;try{return await tavilySearchRequest(this.transport,this.host,query,options,signal);}catch(reserveError){reserveError.message='AnySearch failed; Tavily reserve also failed: '+redactProviderMessage(reserveError?.message);throw reserveError;}}}
+    async webSearch(query,signal,options={}){
+      const fresh=options?.fresh===true;
+      if(fresh&&tavilyCredential(this.host).key&&!signal?.aborted){
+        try{const r=await tavilySearchRequest(this.transport,this.host,query,{...options,max_results:options?.max_results||10,time_range:'week',max_age_hours:24*7},signal);return {...r,escalation:{triggered:true,tavilyTriggered:true,fresh,why:'fresh',tavilyResultsCount:researchArray(r?.data?.results).length}};}catch(freshError){/* fall back to AnySearch + reserve */}
+      }
+      try{const r=await this.anySearch(query,signal,options);const rows=researchArray(r?.data?.results).slice(0,8);const terms=contentTerms(query);const hay=rows.map(x=>text(x?.title)+' '+text(x?.url)+' '+text(x?.snippet||x?.content)).map(text=>text.toLowerCase());const hits=terms.filter(t=>hay.some(h=>h.includes(t))).length;if(terms.length&&!hits&&tavilyCredential(this.host).key&&!signal?.aborted){try{const backstop=await tavilySearchRequest(this.transport,this.host,query,{...options,time_range:fresh?'week':undefined,max_age_hours:fresh?24*7:undefined},signal);return {...backstop,escalation:{triggered:true,tavilyTriggered:true,fresh,why:'zero_keyword_hits',tavilyResultsCount:researchArray(backstop?.data?.results).length}};}catch(_){/* keep original */}}return r;}catch(error){if(!tavilyCredential(this.host).key||signal?.aborted)throw error;try{return await tavilySearchRequest(this.transport,this.host,query,options,signal);}catch(reserveError){reserveError.message='AnySearch failed; Tavily reserve also failed: '+redactProviderMessage(reserveError?.message);throw reserveError;}}
+    }
 
     cached(lane,input){
       // Fresh/current requests and explicit refreshes must hit the provider.
@@ -52,7 +58,7 @@ class SearchService {
           result=await fetchOpenAlex(retry_query);provider_query=retry_query;
         }
       }else{
-        try{result=await this.webSearch(query,signal,{max_results:10,format:'markdown',tag:options?.anysearch_tag,zone:options?.zone,language:options?.language,params:options?.anysearch_params,date_start:options?.date_start,date_end:options?.date_end,date_filter_mode:options?.date_filter_mode||'none',temporal_news:!!options?.temporal_news,source_restrictions:options?.source_restrictions||{},preferred_domains:options?.preferred_domains||[]});}
+        try{result=await this.webSearch(query,signal,{max_results:10,format:'markdown',tag:options?.anysearch_tag,zone:options?.zone,language:options?.language,params:options?.anysearch_params,date_start:options?.date_start,date_end:options?.date_end,date_filter_mode:options?.date_filter_mode||'none',temporal_news:!!options?.temporal_news,fresh:!!options?.fresh,source_restrictions:options?.source_restrictions||{},preferred_domains:options?.preferred_domains||[]});}
         catch(e){const failure=markAnySearchFailure(e,'search'),details=providerFailureDetails(failure);report(query,[],{status:'provider_failed',provider:'anysearch',error:details.message||'Search provider failed'});return {schema:4,lane,query,status:'provider_failed',result_kind:'SEARCH_PROVIDER_FAILED',failure_kind:'SEARCH_PROVIDER_FAILED',provider_error:details,verification:'unavailable',sources:[],cached:false,checked_at:new Date().toISOString(),provider_query:query,retry_query:'',request_id:details.request_id,response_time:0,usage:{},date_start:options?.date_start||'',date_end:options?.date_end||'',date_filter_mode:options?.date_filter_mode||'none',temporal_news:!!options?.temporal_news,auth_mode:anySearchCredential(this.host).source};}
         provider_query=text(result?._provider_query||query);
       }

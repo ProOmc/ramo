@@ -70,3 +70,31 @@ test('undo refuses a recorded path outside the project', async (t) => {
   await assert.rejects(service.request('undo', { entryId: 'missing' }), /No undo points|not found/);
   await waitFor(() => true);
 });
+
+test('undo refuses instead of deleting when the pre-edit file was too large to snapshot', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ramo-undo-big-'));
+  const cwd = path.join(tmp, 'project');
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(path.join(cwd, 'big.txt'), 'x'.repeat(1024 * 1024 + 10));
+  const dataDir = path.join(tmp, 'data');
+  const model = { id: 'fixture', model: 'fixture', label: 'Fixture', context: 16384 };
+  let requests = 0;
+  const service = new WorkService({
+    appDir: path.resolve('app'), dataDir, models: async () => [model], hostTool: async () => ({ ok: true }),
+    chat: async (_m, _body, { onChunk }) => {
+      requests += 1;
+      if (requests === 1) call(onChunk, 'write', { path: 'big.txt', content: 'small' });
+      else chunk(onChunk, 'Done.');
+    },
+  });
+  t.after(async () => { await service.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+
+  await service.request('open', { cwd, trusted: true, permission: 'full', mode: 'project', model: 'fixture' });
+  await service.request('prompt', { text: 'Shrink the big file', model: 'fixture' });
+  assert.equal(fs.readFileSync(path.join(cwd, 'big.txt'), 'utf8'), 'small');
+
+  const points = await service.request('undo_status');
+  assert.equal(points.length, 1, 'undo point recorded');
+  await assert.rejects(service.request('undo', { entryId: points[0].id }), /too large/);
+  assert.equal(fs.readFileSync(path.join(cwd, 'big.txt'), 'utf8'), 'small', 'edited file left untouched, not deleted');
+});

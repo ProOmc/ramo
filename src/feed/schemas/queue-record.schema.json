@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ramo.local/feed/queue-record.schema.json",
+  "title": "Feed queue record (one line of queue.jsonl)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["post_id", "url", "author", "found_by", "query", "liked", "saved_at", "collector_note"],
+  "properties": {
+    "post_id": { "type": "string", "minLength": 1, "description": "X post id; the dedup key." },
+    "url": { "type": "string", "format": "uri", "pattern": "^https?://" },
+    "author": { "type": "string", "minLength": 1, "description": "Handle, e.g. @example." },
+    "found_by": { "enum": ["for_you", "following", "search", "trusted", "web"] },
+    "query": { "type": ["string", "null"], "description": "The search query when found_by is search, else null." },
+    "liked": { "type": "boolean", "description": "Whether Ramo liked it (capped separately from saving)." },
+    "saved_at": { "type": "string", "format": "date-time", "description": "ISO date-time with offset." },
+    "collector_note": { "type": "string", "minLength": 1, "description": "One line: why this matched." }
+  }
+}

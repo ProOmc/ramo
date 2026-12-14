@@ -1,3 +1,4 @@
+import { useRamoDialog } from './RamoDialog';
 /**
  * Add/Edit an API model saved on this machine.
  *
@@ -45,6 +46,7 @@ function errorMessage(error: unknown): string {
 }
 
 export function ApiModelDialog({ onClose }: { onClose: () => void }) {
+  const { confirmAction } = useRamoDialog();
   const [profiles, setProfiles] = useState<ApiProfile[]>([]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
@@ -154,7 +156,7 @@ export function ApiModelDialog({ onClose }: { onClose: () => void }) {
 
   const remove = async () => {
     if (!editingId) return;
-    if (!window.confirm('Delete this API model profile? The saved key is also removed from this computer.')) return;
+    if (!await confirmAction({ title: 'Delete this API model?', description: 'The saved profile and its key will be removed from this computer.', accept: 'Delete model', danger: true })) return;
     setBusy(true);
     try {
       await (window as unknown as { ramoDesktop?: { apiProviders: { remove: (id: string) => Promise<unknown> } } })
@@ -227,7 +229,7 @@ export function ApiModelDialog({ onClose }: { onClose: () => void }) {
           <h2>{editingId ? 'Edit API model' : 'Add an API model'}</h2>
           <button type="button" className="oc-shell-button" aria-label="Close panel" onClick={onClose}>Close</button>
         </div>
-        <p className="oc-dialog-help">API keys stay on this computer, encrypted by your OS. They are never written into chats, exports or screenshots.</p>
+        <p className="oc-dialog-help">API keys stay in plain text in this computer's app-data folder so scripts can configure Ramo. Anything that can read that folder can read them. They are never written into chats, exports or screenshots.</p>
 
         <div style={{ overflowY: 'auto', maxHeight: '55vh', paddingRight: 2 }}>
         {loading ? <p className="oc-dialog-help" role="status">Loading saved API models…</p> : null}

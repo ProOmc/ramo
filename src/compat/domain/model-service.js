@@ -27,13 +27,13 @@ class ModelService {
       return out;
     }
     _openAIRequest(body){
-      const o=body?.options||{},profile=this.profile(body?.model),apiProfile=profile?.kind==='api',req={model:apiProfile?profile.providerModel:text(body?.model||'bonsai2'),messages:researchArray(body?.messages).map(m=>this._openAIMessage(m)),stream:false,max_tokens:Math.max(1,Number(o.num_predict)||2048),temperature:Number.isFinite(Number(o.temperature))?Number(o.temperature):0.2,top_p:Number.isFinite(Number(o.top_p))?Number(o.top_p):0.9};
+      const o=body?.options||{},profile=this.profile(body?.model),apiProfile=profile?.kind==='api',req={model:apiProfile?profile.providerModel:text(body?.model||'inkling-unbound-v3'),messages:researchArray(body?.messages).map(m=>this._openAIMessage(m)),stream:false,max_tokens:-1,temperature:Number.isFinite(Number(o.temperature))?Number(o.temperature):0.2,top_p:Number.isFinite(Number(o.top_p))?Number(o.top_p):0.9};
       const optionKeys=apiProfile?['presence_penalty','frequency_penalty','seed']:['top_k','min_p','presence_penalty','frequency_penalty','repeat_penalty','repeat_last_n','seed'];
       for(const key of optionKeys)if(o[key]!==undefined&&Number.isFinite(Number(o[key])))req[key]=Number(o[key]);
       const systems=req.messages.filter(m=>m.role==='system');if(systems.length){req.messages=[{role:'system',content:systems.map(m=>m.content).join('\n\n')},...req.messages.filter(m=>m.role!=='system')];}
       if(Array.isArray(body?.tools)&&body.tools.length){req.tools=body.tools;req.tool_choice='auto';}
       if(body?.format){if(body.format==='json')req.response_format={type:'json_object'};else if(typeof body.format==='object')req.response_format={type:'json_schema',json_schema:{name:'ramo_response',strict:true,schema:body.format}};}
-      const think=body?.think;if(typeof think==='string'&&think&&!['false','off','none','0'].includes(think.toLowerCase()))req.reasoning_effort=think;else if(think===true)req.reasoning_effort='medium';else if(think===false)req.reasoning_effort='none';
+      const think=body?.think;if(think!==undefined)req.chat_template_kwargs={enable_thinking:!(think===false||['false','off','none','0'].includes(String(think).toLowerCase()))};
       // llama.cpp's auto/legacy mode can stream an implicit reasoning prefix in content.
       // Request its structured reasoning channel rather than guessing from answer text.
       if(this.profile(body?.model)?.kind==='llama'||this.profile(body?.model)?.id==='qwen36'||/^qwen36-tune$/i.test(text(body?.model)))req.reasoning_format='deepseek';
@@ -99,11 +99,29 @@ class ModelService {
       const inferenceURL=configuredProfile?.kind==='api'?configuredProfile.endpoint:chatCompat?this.openAIResearchURL(body.model):/^research/i.test(lane)&&this.researchBackend(body.model)==='openai'?this.openAIResearchURL(body.model):this.url();
       if(configuredProfile?.kind!=='api')RamoHarnessCore.localEndpoint(inferenceURL);
       const accumulator=new RamoHarnessCore.ToolAccumulator();
-      const native=body._ldrNative===true;const hardMs=native?Math.max(1,Number(timeout)||60000):Math.max(1000,Number(timeout)||60000)+15000,callController=new AbortController();let hardTimer=null,watchdogFired=false;
+      const native=body._ldrNative===true;const callController=new AbortController();let hardTimer=null,watchdogFired=false;
       let rejectAbort;const cancelled=new Promise((_,reject)=>{rejectAbort=reject;});
       const parentAbort=()=>{callController.abort();rejectAbort(Object.assign(Error('Cancelled'),{error_class:'cancelled'}));};if(signal?.aborted)throw Object.assign(Error('Cancelled'),{error_class:'cancelled'});signal?.addEventListener('abort',parentAbort,{once:true});
-      const watchdog=new Promise((_,reject)=>{hardTimer=setTimeout(()=>{watchdogFired=true;callController.abort();const e=Error((configuredProfile?.kind==='api'?'API model':'Local model')+' call exceeded hard watchdog ('+lane+').');e.code='MODEL_WATCHDOG_TIMEOUT';e.error_class='timeout';reject(e);},hardMs);});
+      // No hard watchdog: a model call may take as long as it needs (a 90k+
+      // prefill can run for many minutes). Stop is the only way to cancel.
+      const watchdog=new Promise(()=>{});
       const research=/^research/i.test(lane),researchId=this.host.session?.job?.id||'',callId='MC'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,6),startedAt=researchNow(),startedMs=Date.now(),requestBody={...body},requestText=researchArray(body.messages).map(m=>String(m.role||'').toUpperCase()+': '+text(m.content)).join('\n\n'),openAIResearch=chatCompat||research&&this.researchBackend(body.model)==='openai';
+      // Never ask for more output than can physically fit. A near-full
+      // max_tokens (or -1, or a reasoning-inflated budget) plus a long prompt
+      // is rejected outright by the local server instead of being truncated.
+      // Estimate conservatively (chars/3) and leave a margin.
+      try{
+        const numCtx=Number(requestBody.options?.num_ctx)||Number(this.host?.harness?.settings?.()?.context)||0;
+        const requested=Number(requestBody.options?.num_predict??requestBody.max_tokens);
+        if(numCtx>0){
+          const chars=JSON.stringify({messages:requestBody.messages||[],tools:requestBody.tools||[]}).length;
+          const room=Math.max(256,Math.floor(numCtx-Math.ceil(chars/3)-1024));
+          if(!Number.isFinite(requested)||requested<0||requested>room){
+            if(requestBody.options&&'num_predict' in requestBody.options)requestBody.options.num_predict=room;
+            else requestBody.max_tokens=room;
+          }
+        }
+      }catch(_){/* leave the request as-is */}
       const activityOwner=this.host.session,activityChat=activityOwner?.chatId||null,activityTurn=activityOwner?.turn?.index,activityId=activityOwner?.turn?.activity?.id;
       delete requestBody._ldrNative;delete requestBody._chatStream;let thinkingText='',contentText='',firstChunkAt=0,firstThinkingAt=0,firstContentAt=0,streamFallback=false,r=null,status='ok',failure=null;
       const emit=(type,extra={})=>{const work=globalThis.__ramoInferenceMeter?.active?.[callId];if(work&&type==='model_thinking_chunk')work.phase='think';if(work&&type==='model_content_chunk')work.phase='generate';if(signal?.aborted&&type!=='model_error')return;try{this.host.researchEvents?.emit({type,call_id:callId,research_id:researchId,chat_id:activityChat,turn_index:activityTurn,turn_id:activityId,stage:lane,model:body.model,model_role:this.host.session?.job?.engine==='agent_v2'?'lead':body.model===this.host.session?.job?.settings?.report_model?'reporter':'worker',at:researchNow(),...extra});}catch(_){}};
@@ -160,13 +178,13 @@ class ModelService {
       if(this.researchLock)throw Error('The research reporter currently owns the model connection.');
       const thinking=!jsonMode&&!!this.host.liveThinking;
       const base={model:this.smallModel(),stream:false,think:thinking,keep_alive:'5m',...(jsonMode?{format:'json'}:{}),options:{num_ctx:16384,num_predict:jsonMode?350:(thinking?8192:800)},messages};
-      try{return await this.request(base,signal,jsonMode?'json':'chat',thinking?300000:90000);}
+      try{return await this.request(base,signal,jsonMode?'json':'chat',0);}
       catch(e){
         // Thinking uses the same generation pool as the answer. Recover a complete response
         // if a model spends that pool solely on reasoning or reaches its token limit.
         if(!thinking||!['THINKING_ONLY','OUTPUT_TRUNCATED'].includes(e?.code)||signal?.aborted)throw e;
         const finish={...base,think:false,options:{...base.options,num_predict:4096},messages:[{role:'system',content:'Provide the complete user-facing answer directly. Do not output hidden reasoning. Preserve factual uncertainty and any source constraints.'},...messages]};
-        return this.request(finish,signal,'chat_final_answer',180000);
+        return this.request(finish,signal,'chat_final_answer',0);
       }
     }
     async structured(messages,schema,signal,lane='memory',maxTokens=320,think=false){
@@ -186,17 +204,14 @@ class ModelService {
         if(keepAlive===0){this.lifecycle.current_model='';this.lifecycle.load_state='unloaded';}else this.touched(model);
       }catch(e){this.lifecycle.load_state='failed';this.lifecycle.error=e.message;throw e;}
     }
-    reportThink(settings,level='high'){
-      // Speed/quality balance: high-reasoning stages still think. Routine verification,
-      // formatting and local synthesis can explicitly request "off". GPT-OSS keeps its
-      // string reasoning levels; Qwen-style Ollama models use boolean thinking.
-      const requested=text(settings?.think_level||level||'high').toLowerCase();
-      if(['off','false','none','0'].includes(requested))return false;
-      if(/gpt[-_ ]?oss/i.test(text(settings?.report_model)))return ['low','medium','high'].includes(requested)?requested:'high';
-      return requested==='high';
+    reportThink(settings,level='on'){
+      // Thinking is binary throughout the harness; legacy saved level names
+      // normalize to on rather than becoming backend effort parameters.
+      const requested=text(settings?.think_level||level||'on').toLowerCase();
+      return !['off','false','none','0'].includes(requested);
     }
     async reportStructured(messages,schema,settings,signal,lane='research_report_plan',maxTokens=3200){
-      const defaultLevel=/sentence_support|editor|report_blueprint|synthesis_batch/i.test(lane)?'off':/adjudicator/i.test(lane)?'medium':'high',level=settings?.think_level||defaultLevel;
+      const defaultLevel=/sentence_support|editor|report_blueprint|synthesis_batch/i.test(lane)?'off':'on',level=settings?.think_level||defaultLevel;
       const base={model:settings.report_model,stream:false,keep_alive:'5m',format:schema,messages,options:{num_ctx:settings.context,num_predict:maxTokens,temperature:.15,top_p:.85,top_k:20}};
       let result;try{result=await this.request({...base,think:this.reportThink(settings,level)},signal,lane,15*60*1000);}
       catch(e){if(e?.code==='THINKING_ONLY'||e?.code==='EMPTY_MODEL_RESPONSE'||(U140_MASTER_ENABLE&&e?.code==='OUTPUT_TRUNCATED')){const condensed=e?.code==='OUTPUT_TRUNCATED'?[{role:'system',content:'Return concise valid JSON. Use short evidence-linked findings, omit repetition and optional elaboration; preserve all required IDs and fields.'},...messages]:messages;result=await this.request({...base,messages:condensed,think:false,options:{...base.options,temperature:.08}},signal,lane+'_finalize',15*60*1000);}else throw e;}
@@ -204,16 +219,16 @@ class ModelService {
     }
     async reportStructuredFast(messages,schema,settings,signal,lane='research_report_fast',maxTokens=2600){const result=await this.request({model:settings.report_model,stream:false,think:false,keep_alive:'5m',format:schema,messages,options:{num_ctx:settings.context,num_predict:maxTokens,temperature:.45,top_p:.85,top_k:20}},signal,lane,15*60*1000);const parsed=modelJSON(result,null);if(!parsed||typeof parsed!=='object')throw Error('Fast structured report stage returned invalid JSON');return parsed;}
 
-    async reportProse(messages,settings,signal,lane='research_report_prose',maxTokens=8192){
-      return this.request({model:settings.report_model,stream:false,think:false,keep_alive:'5m',messages,options:{num_ctx:settings.context,num_predict:maxTokens,temperature:.68,top_p:.85,top_k:20,repeat_penalty:1.03}},signal,lane,15*60*1000);
+    async reportProse(messages,settings,signal,lane='research_report_prose'){
+      return this.request({model:settings.report_model,stream:false,think:false,keep_alive:'5m',messages,options:{num_ctx:settings.context,num_predict:-1,temperature:.68,top_p:.85,top_k:20,repeat_penalty:1.03}},signal,lane,15*60*1000);
     }
-    async reportAnalyticalProse(messages,settings,signal,lane='research_report_analysis',maxTokens=8192){
-      const level=settings?.think_level||'high',base={model:settings.report_model,stream:false,think:this.reportThink(settings,level),keep_alive:'5m',messages,options:{num_ctx:settings.context,num_predict:maxTokens,temperature:.78,top_p:.90,top_k:20,repeat_penalty:1.02,...(settings.analysis_sampling||{})}};
+    async reportAnalyticalProse(messages,settings,signal,lane='research_report_analysis'){
+      const level=settings?.think_level||'on',base={model:settings.report_model,stream:false,think:this.reportThink(settings,level),keep_alive:'5m',messages,options:{num_ctx:settings.context,num_predict:-1,temperature:.78,top_p:.90,top_k:20,repeat_penalty:1.02,...(settings.analysis_sampling||{})}};
       try{return await this.request(base,signal,lane,15*60*1000);}catch(e){if(e?.code==='THINKING_ONLY'||e?.code==='EMPTY_MODEL_RESPONSE')return this.request({...base,think:false,options:{...base.options,temperature:.64,top_p:.84}},signal,lane+'_finalize',15*60*1000);throw e;}
     }
     async report(messages,settings,signal){
-      const base={model:settings.report_model,stream:false,keep_alive:'5m',messages,options:{num_ctx:settings.context,num_predict:8192,temperature:1.0,top_p:.95,top_k:20}};
-      try{return await this.request({...base,think:this.reportThink(settings,'high')},signal,'research_report_large',15*60*1000);}
+      const base={model:settings.report_model,stream:false,keep_alive:'5m',messages,options:{num_ctx:settings.context,num_predict:-1,temperature:1.0,top_p:.95,top_k:20}};
+      try{return await this.request({...base,think:this.reportThink(settings,'on')},signal,'research_report_large',15*60*1000);}
       catch(e){if(e?.code==='THINKING_ONLY'||e?.code==='EMPTY_MODEL_RESPONSE')return this.request({...base,think:false},signal,'research_report_large_finalize',15*60*1000);throw e;}
     }
   }

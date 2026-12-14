@@ -73,7 +73,8 @@ class StateStore {
       const chat=this.activeChat(),entries=chat?.messages;
       if(!Array.isArray(entries)||!Number.isInteger(index)||index<0||index>=entries.length)return false;
       if(operation==='edit'&&(!String(updatedText||'').trim()||String(updatedText).length>16000))return false;
-      new RamoHarnessCore.Harness(this).fork('Before '+operation+' at message '+(index+1),false);
+      // Deleting or editing revises the conversation in place: no implicit
+      // branch is saved. the owner can still fork explicitly from a message.
       const old=entries.slice(index).map(m=>({...m}));
       if(operation==='edit'){
         const value=String(updatedText||'').trim();
@@ -107,7 +108,7 @@ class StateStore {
       c.toolRuns??=[];c.toolRuns.push({at:Date.now(),...entry});c.toolRuns=c.toolRuns.slice(-32);
       this.save();
     }
-    appendChatTurn(turn,answer){const c=this.activeChat();if(!c)return;c.messages??=[];c.messages.push({user:String(turn.raw||''),assistant:String(answer||''),at:Date.now(),...(turn.attachments?.length?{attachments:v33Clone(turn.attachments)}:{}),...(turn.toolResults?.length?{toolResults:v33Clone(turn.toolResults)}:{}),...(turn.activity?{activity:RamoHarnessCore.activitySnapshot(turn.activity)}:{}),status:turn.completionStatus||'complete'});if(c.title==='New chat')c.title=String(turn.raw||'').trim().replace(/\s+/g,' ').slice(0,48)||'New chat';}
+    appendChatTurn(turn,answer){const c=this.activeChat();if(!c)return;c.messages??=[];c.messages.push({user:String(turn.raw||''),assistant:String(answer||''),at:Date.now(),...(turn.attachments?.length?{attachments:v33Clone(turn.attachments)}:{}),...(turn.toolResults?.length?{toolResults:v33Clone(turn.toolResults)}:{}),...(turn.activity?{activity:RamoHarnessCore.activitySnapshot(turn.activity)}:{}),status:turn.completionStatus||'complete'});if(['','Main','New chat','New conversation'].includes(c.title||''))c.title=String(turn.raw||'').trim().replace(/\s+/g,' ').slice(0,72)||c.title;}
     _fact(f){
       const now=f?.updated||f?.mentioned_at||new Date().toISOString();
       return {
@@ -198,7 +199,7 @@ save(){
             this.storage.setItem(STORE,this._serializeLocalState(disk));
           }}catch(retry){for(const {item,old} of changed)item.activity=old;throw retry;}
         }
-        this.error='';return true;
+        this.error='';try{globalThis.__ramoChatsMirror?.();}catch(_){}return true;
       }catch(e){this.error='Local metadata save failed; existing durable records were not deleted: '+e.message;return false;}
     }
 transact(fn){try{fn(this.data);return this.save();}catch(e){this.error=e.message;throw e;}}

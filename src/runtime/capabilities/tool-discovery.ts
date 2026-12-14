@@ -25,6 +25,22 @@ export const CORE_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"find",
 	"grep",
 	"powershell",
+	// Reminders/schedules must be fully describable on first use: the schema
+	// stub-and-retry dance is a bad fit for "remind me in 10 minutes".
+	"automation_create",
+	"automation_list",
+	"automation_delete",
+	// Markdown authoring is a first-class output surface (reports/notes the
+	// model produces deliberately), so its schemas stay loaded like the
+	// file tools it composes.
+	"markdown_create",
+	"markdown_edit",
+	// Stub-driven recall: the stub points at this tool by name, so its schema
+	// must be loaded on first use without a discovery round-trip.
+	"recall_tool_output",
+	// Social reading is invoked by topic, not discovered mid-task; keep its
+	// one schema loaded (it is also the quota-aware path's only entry).
+	"social_read",
 ]);
 
 export const TOOL_INFO_NAME = "tool_info";
@@ -133,20 +149,41 @@ export function createToolInfoCapability(options: { declarations: () => ToolDecl
 		parameters: {
 			type: "object",
 			properties: {
-				name: { type: "string", description: "Exact tool name." },
+				// `name` accepts a single tool name OR an array of names (one round-trip).
+				name: {
+					oneOf: [
+						{ type: "string", description: "Exact tool name." },
+						{ type: "array", items: { type: "string" }, description: 'Batch of exact tool names, e.g. ["read","edit"].' },
+					],
+				},
 				query: { type: "string", description: "Substring of a tool name, when the exact name is unknown." },
 			},
 			additionalProperties: false,
 		},
 		async execute(_id, params): Promise<CapabilityResult> {
 			const all = options.declarations().filter((declaration) => declaration.name !== TOOL_INFO_NAME);
-			const name = String(params.name ?? "").trim();
 			const query = String(params.query ?? "").trim();
-			if (name) {
-				const exact = all.find((declaration) => declaration.name === name);
-				if (exact) return { content: [{ type: "text", text: describeTool(exact) }], details: {} };
+			// Accept `name` as string OR array; `names`... single-name call still works.
+			const rawName = params.name;
+			const names: string[] = Array.isArray(rawName)
+				? rawName.map((n) => String(n ?? "").trim()).filter(Boolean)
+				: (String(rawName ?? "").trim() ? [String(rawName ?? "").trim()] : []);
+			if (names.length > 0) {
+				const blocks: string[] = [];
+				const missing: string[] = [];
+				for (const name of names) {
+					const exact = all.find((declaration) => declaration.name === name);
+					if (exact) blocks.push(describeTool(exact));
+					else missing.push(name);
+				}
+				if (blocks.length > 0) {
+					const missingNote = missing.length ? `\n\n(No tool named: ${missing.join(", ")}. Available: ${all.map((entry) => entry.name).join(", ")})` : "";
+					// batch returns ALL requested schemas in ONE round-trip
+					return { content: [{ type: "text", text: blocks.join("\n\n") + missingNote }], details: { requested: names, returned: names.filter((n) => !missing.includes(n)), missing } };
+				}
+				// fall through to substring `query` fallback when no exact match
 			}
-			const needle = (query || name).toLowerCase();
+			const needle = (query || names[0] || "").toLowerCase();
 			if (needle) {
 				const matches = all.filter((declaration) => declaration.name.toLowerCase().includes(needle));
 				if (matches.length === 1) return { content: [{ type: "text", text: describeTool(matches[0]) }], details: {} };
@@ -161,7 +198,7 @@ export function createToolInfoCapability(options: { declarations: () => ToolDecl
 				}
 			}
 			return {
-				content: [{ type: "text", text: `No tool named ${name || query || "(none)"}. Available: ${all.map((entry) => entry.name).join(", ")}` }],
+				content: [{ type: "text", text: `No tool named ${names.join(",") || query || "(none)"}. Available: ${all.map((entry) => entry.name).join(", ")}` }],
 				details: {},
 				isError: true,
 			};

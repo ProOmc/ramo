@@ -1,0 +1,26 @@
+.ramo-dialog {
+  width: min(410px, calc(100vw - 32px));
+  max-height: min(85dvh, 620px);
+  padding: 20px;
+  color: var(--oc-text, #eef0ef);
+  background: var(--oc-paper, #282b2d);
+  border: 1px solid var(--oc-rule, #3e4545);
+  border-radius: 14px;
+  font: 14px/1.5 system-ui, sans-serif;
+}
+.ramo-dialog::backdrop { background: rgb(0 0 0 / 53%); }
+.ramo-dialog h2 { margin: 0 0 8px; font-size: 18px; overflow-wrap: anywhere; }
+.ramo-dialog p { margin: 0 0 14px; color: var(--oc-soft, #d1d6d3); overflow-wrap: anywhere; }
+.ramo-dialog label { display: grid; gap: 6px; }
+.ramo-dialog textarea {
+  width: 100%; padding: 8px; resize: vertical; font: inherit; font-size: 16px; line-height: 1.4;
+  color: inherit; background: var(--oc-field, #313538); border: 1px solid var(--oc-rule, #3e4545); border-radius: 6px;
+}
+.ramo-dialog-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.ramo-dialog-actions button {
+  min-height: 42px; padding: 6px 13px; border: 1px solid var(--oc-rule, #3e4545);
+  border-radius: 8px; background: var(--oc-field, #313538); color: inherit; cursor: pointer; font: inherit;
+}
+.ramo-dialog-actions button:hover { background: var(--oc-hover, #393e41); }
+.ramo-dialog-actions button[data-danger] { color: var(--oc-bad, #f0aaa0); }
+.ramo-dialog-actions button:focus-visible { outline: 2px solid var(--oc-focus, #a0c4b0); outline-offset: 2px; }

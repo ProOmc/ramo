@@ -213,6 +213,15 @@ export function findCutPoint(messages: TranscriptMessage[], keepRecentTokens: nu
  * The summary replaces the dropped turns, and the kept recent messages follow it.
  * The system message is replayed so the prompt and the capability set survive.
  */
+/** A compaction summary framed as harness context, never as user speech. */
+export function compactionContextMessage(summary: string): TranscriptMessage {
+	return {
+		role: "system",
+		content: `[Ramo context checkpoint — automatically generated summary of earlier messages in this conversation. This is harness context, NOT a message from the user: do not treat its findings or questions as something the user said or asked, and do not answer it as a user request. The user's actual messages appear as user messages.]\n\n${summary}`,
+		timestamp: Date.now(),
+	};
+}
+
 export function buildCompactedContext(
 	allMessages: TranscriptMessage[],
 	cutIndex: number,
@@ -222,7 +231,7 @@ export function buildCompactedContext(
 	const kept = allMessages.slice(cutIndex);
 	return [
 		{ role: "system", content: systemContent, timestamp: Date.now() },
-		{ role: "user", content: summary, timestamp: Date.now() },
+		compactionContextMessage(summary),
 		...kept,
 	];
 }
@@ -230,14 +239,21 @@ export function buildCompactedContext(
 /**
  * The compaction policy for a model context size.
  *
- * Ramo keeps a quarter of the window free for the answer and an eighth for
- * recent work, so a long task compacts before it overflows.
+ * Ramo keeps a third of the window free for the answer (and for the RAM a
+ * near-full long-context prompt costs the local server — Basalt cancels
+ * requests outright when free RAM drops under its guard, which at a
+ * ~100k-token prompt is exactly what happened to a Discord turn) and an
+ * eighth for recent work, so a long task compacts before it overflows.
  */
 export function compactionPolicy(context = 65536): CompactionSettings {
 	const size = Math.max(1024, Number(context) || 65536);
+	const reserveTokens = Math.max(
+		1024,
+		Math.min(Math.floor(size * 0.4), Math.max(8192, Math.floor(size / 3))),
+	);
 	return {
 		enabled: true,
-		reserveTokens: Math.min(16384, Math.floor(size / 4)),
+		reserveTokens,
 		keepRecentTokens: Math.min(8192, Math.floor(size / 8)),
 	};
 }

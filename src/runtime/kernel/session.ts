@@ -134,10 +134,16 @@ function now(): string {
 	return new Date().toISOString();
 }
 
+/** A session id safe to interpolate into a file name (no separators/traversal). */
+export function safeSessionId(id: string): string {
+	const clean = String(id).replace(/[^A-Za-z0-9-]/g, "-").slice(0, 64);
+	return clean || newId();
+}
+
 /** The file name of a session, sortable by creation time. */
 export function sessionFileName(id: string, timestamp = new Date()): string {
 	const stamp = timestamp.toISOString().replace(/:/g, "-").replace(/\./g, "-");
-	return `${stamp}_${id}.jsonl`;
+	return `${stamp}_${safeSessionId(id)}.jsonl`;
 }
 
 /**
@@ -150,7 +156,7 @@ export function sessionFileName(id: string, timestamp = new Date()): string {
 export class SessionStore {
 	readonly path: string;
 	readonly id: string;
-	readonly cwd: string;
+	cwd: string;
 	private header: SessionHeader;
 	private entries: SessionEntry[] = [];
 	/**
@@ -160,6 +166,13 @@ export class SessionStore {
 	 * so a branch continues where the user left it.
 	 */
 	private currentLeafId: string | undefined;
+	/** Entries already on disk; appends only write the tail (see flush). */
+	private persistedEntryCount = 0;
+	private headerPersisted = false;
+	/** Structural surgery (splice/header change) forces a whole-file rewrite. */
+	private needsRewrite = true;
+	/** Lines skipped at open because they did not parse (torn appends from a killed write). */
+	skippedLines = 0;
 
 	private constructor(path: string, header: SessionHeader, entries: SessionEntry[]) {
 		this.path = path;
@@ -167,12 +180,17 @@ export class SessionStore {
 		this.entries = entries;
 		this.id = header.id;
 		this.cwd = header.cwd;
+		if (entries.length > 0) {
+			this.persistedEntryCount = entries.length;
+			this.headerPersisted = true;
+			this.needsRewrite = false;
+		}
 	}
 
 	/** Create a new session file. */
 	static create(directory: string, cwd: string, options: { id?: string; parentSession?: string } = {}): SessionStore {
 		fs.mkdirSync(directory, { recursive: true });
-		const id = options.id ?? newId();
+		const id = safeSessionId(options.id ?? newId());
 		const created = new Date();
 		const header: SessionHeader = {
 			type: "session",
@@ -195,11 +213,30 @@ export class SessionStore {
 		const header = JSON.parse(lines[0]) as SessionHeader;
 		if (header.type !== "session") throw new Error("Expected a session header");
 		const entries: SessionEntry[] = [];
+		let skipped = 0;
 		for (const line of lines.slice(1)) {
-			const entry = JSON.parse(line) as SessionEntry;
+			let entry: SessionEntry;
+			try {
+				entry = JSON.parse(line) as SessionEntry;
+			} catch {
+				// A torn line (crash mid-append) must not brick the whole
+				// session: skip it and keep every entry that did parse.
+				skipped++;
+				continue;
+			}
 			if (entry && typeof entry.id === "string") entries.push(entry);
 		}
-		return new SessionStore(file, header, entries);
+		const store = new SessionStore(file, header, entries);
+		store.skippedLines = skipped;
+		// The leaf is the last entry in the file, whatever it is. A ramo_leaf
+		// marker is only the leaf when nothing was appended after it: after a
+		// navigation the conversation continues with entries parented to the
+		// marker, and honouring an older marker here would silently truncate
+		// everything said since the navigation. When the marker IS last, the
+		// branch walker follows its parentId to the rewound target.
+		const last = entries[entries.length - 1];
+		if (last) store.currentLeafId = last.id;
+		return store;
 	}
 
 	/** Find a session by id inside a directory. */
@@ -213,7 +250,19 @@ export class SessionStore {
 		for (const name of files) {
 			const file = path.join(directory, name);
 			try {
-				const header = JSON.parse(fs.readFileSync(file, "utf-8").split(/\r?\n/, 1)[0] ?? "") as SessionHeader;
+				// Header-only read: scanning a directory must not load every
+				// whole session file into memory.
+				const fd = fs.openSync(file, "r");
+				let header: SessionHeader;
+				try {
+					const buffer = Buffer.alloc(65536);
+					const n = fs.readSync(fd, buffer, 0, buffer.length, 0);
+					const text = buffer.subarray(0, n).toString("utf-8");
+					const nl = text.indexOf("\n");
+					header = JSON.parse((nl >= 0 ? text.slice(0, nl) : text).replace(/\r$/, "")) as SessionHeader;
+				} finally {
+					fs.closeSync(fd);
+				}
 				if (header.type === "session" && header.id === id) return file;
 			} catch {
 				// Skip files that are not readable sessions.
@@ -246,7 +295,7 @@ export class SessionStore {
 				// Skip unreadable sessions.
 			}
 		}
-		return sessions.sort((left, right) => right.created.getTime() - left.created.getTime());
+		return sessions.sort((left, right) => new Date(right.created).getTime() - new Date(left.created).getTime());
 	}
 
 	/** A summary of this session. */
@@ -290,11 +339,13 @@ export class SessionStore {
 	setLeaf(entryId: string): void {
 		if (!this.entries.some((entry) => entry.id === entryId)) throw new Error("The session entry was not found");
 		this.currentLeafId = entryId;
+		this.append({ type: "custom", customType: "ramo_leaf", data: { leafId: entryId }, parentId: entryId } as SessionEntryDraft);
 	}
 
 	/** Rewind the branch to its root, before any entry was recorded. */
 	resetLeaf(): void {
 		this.currentLeafId = "";
+		this.append({ type: "custom", customType: "ramo_leaf", data: { leafId: "" }, parentId: null } as SessionEntryDraft);
 	}
 
 	/** The entry the current branch ends at. */
@@ -381,16 +432,134 @@ export class SessionStore {
 		return this.append({ type: "compaction", ...compaction, ...(parentId === undefined ? {} : { parentId }) }) as CompactionEntry;
 	}
 
+	/**
+	 * Remove one whole turn (a user entry plus everything on the current
+	 * branch until the next user entry) and re-parent the following entry
+	 * to the turn's parent, so later turns stay on the branch. Used when a
+	 * Discord user deletes their message: only that turn leaves Ramo's
+	 * history, everything after it remains.
+	 */
+	removeTurn(userEntryId: string): boolean {
+		const branch = this.branchEntries();
+		const start = branch.findIndex((entry) => entry.type === "message" && entry.id === userEntryId);
+		if (start === -1) return false;
+		let end = start + 1;
+		while (end < branch.length && !(branch[end].type === "message" && (branch[end] as MessageEntry).message.role === "user")) end++;
+		const spanIds = new Set(branch.slice(start, end).map((entry) => entry.id));
+		const parentId = branch[start].parentId ?? null;
+		const successor = branch[end];
+		this.entries = this.entries.filter((entry) => !spanIds.has(entry.id));
+		// Re-parent everything that pointed into the removed span (the next
+		// turn on this branch and any side-branch children) to its parent.
+		for (const entry of this.entries) {
+			if (entry.parentId && spanIds.has(entry.parentId)) entry.parentId = parentId;
+		}
+		const leafInSpan = Boolean(this.currentLeafId) && spanIds.has(this.currentLeafId as string);
+		if (leafInSpan) {
+			this.currentLeafId = successor ? successor.id : (parentId ?? "");
+		}
+		// A compaction whose first kept entry was just spliced out would
+		// otherwise resolve to "keep everything"; point it at the successor.
+		for (const entry of this.entries) {
+			if (entry.type === "compaction" && spanIds.has(entry.firstKeptEntryId)) {
+				entry.firstKeptEntryId = successor?.id ?? parentId ?? "";
+			}
+		}
+		this.needsRewrite = true;
+		if (leafInSpan) {
+			// Persist the new leaf so reopen lands on the spliced branch.
+			const leaf = this.currentLeafId ?? "";
+			this.append({ type: "custom", customType: "ramo_leaf", data: { leafId: leaf }, parentId: leaf || null } as SessionEntryDraft);
+		} else {
+			this.flush();
+		}
+		return true;
+	}
+
+	/** Change a message on the active branch without replaying the conversation. */
+	reviseMessage(entryId: string, text?: string): void {
+		const branch = this.branchEntries();
+		const start = branch.findIndex(entry => entry.id === entryId);
+		const entry = branch[start];
+		if (entry?.type !== "message" || !["user", "assistant"].includes(entry.message.role)) {
+			throw new Error("This message changed. Refresh the conversation.");
+		}
+		const removed = new Set<string>();
+		let replacement: MessageEntry | undefined;
+		if (text === undefined) {
+			removed.add(entryId);
+			for (const next of branch.slice(start + 1)) {
+				if (next.type === "message" && (next.message.role === "user" ||
+					(entry.message.role === "assistant" && next.message.role === "assistant"))) break;
+				if (next.type === "message") removed.add(next.id);
+			}
+		} else {
+			const message = entry.message;
+			if (message.role !== "user" && message.role !== "assistant") throw new Error("Only chat messages can be edited.");
+			if (message.role === "user" && typeof message.content === "string") {
+				replacement = { ...entry, message: { ...message, content: text } };
+			} else {
+				const content = (Array.isArray(message.content) ? message.content : []).filter(block => block.type !== "text");
+				const first = Array.isArray(message.content) ? message.content.findIndex(block => block.type === "text") : 0;
+				const offset = Math.max(0, first);
+				const updated = [...content.slice(0, offset), { type: "text", text }, ...content.slice(offset)];
+				replacement = { ...entry, message: { ...message, content: updated } as TranscriptMessage };
+			}
+		}
+		const original = this.entries;
+		const originalLeaf = this.currentLeafId;
+		const originalRewrite = this.needsRewrite;
+		const position = original.findIndex(candidate => candidate.id === entryId);
+		// A newer summary can contain the old text, including in a side branch.
+		for (const candidate of original.slice(position + 1)) {
+			if (candidate.type === "compaction") removed.add(candidate.id);
+		}
+		for (const candidate of original) {
+			if (candidate.type === "label" && removed.has(candidate.targetId)) removed.add(candidate.id);
+		}
+		const parents = new Map(original.map(candidate => [candidate.id, candidate.parentId]));
+		const resolveParent = (id: string | null | undefined): string | null => {
+			while (id && removed.has(id)) id = parents.get(id);
+			return id || null;
+		};
+		this.entries = original.filter(candidate => !removed.has(candidate.id)).map(candidate => {
+			if (candidate.id === entryId && replacement) return replacement;
+			if (candidate.parentId && removed.has(candidate.parentId)) {
+				return { ...candidate, parentId: resolveParent(candidate.parentId) };
+			}
+			return candidate;
+		});
+		const leaf = resolveParent(branch.at(-1)?.id) || "";
+		this.needsRewrite = true;
+		try {
+			this.append({ type: "custom", customType: "ramo_leaf", data: { leafId: leaf }, parentId: leaf || null } as SessionEntryDraft);
+		} catch (error) {
+			this.entries = original;
+			this.currentLeafId = originalLeaf;
+			this.needsRewrite = originalRewrite;
+			throw error;
+		}
+	}
+
 	/** Remove one entry (used when its recorded undo is consumed). */
 	removeEntry(entryId: string): void {
 		this.entries = this.entries.filter((entry) => entry.id !== entryId);
 		if (this.currentLeafId === entryId) this.currentLeafId = undefined;
+		this.needsRewrite = true;
 		this.flush();
 	}
 
 	/** Set the display name of the session. */
 	setName(name: string): void {
 		this.append({ type: "session_info", name });
+	}
+
+	/** Rebind this same session to another trusted workspace without changing its id or history. */
+	setCwd(cwd: string): void {
+		this.header.cwd = cwd;
+		this.cwd = cwd;
+		this.needsRewrite = true;
+		this.flush();
 	}
 
 	/** The display name of the session, if one was set. */
@@ -433,12 +602,39 @@ export class SessionStore {
 		return lines.join("\n") + "\n";
 	}
 
-	/** Write the file. */
+	/**
+	 * Write new entries to the file.
+	 *
+	 * The common path appends only the entries added since the last flush —
+	 * one JSON line each — instead of re-serialising the whole history per
+	 * message. Structural changes (turn splices, entry removal, header
+	 * changes) set needsRewrite and take the whole-file path, which uses a
+	 * per-process unique temp name so two frontends sharing this directory
+	 * cannot collide mid-rename.
+	 */
 	flush(): void {
 		fs.mkdirSync(path.dirname(this.path), { recursive: true });
-		const temporary = `${this.path}.tmp`;
-		fs.writeFileSync(temporary, this.export(), "utf-8");
-		fs.renameSync(temporary, this.path);
+		// If the file vanished under us (empty-session purge from the other
+		// frontend), appending would recreate it headerless — rewrite whole.
+		if (!fs.existsSync(this.path)) this.needsRewrite = true;
+		if (!this.needsRewrite && this.headerPersisted && this.persistedEntryCount <= this.entries.length) {
+			const fresh = this.entries.slice(this.persistedEntryCount);
+			if (fresh.length > 0) {
+				fs.appendFileSync(this.path, fresh.map((entry) => JSON.stringify(entry)).join("\n") + "\n", "utf-8");
+			}
+			this.persistedEntryCount = this.entries.length;
+			return;
+		}
+		const temporary = `${this.path}.${process.pid}.${crypto.randomUUID()}.tmp`;
+		try {
+			fs.writeFileSync(temporary, this.export(), "utf-8");
+			fs.renameSync(temporary, this.path);
+		} finally {
+			try { fs.unlinkSync(temporary); } catch { /* already renamed away */ }
+		}
+		this.headerPersisted = true;
+		this.persistedEntryCount = this.entries.length;
+		this.needsRewrite = false;
 	}
 
 	/** Remove the file. */

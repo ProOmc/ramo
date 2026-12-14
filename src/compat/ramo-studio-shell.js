@@ -30,7 +30,7 @@
   }
   function head(panel, title) { const row = el('div', undefined, 'oc-dialog-head'); row.append(el('h2', title), button('Close', () => overlays().close(), 'close')); panel.append(row); }
   function busy() { if (api().session) throw Error('Wait for the current response or stop it first.'); }
-  const labels = {home:'Chat',research:'Research',memory:'Memory',files:'Files',computer:'Computer',models:'Models',system:'Settings'};
+  const labels = {home:'Chat',research:'Research',memory:'Memory',files:'Files',computer:'Computer',models:'Models',feed:'Feed',system:'Settings'};
   function navigate(name) { overlays().close(false); document.documentElement.classList.remove('sidebar-open'); ui()._navAction(name);sync(); }
   function openDialog(name, anchor) { window.RamoChatDialogs.open(name, anchor); }
   function menu(anchor, title, items) {
@@ -90,7 +90,7 @@
     settingToggle(panel,'tools','Assistant tools','Allow supported actions such as source and session lookup.',config,fields);
     const label=el('label',undefined,'oc-form-field');label.append(el('span','Instructions'));const input=el('textarea');input.value=config.instructions;input.maxLength=4000;input.rows=3;input.placeholder='How should Ramo help in this chat?';input.setAttribute('aria-label','Chat instructions');label.append(input);fields.instructions=input;panel.append(label);
     const advanced=el('details',undefined,'oc-advanced');advanced.append(el('summary','Advanced generation settings'));const grid=el('div',undefined,'oc-form-grid');
-    for(const [key,title,min,max,step] of [['context','Context window',8192,65536,1024],['maxTokens','Response limit',128,8192,128],['temperature','Temperature',0,2,.05]]) {
+    for(const [key,title,min,max,step] of [['context','Context window',8192,65536,1024],['temperature','Temperature',0,2,.05]]) {
       const label=el('label',undefined,'oc-form-field'),field=el('input');label.append(el('span',title));Object.assign(field,{type:'number',min,max,step,value:config[key]});field.setAttribute('aria-label',title);fields[key]=field;label.append(field);grid.append(label);
     }
     advanced.append(grid);settingToggle(advanced,'skills','Reusable instructions','Allow the assistant to load your saved procedures.',config,fields);advanced.append(el('p','Ramo manages context compaction and the shared capability loop. Full session history remains saved.','oc-dialog-help'));panel.append(advanced);
@@ -120,7 +120,7 @@
     await registry(true);sync();
   }
   async function editApiModel(profile,anchor,returnToPicker=true){
-    const panel=el('section',undefined,'oc-api-model-editor');head(panel,profile?'Edit API model':'Add an API model');panel.append(el('p','API keys are encrypted by your operating system and excluded from chats and exports.','oc-dialog-help'));
+    const panel=el('section',undefined,'oc-api-model-editor');head(panel,profile?'Edit API model':'Add an API model');panel.append(el('p','API keys are plain text in the local app-data folder (readable by anything with folder access) and excluded from chats and exports.','oc-dialog-help'));
     const field=(title,value,type='text')=>{const wrap=el('label',undefined,'oc-form-field'),caption=el('span',title),input=el('input');input.type=type;input.value=value||'';input.setAttribute('aria-label',title);wrap.append(caption,input);panel.append(wrap);return input;};
     const choice=(title,options,value)=>{const wrap=el('label',undefined,'oc-form-field'),caption=el('span',title),select=el('select');select.setAttribute('aria-label',title);for(const [label,id] of options){const option=el('option',label);option.value=id;select.append(option);}select.value=value;wrap.append(caption,select);panel.append(wrap);return select;};
     const provider=choice('API provider',[['Google Gemini','gemini'],['OpenAI-compatible service','openai-compatible']],profile?.provider||'gemini');

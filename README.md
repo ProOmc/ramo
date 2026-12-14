@@ -25,6 +25,16 @@ Keep the extracted folder together so `Ramo.exe` can find its DLLs, `resources`,
 
 Return to **Settings → Setup** to change models, tiers, endpoints, or keys. Setup can be completed with local models, cloud models, or a mixture of both.
 
+## Connections: phone, Discord, and email (no terminal needed)
+
+**Settings → Connections** (also section 4 of first-run Setup) configures the optional extras in plain language, each with a built-in step-by-step guide, masked secret fields, and a **Test connection** button:
+
+- **Phone access (Tailscale):** install Tailscale on this PC and your phone with the same account, turn phone access on, and open the shown private address on your phone. Ramo listens only on your Tailscale address — never on Wi-Fi LAN or the public internet. An optional access token and port can be set here.
+- **Discord bot:** create a free bot at the Discord Developer Portal, enable Message Content Intent, paste the token and Application ID, allow your own user ID, then test and start it. An invite-link builder adds the bot to your server. Only allowlisted users are answered.
+- **Email:** Gmail (App Password), Outlook/Microsoft 365, iCloud, Yahoo, or custom IMAP/SMTP servers, with sign-in tested before you rely on it.
+
+Secret fields are write-only: Ramo shows only a masked hint of what is saved, leaves the saved value untouched when a field is blank, and never puts keys in chats or exports. The same **Connections** page is available from the phone web client (**Settings → Connections**).
+
 ## Documents, voice, and speech
 
 Document tools set up a local Python environment on first use. Scanned documents use **OCRia-nano-1** through LiteParse on your CPU; the first OCR setup downloads about 60–75 MB. Its [model license and usage terms](https://huggingface.co/llamaindex/OCRia-nano-1/blob/main/LICENSE) are separate from Ramo's license. Voice output and speech recognition are optional and can be enabled in Settings.
@@ -55,7 +65,7 @@ The app is written to `release/Ramo`; run `Ramo.exe` directly. These checks are 
 
 - [First-run guide](docs/FIRST_RUN.md) and [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [How the core presents messages, tools, status and thinking](docs/core-information-display.md)
-- [Changelog](CHANGELOG.md)
+- [Security policy](SECURITY.md) and [Changelog](CHANGELOG.md)
 - Chats, settings, and provider configuration are stored in your Windows application-data profile, not in the extracted app folder.
 - Ramo's agent kernel is derived in part from Pi 1.4.0 (MIT). Third-party notices and license files are included.
 

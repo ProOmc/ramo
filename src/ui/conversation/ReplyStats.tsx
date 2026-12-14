@@ -16,9 +16,6 @@ function whole(n: unknown): number | null {
 function rate(n: unknown): number | null {
   return Number.isFinite(Number(n)) && Number(n) > 0 ? Number(n) : null;
 }
-function compact(n: number): string {
-  return new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(n);
-}
 function withThousands(n: number): string {
   return n.toLocaleString('en-US');
 }
@@ -54,11 +51,9 @@ interface MetricsView {
 export function ReplyStats({ run }: { run?: ActivityRun | undefined }) {
   const [open, setOpen] = useState(false);
   const [cardPos, setCardPos] = useState<{ top: number; left: number } | null>(null);
-  const hoverTimer = useRef<number | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => () => { if (hoverTimer.current) window.clearTimeout(hoverTimer.current); }, []);
   // Pin the hover card to viewport coordinates: the message list scrolls and
   // clips, so an absolutely-positioned card inside it gets cut off near the
   // top. The portal card is placed above the anchor when there is room,
@@ -94,15 +89,6 @@ export function ReplyStats({ run }: { run?: ActivityRun | undefined }) {
     return () => { window.removeEventListener('keydown', onKey); window.removeEventListener('pointerdown', onPointer, true); };
   }, [open]);
 
-  const closeSoon = () => {
-    if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
-    hoverTimer.current = window.setTimeout(() => setOpen(false), 180);
-  };
-  const openNow = () => {
-    if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
-    hoverTimer.current = window.setTimeout(() => setOpen(true), 160);
-  };
-
   const metrics = (run?.calls ?? []).map((c) => c.metrics as Record<string, unknown> | undefined).filter(Boolean) as Array<Record<string, unknown>>;
   if (!metrics.length) return null;
   const callMetrics = [...metrics].reverse();
@@ -131,9 +117,6 @@ export function ReplyStats({ run }: { run?: ActivityRun | undefined }) {
 
   const totals = (inputTokens ?? 0) + (outputTokens ?? 0);
   if (totals <= 0 && !modelTps) return null;
-  const totalCompact = compact(totals);
-  const label = modelTps ? `${totalCompact} Tokens · ${modelTps.toFixed(1)} Tokens/s` : `${totalCompact} Tokens`;
-
   // Runtime breakdown, real measured values only:
   //   Model = sum of every model call's prompt_ms + output_ms (Ollama timings).
   //   Tool  = sum of (step completed_at − step at) for tool steps that recorded
@@ -155,7 +138,7 @@ export function ReplyStats({ run }: { run?: ActivityRun | undefined }) {
   const breakdownTotal = breakdownLanes.reduce((sum, lane) => sum + lane.ms, 0);
 
   return (
-    <div className="oc-reply-stats" ref={hostRef} onMouseEnter={openNow} onMouseLeave={closeSoon}>
+    <div className="oc-reply-stats" ref={hostRef}>
       <button
         type="button"
         className="oc-reply-stats-btn"
@@ -164,7 +147,7 @@ export function ReplyStats({ run }: { run?: ActivityRun | undefined }) {
         aria-label="Generation details"
         onClick={() => setOpen((value) => !value)}
       >
-        <span>{label}</span>
+        <span>Details</span>
       </button>
       {open && createPortal((
         <div
@@ -173,8 +156,6 @@ export function ReplyStats({ run }: { run?: ActivityRun | undefined }) {
           role="dialog"
           aria-label="Generation details"
           style={{ position: 'fixed', top: cardPos?.top ?? -9999, left: cardPos?.left ?? -9999, visibility: cardPos ? 'visible' : 'hidden' }}
-          onMouseEnter={openNow}
-          onMouseLeave={closeSoon}
         >
           <div className="oc-rs-head">
             <span className="oc-rs-badge" aria-hidden="true">{(view.provider ?? 'local') === 'ollama' ? 'O' : view.provider?.startsWith('api:') ? 'A' : 'L'}</span>

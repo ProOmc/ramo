@@ -63,7 +63,7 @@
 
 
 
-/* Bubbles: opposite sides, like every chat app. */
+/* User messages keep their bubble; assistant responses read as plain, full-width text. */
 #ramo-workspace-pane-v180 #ramo-workspace-content-v180 .ramo-w-chat{margin:12px auto 18px!important;padding:0!important;border:0!important;border-radius:0!important;background:none!important;box-shadow:none!important}
 
 
@@ -82,7 +82,7 @@
 #ramo-workspace-pane-v180 #ramo-workspace-content-v180 .ramo-w-chat.user code{background:rgba(20,30,24,.22)!important;color:inherit!important}
 
 
-#ramo-workspace-pane-v180 #ramo-workspace-content-v180 .ramo-w-chat.assistant{width:fit-content!important;max-width:80%!important;margin:12px auto 18px 0!important;padding:11px 16px!important;border-radius:18px 18px 18px 6px;background:var(--oc-field,#313538)!important;border:1px solid var(--oc-rule,#3e4545)!important;color:var(--oc-text,#edf1ef)!important}
+#ramo-workspace-pane-v180 #ramo-workspace-content-v180 .ramo-w-chat.assistant{width:100%!important;max-width:none!important;margin:12px 0 18px!important;padding:0!important;border-radius:0;background:transparent!important;border:0!important;color:var(--oc-text,#edf1ef)!important}
 
 
 #ramo-workspace-pane-v180 #ramo-workspace-content-v180 .ramo-w-chat.assistant .oc-message-actions{margin-top:8px!important}
@@ -147,21 +147,24 @@
 #ramo-composer-v180.oc-composer-ready #ramo-composer-send{background:var(--oc-accent,#a0c4b0)!important;border:1px solid transparent!important;color:var(--oc-bg,#1f2123)!important}
 
 
-#ramo-composer-v180.oc-composer-idle .oc-thinking-quick,#ramo-composer-v180.oc-composer-ready .oc-thinking-quick{border:1px solid var(--oc-rule,#3e4545)!important;border-radius:10px!important;color:var(--oc-soft,#d1d7d9)!important;font:500 11px/1 "Segoe UI",system-ui,sans-serif!important;padding:0 9px!important;height:36px!important;background:transparent!important}
+#ramo-composer-v180.oc-composer-idle .oc-thinking-quick,#ramo-composer-v180.oc-composer-ready .oc-thinking-quick{border:0!important;border-radius:0!important;color:var(--oc-soft,#d1d7d9)!important;font:500 11px/1 "Segoe UI",system-ui,sans-serif!important;padding:0 10px!important;box-shadow:none!important;height:36px!important;background:transparent!important}
+#ramo-composer-v180 .oc-thinking-quick[aria-pressed="true"]{color:var(--oc-accent,#a0c4b0)!important;font-weight:600!important;background:transparent!important}
 
 
 
 /* Chips that float above the composer: what the agent may touch. */
-#ramo-composer-v180 .oc-scope-chips{position:absolute;left:0;right:0;bottom:calc(100% + 9px);display:flex;align-items:center;gap:7px;flex-wrap:wrap;pointer-events:none}
+#ramo-composer-v180{flex-wrap:wrap}
+#ramo-composer-v180 .oc-scope-chips{position:static;order:-1;flex:1 1 100%;display:flex;align-items:center;gap:16px;flex-wrap:wrap;pointer-events:auto;max-width:100%;background:transparent;border:0;border-bottom:1px solid var(--oc-rule,#393e41);border-radius:0;padding:0 2px 7px;margin:0 0 4px}
+#ramo-composer-v180 .oc-scope-chips:not(:has(button)){display:none}
 
 
-#ramo-composer-v180 .oc-scope-chip{display:inline-flex;align-items:center;gap:6px;pointer-events:auto;border:1px solid var(--oc-rule,#3e4545);border-radius:999px;background:var(--oc-field,#313538);color:var(--oc-soft,#d1d7d9);font:500 11.5px/1 "Segoe UI",system-ui,sans-serif;padding:5px 11px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#ramo-composer-v180 .oc-scope-chip{display:inline-flex;align-items:center;gap:6px;pointer-events:auto;border:0;border-radius:0;background:transparent;color:var(--oc-soft,#d1d7d9);font:500 11.5px/1 "Segoe UI",system-ui,sans-serif;padding:2px 1px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 
 #ramo-composer-v180 button.oc-scope-chip{cursor:pointer;font-family:inherit}
 
 
-#ramo-composer-v180 button.oc-scope-chip:hover{border-color:var(--oc-accent,#a0c4b0);color:var(--oc-text,#eef0ef)}
+#ramo-composer-v180 button.oc-scope-chip:hover{background:transparent;color:var(--oc-text,#eef0ef)}
 
 
 #ramo-composer-v180 .oc-scope-chip svg{width:12px;height:12px;flex:none;color:var(--oc-muted,#a0a8a5)}
@@ -173,29 +176,31 @@
 #ramo-composer-v180 .oc-scope-chip.oc-scope-approval svg{color:#e8c98a}
 
 
-#ramo-composer-v180.oc-has-scope .oc-attached-text{bottom:calc(100% + 44px)!important}
+#ramo-composer-v180.oc-has-scope .oc-attached-text{bottom:calc(100% + 28px)!important}
 
 
 
 /* Attach images as a chip in the scope row, not a floating pill. */
-#ramo-composer-v180 .oc-scope-chips .oc-image-pick{order:-1;pointer-events:auto!important;display:inline-flex!important;align-items:center;gap:6px;border:1px solid var(--oc-rule,#393e41)!important;border-radius:999px!important;background:var(--oc-field,#313538)!important;color:var(--oc-soft,#d1d7d9)!important;font:500 11.5px/1 "Segoe UI",system-ui,sans-serif!important;padding:5px 11px!important;cursor:pointer!important;white-space:nowrap!important;height:auto!important;max-width:280px}
+#ramo-composer-v180 .oc-scope-chips .oc-image-pick{order:-1;pointer-events:auto!important;display:inline-flex!important;align-items:center;gap:6px;border:0!important;border-radius:0!important;background:transparent!important;color:var(--oc-soft,#d1d7d9)!important;font:500 11.5px/1 "Segoe UI",system-ui,sans-serif!important;padding:2px 1px!important;cursor:pointer!important;white-space:nowrap!important;height:auto!important;max-width:280px}
 
 
-#ramo-composer-v180 .oc-scope-chips .oc-image-pick:hover{border-color:var(--oc-accent,#a0c4b0)!important;color:var(--oc-text,#eef0ef)!important}
+#ramo-composer-v180 .oc-scope-chips .oc-image-pick:hover{background:transparent!important;color:var(--oc-text,#eef0ef)!important}
 
 
 #ramo-composer-v180 .oc-scope-chips .oc-image-pick svg{width:12px;height:12px;color:var(--oc-muted,#a0a8a5)}
 
 
-#ramo-composer-v180:has(.oc-image-preview) .oc-scope-chips{bottom:calc(100% + 62px)!important}
+#ramo-composer-v180:has(.oc-image-preview) .oc-scope-chips{bottom:100%!important}
+#ramo-composer-v180 .oc-scope-chip:first-of-type{border-left:0}
+#ramo-composer-v180 .oc-attached-text{position:static!important;order:-2;flex:1 1 100%;max-width:100%;border:0;border-bottom:1px solid var(--oc-rule,#393e41);border-radius:0;background:transparent;padding:0 2px 7px;margin:0 0 4px}
 
 
 
 /* The model chip in the composer: outcome labels, one tap to change. */
-#ramo-composer-v180 .oc-model-chip{display:inline-flex;align-items:center;gap:7px;flex:none;height:32px;padding:0 12px;border:1px solid var(--oc-rule,#3e4545);border-radius:10px;background:transparent;color:var(--oc-soft,#d1d7d9);font:600 11.5px/1 "Segoe UI",system-ui,sans-serif;cursor:pointer;white-space:nowrap}
+#ramo-composer-v180 .oc-model-chip{display:inline-flex;align-items:center;gap:7px;flex:none;height:36px;padding:0 10px;border:0;border-radius:0;background:transparent;box-shadow:none;color:var(--oc-soft,#d1d7d9);font:600 11.5px/1 "Segoe UI",system-ui,sans-serif;cursor:pointer;white-space:nowrap}
 
 
-#ramo-composer-v180 .oc-model-chip:hover{border-color:var(--oc-accent,#a0c4b0);color:var(--oc-text,#eef0ef)}
+#ramo-composer-v180 .oc-model-chip:hover{background:transparent;color:var(--oc-text,#eef0ef)}
 
 
 #ramo-composer-v180 .oc-model-chip svg{width:12px;height:12px;color:var(--oc-muted,#a0a8a5)}
@@ -292,7 +297,7 @@
 #ramo-composer-v180 .oc-scope-chips{z-index:2147483202}
 
 /* Context meter next to send: fill of the harness window. */
-#ramo-composer-v180 .oc-context-chip{flex:none;height:32px;display:inline-flex;align-items:center;padding:0 10px;border:1px solid var(--oc-rule,#3e4545);border-radius:10px;background:transparent;color:var(--oc-muted,#a0a8a5);font:600 11px/1 'Segoe UI',system-ui,sans-serif;font-variant-numeric:tabular-nums;white-space:nowrap}
+#ramo-composer-v180 .oc-context-chip{flex:none;height:36px;display:inline-flex;align-items:center;padding:0 10px;border:0;border-radius:0;background:transparent;box-shadow:none;color:var(--oc-muted,#a0a8a5);font:600 11px/1 'Segoe UI',system-ui,sans-serif;font-variant-numeric:tabular-nums;white-space:nowrap}
 
 /* Model picker: Jan-style search row, grouped rows (Local / API), per-row gear. */
 #ramo-composer-v180 .oc-model-searchwrap{display:flex;flex:none;align-items:center;gap:7px;height:34px;padding:0 10px;margin:2px 2px 4px;border:1px solid var(--oc-rule,#393e41);border-radius:9px;background:var(--oc-field,#313538)}
@@ -319,7 +324,9 @@
 #ramo-workspace-pane-v180 .oc-research-saved{margin-top:18px}
 #ramo-workspace-pane-v180 .oc-research-saved-head{display:flex;align-items:baseline;gap:10px;margin:0 0 8px}
 #ramo-workspace-pane-v180 .oc-research-saved-head h2{font:600 12px/1 'Segoe UI',system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;color:var(--oc-muted,#a0a8a5);margin:0}
-#ramo-workspace-pane-v180 .oc-research-count{font:600 11px/1 'Segoe UI',system-ui,sans-serif;color:var(--oc-muted,#a0a8a5);background:var(--oc-field,#313538);border-radius:999px;padding:3px 8px}
+#ramo-composer-v180 .oc-model-chip + .oc-context-chip{margin-left:0}
+#ramo-composer-v180 .oc-thinking-quick,#ramo-composer-v180 .oc-model-chip,#ramo-composer-v180 .oc-context-chip{background:transparent!important;border:0!important;border-radius:0!important;box-shadow:none!important}
+#ramo-workspace-pane-v180 .oc-research-count{font:600 11px/1 'Segoe UI',system-ui,sans-serif;color:var(--oc-muted,#a0a8a5);background:transparent;border-radius:0;padding:0}
 #ramo-workspace-pane-v180 .oc-research-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
 #ramo-workspace-pane-v180 .oc-research-report{border:1px solid var(--oc-rule,#3e4545);border-radius:12px;background:var(--oc-paper,#282b2d);overflow:hidden}
 #ramo-workspace-pane-v180 .oc-research-report>summary{display:flex;flex-direction:column;gap:2px;padding:11px 13px;cursor:pointer;list-style:none}

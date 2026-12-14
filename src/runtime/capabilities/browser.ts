@@ -38,23 +38,93 @@ export interface BrowserCapabilityOptions {
 
 let guardDisableTools = false;
 let actionStep = 0;
-const turnStarted = Date.now();
+let turnStarted = Date.now();
+/** Ref -> accessible label from the latest snapshot/reader result, this turn.
+ * The never-auto-submit boundary needs the label a ref points at: judging
+ * the click arguments alone (`ref:"e5"`) cannot see a Pay/Post button. */
+const refLabels = new Map<string, string>();
+
+/** Reset the per-turn browser budget (called on each agent_start). Without
+ * this the clock ran from worker load and every browser tool was refused
+ * ("time budget exhausted") one hour after the worker started, forever. */
+export function resetBrowserTurnBudget(): void {
+  turnStarted = Date.now();
+  actionStep = 0;
+  guardDisableTools = false;
+  refLabels.clear();
+}
+
+function rememberRefs(data: unknown): void {
+  if (!data || typeof data !== "object") return;
+  const record = data as Record<string, unknown>;
+  const controls = Array.isArray(record.controls) ? record.controls : [];
+  for (const item of controls as Array<Record<string, unknown>>) {
+    const ref = String(item.ref || item.id || "");
+    const label = String(item.text || item.name || "");
+    if (ref && label) refLabels.set(ref, label.slice(0, 200));
+  }
+  if (typeof record.outline === "string") {
+    for (const line of record.outline.split("\n")) {
+      const match = /:\s*(.*?)\s*\[([^\]]+)\]\s*$/.exec(line);
+      if (match) refLabels.set(match[2], match[1].slice(0, 200));
+    }
+  }
+}
+
+/** URL as recorded in the audit log: scheme+host+path only, never query/fragment secrets. */
+function auditUrl(url: unknown): string | undefined {
+  if (typeof url !== "string" || !url) return undefined;
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`.slice(0, 300);
+  } catch {
+    return url.slice(0, 300);
+  }
+}
 
 /** Append-only audit record. Never stores page text or credentials. */
 function appendActionLog(options: BrowserCapabilityOptions, record: Record<string, unknown>): void {
   if (!options.logDir) return;
   try {
     fs.mkdirSync(options.logDir, { recursive: true });
-    const entry = { at: new Date().toISOString(), step: ++actionStep, ...record };
+    const entry = { at: new Date().toISOString(), step: actionStep, ...record };
     fs.appendFileSync(path.join(options.logDir, "browser-actions.jsonl"), `${JSON.stringify({ ...entry, hash: actionHash(entry) })}\n`, { mode: 0o600 });
   } catch { /* logging must never break the turn */ }
 }
 
 function allowedDomain(url: string, account: string): { ok: boolean; reason: string } {
+  if (String(url).trim().toLowerCase().startsWith('file://')) {
+    // Local artifacts stay navigable by default; RAMO_BROWSER_FILE_ROOTS
+    // (os-separated paths) confines file:// to those roots when set.
+    const roots = String(process.env.RAMO_BROWSER_FILE_ROOTS || "").split(path.delimiter).map((s) => s.trim()).filter(Boolean);
+    if (!roots.length) return { ok: true, reason: "local artifact navigation" };
+    let filePath = "";
+    try { filePath = decodeURIComponent(new URL(url).pathname); } catch { return { ok: false, reason: "invalid file URL" }; }
+    if (process.platform === "win32") filePath = filePath.replace(/^\//, "");
+    const resolved = path.resolve(filePath);
+    const foldPath = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+    const inside = roots.some((root) => {
+      const resolvedRoot = path.resolve(root);
+      const foldedRoot = foldPath(resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep);
+      return foldPath(resolved) === foldPath(resolvedRoot) || foldPath(resolved).startsWith(foldedRoot);
+    });
+    return inside ? { ok: true, reason: "local artifact navigation" } : { ok: false, reason: "file URL is outside RAMO_BROWSER_FILE_ROOTS" };
+  }
   const configured = String(process.env.RAMO_BROWSER_DOMAIN_ALLOWLIST || "").split(",").map(s => s.trim()).filter(Boolean);
   if (configured.length && !checkDomain(url, configured)) return { ok: false, reason: "domain is outside RAMO_BROWSER_DOMAIN_ALLOWLIST" };
   if (account && !checkSocialDomain(account, url)) return { ok: false, reason: "domain is outside the social account's allowed hosts" };
   return { ok: true, reason: "domain check passed" };
+}
+
+/** Post-navigation domain policy: redirects and click-throughs must not escape a configured allowlist/social restriction. */
+function finalUrlViolation(data: JsonObject): string | null {
+  const url = typeof data.url === "string" ? data.url : "";
+  if (!url) return null;
+  const account = String(process.env.RAMO_BROWSER_SOCIAL_ACCOUNT || "");
+  const configured = String(process.env.RAMO_BROWSER_DOMAIN_ALLOWLIST || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!configured.length && !account) return null;
+  const domain = allowedDomain(url, account);
+  return domain.ok ? null : domain.reason;
 }
 
 const OPERATIONS = ["navigate", "snapshot", "click", "type", "read", "screenshot", "wait"] as const;
@@ -62,6 +132,22 @@ type Operation = (typeof OPERATIONS)[number];
 
 function endpoint(baseUrl: string, reader = false): string {
   return `${baseUrl.replace(/\/v1\/?$/, "")}/${reader ? "reader" : "browser"}`;
+}
+
+/** Caller signal raced with a hard timeout (the caller signal alone never times out). */
+function timedSignal(signal: AbortSignal | undefined, ms: number): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const forward = (): void => controller.abort(signal?.reason);
+  const timer = setTimeout(() => controller.abort(new Error(`Browser host call timed out after ${ms} ms`)), ms);
+  if (signal?.aborted) forward();
+  else signal?.addEventListener("abort", forward, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", forward);
+    },
+  };
 }
 
 const READER_SCHEMA: JsonObject = {
@@ -76,7 +162,7 @@ const READER_SCHEMA: JsonObject = {
 const SCHEMAS: Record<Operation, JsonObject> = {
   navigate: {
     type: "object",
-    properties: { url: { type: "string", description: "Full http(s) URL to open in the in-app tab." } },
+    properties: { url: { type: "string", description: "Full http(s) or file:// URL to open in the in-app tab." } },
     required: ["url"],
     additionalProperties: false,
   },
@@ -118,7 +204,7 @@ const SCHEMAS: Record<Operation, JsonObject> = {
 };
 
 const DESCRIPTIONS: Record<Operation, string> = {
-  navigate: "Open a full http(s) URL in Ramo's isolated in-app browser tab. Nothing leaves the app and no window is opened.",
+  navigate: "Open a full http(s) or file:// URL in Ramo's isolated in-app browser tab. Local files allow inspection of built artifacts. Nothing leaves the app and no window is opened.",
   snapshot: "Read a compact, task-pruned set of named page controls with refs. The result comes from the untrusted reader, never from raw DOM.",
   click: "Click a control by the ref returned from browser_snapshot. Cannot submit a payment, bid, post or purchase on its own.",
   type: "Insert text into a field by the ref returned from browser_snapshot.",
@@ -136,6 +222,9 @@ function tool(op: Operation, options: BrowserCapabilityOptions): Capability {
     readOnly: ["snapshot", "read", "screenshot", "wait"].includes(op),
     async execute(_id, args, signal): Promise<CapabilityResult> {
       assertNotAborted(signal);
+      // The step budget counts attempts unconditionally — never as a side
+      // effect of audit logging (failed/unlogged calls must count too).
+      actionStep += 1;
       const budget = checkBudget({
         step: actionStep,
         maxSteps: Number(process.env.RAMO_BROWSER_MAX_STEPS) || 200,
@@ -165,10 +254,15 @@ function tool(op: Operation, options: BrowserCapabilityOptions): Capability {
           appendActionLog(options, { tool: op, decision: "reader-review-refused", reason });
           return { content: [{ type: "text", text: `browser_${op} refused: ${reason}` }], details: { ok: false, reason } as unknown as JsonObject, isError: true };
         }
+        // Judge the target the ref points at (its accessible label from the
+        // last snapshot), not just the opaque ref string. `approved` is
+        // never accepted from model-supplied args: there is no trusted
+        // human-approval injection path into this layer.
+        const targetLabel = refLabels.get(String((args as JsonObject).ref || "")) || "";
         const boundary = checkActionBoundary({
           action: op,
-          args: args as Record<string, unknown>,
-          approved: (args as JsonObject).approved === true,
+          args: { ...(args as Record<string, unknown>), target: targetLabel },
+          approved: false,
         });
         if (!boundary.allowed) {
           appendActionLog(options, { tool: op, decision: "boundary-refused", reason: boundary.reason, category: boundary.category });
@@ -179,13 +273,20 @@ function tool(op: Operation, options: BrowserCapabilityOptions): Capability {
         const mode = op === "read" ? "content" : "controls";
         const task = String((args as JsonObject).task ?? "").slice(0, 2000);
         const maxUnits = Number((args as JsonObject).maxUnits) || 40;
-        const response = await fetch(endpoint(options.baseUrl, true), {
-          method: "POST",
-          headers: { "content-type": "application/json", authorization: `Bearer ${options.token}` },
-          body: JSON.stringify({ mode, args: { mode, task, maxUnits } }),
-          signal: signal ?? AbortSignal.timeout(90_000),
-        });
-        const text = await response.text();
+        const timed = timedSignal(signal, 90_000);
+        let response: Response;
+        let text: string;
+        try {
+          response = await fetch(endpoint(options.baseUrl, true), {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: `Bearer ${options.token}` },
+            body: JSON.stringify({ mode, args: { mode, task, maxUnits } }),
+            signal: timed.signal,
+          });
+          text = await response.text();
+        } finally {
+          timed.cleanup();
+        }
         let data: JsonObject;
         try { data = JSON.parse(text) as JsonObject; } catch { data = { error: `Reader returned a non-JSON response (HTTP ${response.status})` }; }
         if (!response.ok || data.error) {
@@ -194,6 +295,12 @@ function tool(op: Operation, options: BrowserCapabilityOptions): Capability {
             details: { ok: false, error: String(data.error ?? `HTTP ${response.status}`) } as unknown as JsonObject,
             isError: true,
           };
+        }
+        rememberRefs(data);
+        const violation = finalUrlViolation(data);
+        if (violation) {
+          appendActionLog(options, { tool: op, decision: "final-domain-refused", reason: violation, url: auditUrl(data.url) });
+          return { content: [{ type: "text", text: `browser_${op} refused: the page ended up outside the configured browser domains (${violation})` }], details: { ok: false, reason: violation } as unknown as JsonObject, isError: true };
         }
         const source = ((mode === "controls" ? data.controls : data.units) ?? []) as unknown as ReaderUnit[];
         const profile = selectReaderProfile(options.profiles ?? []);
@@ -213,6 +320,7 @@ function tool(op: Operation, options: BrowserCapabilityOptions): Capability {
         const guard = data.guard && typeof data.guard === "object" ? (data.guard as JsonObject) : null;
         if (guard && guard.toolsDisabled === true) guardDisableTools = true;
         const enriched = guard ? { ...envelope, guard } : envelope;
+        rememberRefs(enriched);
         appendActionLog(options, { tool: op, mode, task: task.slice(0, 200), decision: "reader-result", flagged: !!(guard && guard.flagged) });
         return {
           content: [{ type: "text", text: JSON.stringify(enriched).slice(0, 8000) }],
@@ -220,13 +328,20 @@ function tool(op: Operation, options: BrowserCapabilityOptions): Capability {
           structuredContent: enriched as unknown as JsonObject,
         };
       }
-      const response = await fetch(endpoint(options.baseUrl), {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${options.token}` },
-        body: JSON.stringify({ tool: op, args }),
-        signal: signal ?? AbortSignal.timeout(90_000),
-      });
-      const text = await response.text();
+      const timed = timedSignal(signal, 90_000);
+      let response: Response;
+      let text: string;
+      try {
+        response = await fetch(endpoint(options.baseUrl), {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${options.token}` },
+          body: JSON.stringify({ tool: op, args }),
+          signal: timed.signal,
+        });
+        text = await response.text();
+      } finally {
+        timed.cleanup();
+      }
       let data: JsonObject;
       try { data = JSON.parse(text) as JsonObject; } catch { data = { error: `Browser host returned a non-JSON response (HTTP ${response.status})` }; }
       if (!response.ok || data.error) {
@@ -236,10 +351,16 @@ function tool(op: Operation, options: BrowserCapabilityOptions): Capability {
           isError: true,
         };
       }
+      rememberRefs(data);
+      const violation = finalUrlViolation(data);
+      if (violation) {
+        appendActionLog(options, { tool: op, decision: "final-domain-refused", reason: violation, url: auditUrl(data.url) });
+        return { content: [{ type: "text", text: `browser_${op} refused: the page ended up outside the configured browser domains (${violation})` }], details: { ok: false, reason: violation } as unknown as JsonObject, isError: true };
+      }
       const summary = typeof data.text === "string" ? data.text.slice(0, 8000)
-        : typeof data.outline === "string" ? data.outline
+        : typeof data.outline === "string" ? data.outline.slice(0, 8000)
           : JSON.stringify(data, (_key, value) => (typeof value === "string" && value.length > 8000 ? value.slice(0, 8000) + "…" : value)).slice(0, 8000);
-      appendActionLog(options, { tool: op, decision: "dispatched", url: typeof data.url === "string" ? data.url : undefined });
+      appendActionLog(options, { tool: op, decision: "dispatched", url: auditUrl(data.url) });
       return {
         content: [{ type: "text", text: summary }],
         details: data as JsonObject,

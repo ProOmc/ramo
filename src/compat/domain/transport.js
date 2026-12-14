@@ -39,15 +39,16 @@ class Transport {
       this.lastOllamaRoute=route;
       try{this.host?.setVariable?.('Ollama Route',route);}catch(_){}
     }
-    async _jsonOnce(url,init={},signal,timeout=45000) {
+    async _jsonOnce(url,init={},signal,timeout=0) {
       const controller=new AbortController();let timedOut=false,timer=null;
       const abort=()=>controller.abort();if(signal?.aborted)throw Object.assign(Error('Cancelled'),{error_class:'cancelled'});
       signal?.addEventListener('abort',abort,{once:true});
-      const hardMs=Math.max(1,Number(timeout)||45000);
-      // A transport may ignore AbortController while a relay request is stalled. Race the
-      // entire fetch and body parse against an independent deadline so control returns to
-      // the research loop even when abort is advisory only.
-      const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>{timedOut=true;try{controller.abort();}catch(_){}reject(Object.assign(Error('Provider request timed out'),{error_class:'timeout',code:'PROVIDER_HARD_TIMEOUT'}));},hardMs);});
+      // No deadline by default: a model or provider may legitimately take as long
+      // as it needs. A caller that passes a positive timeout keeps its deadline
+      // (a transport may ignore AbortController while a relay request is stalled,
+      // so the race is kept for those callers).
+      const hardMs=Math.max(0,Number(timeout)||0);
+      const deadline=hardMs>0?new Promise((_,reject)=>{timer=setTimeout(()=>{timedOut=true;try{controller.abort();}catch(_){}reject(Object.assign(Error('Provider request timed out'),{error_class:'timeout',code:'PROVIDER_HARD_TIMEOUT'}));},hardMs);}):new Promise(()=>{});
       const work=(async()=>{
         const r=await this._fetcher()(url,{...init,signal:controller.signal});
         if(!r.ok){
@@ -82,8 +83,8 @@ class Transport {
         catch(remoteError){remoteError.local_failure=redactProviderMessage(localError?.message).slice(0,500);throw remoteError;}
       }
     }
-    async _streamOnce(url,init={},signal,timeout=45000,onEvent=()=>{}){
-      const controller=new AbortController();let timedOut=false;const abort=()=>controller.abort();if(signal?.aborted)throw Object.assign(Error('Cancelled'),{error_class:'cancelled'});signal?.addEventListener('abort',abort,{once:true});const timer=setTimeout(()=>{timedOut=true;controller.abort();},timeout);
+    async _streamOnce(url,init={},signal,timeout=0,onEvent=()=>{}){
+      const controller=new AbortController();let timedOut=false;const abort=()=>controller.abort();if(signal?.aborted)throw Object.assign(Error('Cancelled'),{error_class:'cancelled'});signal?.addEventListener('abort',abort,{once:true});const timer=timeout>0?setTimeout(()=>{timedOut=true;controller.abort();},timeout):null;
       try{
         const r=await this._fetcher()(url,{...init,signal:controller.signal});
         if(!r.ok){const retry=r.headers?.get?.('Retry-After')||'',ms=/^\d+(?:\.\d+)?$/.test(retry)?Number(retry)*1000:Math.max(0,Date.parse(retry)-Date.now())||0;let payload=null,raw='';try{raw=await r.text();if(raw.trim())payload=JSON.parse(raw);}catch(_){}const bodyError=payload&&typeof payload==='object'?payload.error:null,providerCode=payload?.error_code??payload?.data?.error_code??bodyError?.code??payload?.code??('HTTP_'+r.status),providerMessage=redactProviderMessage(payload?.message??bodyError?.message??raw).trim().slice(0,1200)||('HTTP '+r.status),requestId=text(payload?.request_id??bodyError?.request_id??r.headers?.get?.('x-request-id')??r.headers?.get?.('request-id')??r.headers?.get?.('x-requestid')??'').slice(0,180);throw Object.assign(Error(providerMessage),{http_status:r.status,code:providerCode,message:providerMessage,request_id:requestId,retry_after:retry,retry_after_ms:ms,error_class:r.status===429?'rate_limit':[401,403].includes(r.status)?'auth':r.status>=500?'server':'invalid_request'});}
@@ -94,11 +95,11 @@ class Transport {
         return {final,events:events.length,bytes,streaming_supported:true};
       }catch(e){if(signal?.aborted)throw Object.assign(Error('Cancelled'),{error_class:'cancelled'});if(timedOut)throw Object.assign(Error('Provider request timed out'),{error_class:'timeout'});if(!e?.error_class&&/failed to fetch|fetch failed|networkerror|load failed|network request failed/i.test(text(e?.message))){e.error_class='network';if(!e.code)e.code='NETWORK_FETCH_FAILED';}throw e;}finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);}
     }
-    async streamOpenAISSE(url,init={},signal,timeout=90000,onEvent=()=>{}){
+    async streamOpenAISSE(url,init={},signal,timeout=0,onEvent=()=>{}){
       const controller=new AbortController();const abort=()=>controller.abort();let timedOut=false;
       if(signal?.aborted)throw Object.assign(Error('Cancelled'),{error_class:'cancelled'});
       signal?.addEventListener('abort',abort,{once:true});
-      const timer=setTimeout(()=>{timedOut=true;controller.abort();},timeout);
+      const timer=timeout>0?setTimeout(()=>{timedOut=true;controller.abort();},timeout):null;
       try{
         const response=await this._fetcher()(url,{...init,signal:controller.signal});
         if(!response.ok){let message='OpenAI-compatible streaming failed (HTTP '+response.status+')';try{const raw=await response.text();const error=JSON.parse(raw);message=redactProviderMessage(error?.error?.message||error?.message||message).slice(0,300);}catch(_){}throw Object.assign(Error(message),{error_class:'provider',http_status:response.status});}

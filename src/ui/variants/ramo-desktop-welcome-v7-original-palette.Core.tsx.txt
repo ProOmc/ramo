@@ -1,0 +1,88 @@
+import { useEffect, useState, type CSSProperties, useRef } from 'react';
+import { useShell } from '../lib/hooks';
+import { AsterSvg, computeCoreState, useCoreMotion } from '../lib/core';
+import { gpuAmbient, type WelcomeGpuReading } from '../lib/gpu-ambient';
+
+function dimsBox(dims: { w: number; h: number }) {
+  const docked = dims.w > 900 ? 216 : 0;
+  const avail = Math.max(280, dims.w - docked);
+  const width = Math.min(916, avail);
+  const left = Math.max(0, docked + Math.floor((avail - width) / 2));
+  return { left, width, center: left + width / 2 };
+}
+
+/** Read the legacy variables the core historically cared about. */
+function readCoreState(): ReturnType<typeof computeCoreState> {
+  const getVar = (name: string, fallback: unknown = 0) => {
+    try { return window.RamoState?.get?.(name) ?? fallback; } catch { return fallback; }
+  };
+  return computeCoreState(getVar as never, getVar as never, 'home');
+}
+
+export function Core({ gpu = null, modelId = '', modelOnline = false }: { gpu?: WelcomeGpuReading | null; modelId?: string; modelOnline?: boolean }) {
+  const { page, messages, busy } = useShell();
+  const [dims, setDims] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }));
+  useEffect(() => {
+    const onResize = () => setDims({ w: window.innerWidth, h: window.innerHeight });
+    const mq = window.matchMedia('(max-width: 900px)');
+    mq.addEventListener('change', onResize);
+    window.addEventListener('resize', onResize);
+    return () => { mq.removeEventListener('change', onResize); window.removeEventListener('resize', onResize); };
+  }, []);
+
+  // Poll the state machine -- the core reflects work happening anywhere in the app.
+  const [state, setState] = useState(() => readCoreState());
+  const coreModelId = modelId || String(window.RamoState?.get?.('Assistant Model') ?? state.model);
+  useEffect(() => {
+    const timer = window.setInterval(() => setState(readCoreState()), 400);
+    return () => window.clearInterval(timer);
+  }, []);
+  const ref = useRef<HTMLDivElement>(null);
+  const occupied = messages.some((m) => String(m.user || m.assistant || '').trim());
+  const pageHidden = page !== 'home';
+  const ambient = !occupied && !pageHidden ? gpuAmbient(gpu, coreModelId, modelOnline) : undefined;
+  useCoreMotion(ref, state, ambient);
+
+  const { center } = dimsBox(dims);
+  // Larger and a little higher than the original placement, while keeping
+  // clear of the welcome line above and the composer below.
+  const d = Math.min(380, Math.max(200, dims.h * 0.36));
+  const cy = Math.min(dims.h * 0.50, dims.h - 184);
+  // Keep the layer mounted off-home so the ASTER physics loop is continuous.
+  // Unmounting here restarted seconds/outerAngle/velocities at zero and visibly
+  // snapped the core; hiding instead makes page round trips pixel-stable.
+  // The core is an empty-home welcome element only. Once the conversation has
+  // a message it must be hidden on the home page too — returning an empty style
+  // left it sitting in the middle of the chat with no explicit coordinates.
+  const style = (occupied || pageHidden
+    ? { visibility: 'hidden', pointerEvents: 'none' }
+    : { position: 'absolute', left: Math.round(center - d / 2), top: Math.round(cy - d / 2), width: Math.round(d), height: Math.round(d), '--gpu-rotation-deg-per-second': (ambient?.rotationDegrees ?? 8).toFixed(2), '--core-primary': ambient?.color ?? '#68736f' }) as CSSProperties;
+
+  // The caption reads Ready / Thinking / Searching / Responding / Recalling / Listening / Attention needed.
+  const captions: Record<string, string> = {
+    idle: 'Ready', search: 'Searching', memory: 'Recalling',
+    think: 'Thinking', generate: 'Responding', speak: 'Listening', error: 'Attention needed',
+  };
+  const caption = captions[state.phase] || 'Working';
+  const wire = String(window.RamoState?.get?.('Assistant Model') ?? '');
+  const note = `${wire ? wire.split('/').pop() : 'assistant'} · ${state.phase === 'think' ? 'thinking on' : 'thinking off'}`;
+  const number = (value: number | null | undefined) => typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const load = number(gpu?.percent);
+  const used = number(gpu?.vramUsedMiB);
+  const total = number(gpu?.vramTotalMiB);
+  const temperature = number(gpu?.temperatureC);
+
+  return (
+    <div id="ramo-core-layer" role="img" aria-label="Ramo activity core" aria-hidden={pageHidden || occupied || undefined} style={style} ref={ref} data-model-color={ambient?.color} data-gpu-rotation={ambient?.rotationDegrees.toFixed(2)} data-gpu-pulse-amplitude={ambient?.pulseAmplitude.toFixed(4)} data-gpu-pulse-hz={ambient?.pulseHz.toFixed(2)}>
+      <AsterSvg />
+      {ambient && gpu ? <section className="oc-core-gpu-readouts" aria-label="GPU status" data-gpu-layout="around-core">
+        <div className="oc-core-gpu-model"><span>PC GPU</span><strong>{gpu.name}</strong><i className={load !== null && load > 80 ? 'hot' : ''}>{load !== null && load > 80 ? 'Under load' : 'Live'}</i></div>
+        <div className="oc-core-gpu-metric oc-core-gpu-load"><strong>{load === null ? '—' : Math.round(load)}<small>%</small></strong><span>GPU load</span><div className="oc-core-gpu-meter" aria-label={`${load === null ? 'Unknown' : Math.round(load)} percent GPU load`}><span style={{ width: `${Math.max(0, Math.min(100, load ?? 0))}%` }} /></div></div>
+        <div className="oc-core-gpu-metric oc-core-gpu-vram"><strong>{used === null ? '—' : (used / 1024).toFixed(1)}<small>{total ? ` / ${(total / 1024).toFixed(1)} GB` : ' GB'}</small></strong><span>VRAM used</span></div>
+        <div className="oc-core-gpu-metric oc-core-gpu-temperature"><strong>{temperature === null ? '—' : Math.round(temperature)}<small>°C</small></strong><span>Temperature</span></div>
+      </section> : null}
+      {!ambient || !gpu ? <div className="oc-core-caption" aria-hidden="true">{caption}</div> : null}
+      <div className="oc-core-note" aria-hidden="true">{note}</div>
+    </div>
+  );
+}

@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ramo.local/feed/seen.schema.json",
+  "title": "Feed seen map (seen.json: ONE JSON object, rewritten atomically)",
+  "type": "object",
+  "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["status", "date"],
+    "properties": {
+      "status": { "enum": ["analyzed", "merged_into", "quarantined"] },
+      "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+      "verdict": { "enum": ["confirmed", "partly_true", "hype", "false", "unverifiable"] },
+      "canonical_post_id": { "type": "string", "minLength": 1 }
+    },
+    "allOf": [
+      {
+        "if": { "required": ["status"], "properties": { "status": { "const": "analyzed" } } },
+        "then": { "required": ["verdict"], "not": { "required": ["canonical_post_id"] } }
+      },
+      {
+        "if": { "required": ["status"], "properties": { "status": { "const": "merged_into" } } },
+        "then": { "required": ["canonical_post_id"], "not": { "required": ["verdict"] } }
+      },
+      {
+        "if": { "required": ["status"], "properties": { "status": { "const": "quarantined" } } },
+        "then": { "not": { "anyOf": [{ "required": ["verdict"] }, { "required": ["canonical_post_id"] }] } }
+      }
+    ]
+  }
+}

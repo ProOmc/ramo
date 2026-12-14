@@ -51,11 +51,12 @@ export function findSearchBinary(name: keyof typeof BINARY_NAMES): string | unde
 	return undefined;
 }
 
-/** Run a search binary and collect its output lines. */
+/** Run a search binary and collect its output lines, bounded by maxLines. */
 async function runSearch(
 	binary: string,
 	args: string[],
 	signal: AbortSignal | undefined,
+	maxLines = Number.POSITIVE_INFINITY,
 ): Promise<{ lines: string[]; stderr: string; code: number | null }> {
 	return new Promise((resolve, reject) => {
 		const child = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -63,6 +64,7 @@ async function runSearch(
 		const lines: string[] = [];
 		let stderr = "";
 		let settled = false;
+		let overLimit = false;
 
 		const finish = (fn: () => void) => {
 			if (settled) return;
@@ -78,9 +80,17 @@ async function runSearch(
 		};
 
 		child.stderr?.on("data", (chunk) => {
-			stderr += chunk.toString();
+			stderr = (stderr + chunk.toString()).slice(-65_536);
 		});
-		reader.on("line", (line) => lines.push(line));
+		reader.on("line", (line) => {
+			if (lines.length < maxLines) {
+				lines.push(line);
+			} else if (!overLimit) {
+				// Enough: stop the producer instead of materialising the rest.
+				overLimit = true;
+				if (!child.killed) child.kill();
+			}
+		});
 		child.on("error", (error) => finish(() => reject(new Error(`Failed to run ${path.basename(binary)}: ${error.message}`))));
 		child.on("close", (code) => {
 			finish(() => {
@@ -124,7 +134,10 @@ export function createFindCapability(cwd: string): Capability {
 			const binary = findSearchBinary("fd");
 			if (!binary) throw new Error("The bundled file finder (fd) is missing from this installation.");
 			const searchPath = resolveToCwd(params.path ? String(params.path) : ".", cwd);
-			const effectiveLimit = params.limit === undefined ? DEFAULT_FIND_LIMIT : Number(params.limit);
+			const rawFindLimit = params.limit === undefined ? DEFAULT_FIND_LIMIT : Number(params.limit);
+			const effectiveLimit = Number.isFinite(rawFindLimit)
+				? Math.min(10_000, Math.max(1, Math.floor(rawFindLimit)))
+				: DEFAULT_FIND_LIMIT;
 			let pattern = String(params.pattern);
 
 			const args: string[] = ["--glob", "--color=never", "--hidden"];
@@ -150,7 +163,7 @@ export function createFindCapability(cwd: string): Capability {
 			}
 			args.push("--", pattern, searchPath);
 
-			const result = await runSearch(binary, args, signal);
+			const result = await runSearch(binary, args, signal, effectiveLimit);
 			const output = result.lines.join("\n");
 			if (result.code !== 0 && !output) {
 				throw new Error(result.stderr.trim() || `The file finder exited with code ${result.code}`);
@@ -212,9 +225,13 @@ export function createGrepCapability(cwd: string): Capability {
 			if (params.ignoreCase) args.push("--ignore-case");
 			if (params.literal) args.push("--fixed-strings");
 			if (params.glob) args.push("--glob", String(params.glob));
+			// Per-file match cap at the source, plus a generous total line cap
+			// (--json also emits begin/end events per file) so a broad pattern
+			// cannot materialise unbounded output before limits apply.
+			args.push("--max-count", String(effectiveLimit));
 			args.push("--", String(params.pattern), searchPath);
 
-			const result = await runSearch(binary, args, signal);
+			const result = await runSearch(binary, args, signal, effectiveLimit * 50 + 1000);
 
 			const matches: { filePath: string; lineNumber: number }[] = [];
 			let matchLimitReached = false;

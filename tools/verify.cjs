@@ -19,6 +19,7 @@ const renderer=fs.readFileSync(path.join(root,'app/renderer.js'),'utf8');
 check('No Scratch execution or legacy agent loop in renderer',!(/\bScratch\s*\.|class DeepResearchV2|_agentAnswer\(/.test(renderer)));
 check('No Pi runtime bundle or terminal view is deployed',!fs.existsSync(path.join(root,'app/work/runtime'))&&!fs.existsSync(path.join(root,'app/work/terminal-extension.mjs'))&&!fs.existsSync(path.join(root,'app/work/terminal')));
 const prohibited=files(path.join(root,'release/Ramo')).filter(file=>/\.(?:map|log|pdb)$/i.test(file)||/(?:debug\.log|Start Ramo\.bat)$/i.test(file));check('No source maps, debug logs or legacy launchers ship',prohibited.length===0);
+check('Provider credential stores never ship',!fs.existsSync(path.join(root,'app/api-providers.json'))&&!fs.existsSync(path.join(root,'release/Ramo/resources/app/api-providers.json')));
 check('Public license and attribution notices ship at ZIP root',['LICENSE','NOTICE','THIRD-PARTY-NOTICES.txt'].every(file=>fs.existsSync(path.join(root,'release/Ramo',file))));
 const oldApp=path.join(originalRoot,'desktop/Oceanic_2_15_Work');
 if(fs.existsSync(oldApp)){

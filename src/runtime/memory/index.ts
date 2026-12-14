@@ -13,6 +13,7 @@ import type { Capability } from "../kernel/types.js";
 
 import { memoryCapabilities } from "./capabilities.js";
 import {
+	claimCommand,
 	pendingCommands,
 	writeOutcome,
 	type MemoryCommand,
@@ -258,6 +259,9 @@ export class MemorySystem {
 		const commands = pendingCommands(this.paths.dir);
 		const outcomes: MemoryCommandOutcome[] = [];
 		for (const command of commands) {
+			// Atomic claim: another host's worker may be draining the same
+			// shared inbox; the rename loser must skip, not double-apply.
+			if (!claimCommand(this.paths.dir, command.id)) continue;
 			const outcome = await this.applyCommand(command).catch((error) => ({
 				id: command.id,
 				action: command.action,
@@ -440,9 +444,20 @@ export { listDailyNotes, daysWithEntries } from "./daily.js";
 export { runDream, listDreams, revertDream, parseDreamAnswer, dreamSectionNames } from "./dream.js";
 export type { DreamAnswer, DreamCompaction, DreamModel, DreamRequest, DreamResult } from "./dream.js";
 export {
+	streamAnswerCap,
+	streamAnswerCapSSE,
+	streamAnswerCapNDJSON,
+	countAnswerTokens,
+	ANSWER_SAFETY_CAP,
+	REASONING_FIELDS,
+} from "./answer-cap.js";
+export type { AnswerCapResult, AnswerDelta, AnswerStreamOpener, AnswerUsage } from "./answer-cap.js";
+export {
 	atomKey,
 	buildLedger,
 	checkFidelity,
+	supersededKeys,
+	countGenuineRepetition,
 	extractAtoms,
 	groupIntoChunks,
 	parseChunkOutput,
@@ -453,6 +468,12 @@ export {
 } from "./compact.js";
 export type { BudgetPlan, FidelityReport, Ledger, ProseChunk, ProseSection } from "./compact.js";
 export { retainTurn, looksLikeQuestion, looksLikeMetaInstruction } from "./retain.js";
+export {
+	MEMOIR_TEMPLATE, MEMOIR_RULES, MEMOIR_SYSTEM_PROMPT, MEMOIR_EXAMPLES, MEMOIR_FILENAME,
+	validateMemoir, buildMemoirPrompt, selectMemoirMemory, generateAndAppendMemoir, appendMemoirEntry,
+	createMemoirScheduler, memoirDue, latestMemoirSchedule, localDay, countMemoirWords,
+} from "./memoir.js";
+export type { MemoirValidation, MemoirScheduler, MemoirState } from "./memoir.js";
 export { memoryCapabilities } from "./capabilities.js";
 export { buildProjection } from "./ui.js";
 export { migrateLegacyStoreToHotFile } from "./migrate.js";

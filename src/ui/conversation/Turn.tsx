@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { useShell } from '../lib/hooks';
-import { assistantApi, type ChatMessage } from '../lib/chat';
+import { activeChat, assistantApi, conversationMessages, type ChatMessage } from '../lib/chat';
 import { renderMarkdown } from '../lib/markdown';
 import { renderChartSvg } from '../lib/chart';
 import { source, type RamoImage } from '../lib/image-core';
 import { gatherInlineRuns } from '../lib/activity';
+import { messageStamp, messageTimestamp, messageTimestampTitle } from '../lib/conversations';
 import { ActivityTimeline } from './ActivityTimeline';
 import { ReplyStats } from './ReplyStats';
+import { useRamoDialog } from '../dialogs/RamoDialog';
+import { FileCard } from './FileCards';
 
 interface TurnProps {
   message?: ChatMessage;
@@ -37,6 +40,7 @@ export function Turn({ message, index }: TurnProps) {
   const {
     activeChatId, messages, showToast,
   } = useShell();
+  const { confirmAction } = useRamoDialog();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [speaking, setSpeaking] = useState(false);
@@ -56,22 +60,36 @@ export function Turn({ message, index }: TurnProps) {
   const userText = String(message.user ?? '');
   const assistantText = String(message.assistant ?? '');
   const images = (message.attachments ?? []).filter((a) => a.kind === 'images').flatMap((a) => (a.images ?? []) as RamoImage[]);
+  // Documents and videos attached to a message stay visible in the transcript.
+  const attachedFiles = (message.attachments ?? []).filter((a) => a.kind !== 'images');
   const pending = !assistantText && !images.length;
+  // Display-only timestamp (never sent to the model); revealed on hover.
+  const stamp = messageStamp(message);
+  const timeLabel = messageTimestamp(stamp);
+  const timeTitle = messageTimestampTitle(stamp);
 
-  const retry = () => {
+  const turnStillMatches = () => {
+    const current = conversationMessages()[index];
+    const matches = activeChat()?.id === activeChatId &&
+      String(current?.user ?? '') === userText && String(current?.assistant ?? '') === assistantText;
+    if (!matches) showToast('The conversation changed. Open the message actions again.');
+    return matches;
+  };
+  const retry = async () => {
     const later = messages.length - index - 1;
-    if (later && !window.confirm('Regenerate from this message in a new branch? The original conversation will be saved.')) return;
+    if (later && !await confirmAction({ title: 'Regenerate from here?', description: 'The answer and later messages will be replaced.', accept: 'Regenerate', danger: true })) return;
+    if (!turnStillMatches()) return;
     void Promise.resolve(api?.regenerateChatMessageAt?.(index)).catch((error) => showToast(String((error as Error)?.message || error)));
   };
   const fork = () => {
     void Promise.resolve(api?.forkChatAt?.(index)).catch((error) => showToast(String((error as Error)?.message || error)));
   };
-  const remove = () => {
-    if (!window.confirm('Delete this user message and its answer? The original conversation will remain available in Chat tools → Conversation branches.')) return;
+  const remove = async () => {
+    if (!await confirmAction({ title: 'Delete this message?', description: 'Your message and its answer will be removed.', accept: 'Delete message', danger: true }) || !turnStillMatches()) return;
     void Promise.resolve(api?.deleteChatMessageAt?.(index, 'exchange')).catch((error) => showToast(String((error as Error)?.message || error)));
   };
-  const removeReply = () => {
-    if (!window.confirm('Delete only this answer? The original conversation will remain available in Chat tools → Conversation branches.')) return;
+  const removeReply = async () => {
+    if (!await confirmAction({ title: 'Delete this answer?', description: 'Ramo’s reply will be removed.', accept: 'Delete answer', danger: true }) || !turnStillMatches()) return;
     void Promise.resolve(api?.deleteChatMessageAt?.(index, 'reply')).catch((error) => showToast(String((error as Error)?.message || error)));
   };
   const copy = () => {
@@ -81,11 +99,11 @@ export function Turn({ message, index }: TurnProps) {
     setDraft(userText);
     setEditing(true);
   };
-  const saveEdit = () => {
+  const saveEdit = async () => {
     const updated = draft.trim();
     if (!updated) { showToast('Message cannot be empty.'); return; }
     if (updated === userText) { setEditing(false); return; }
-    if (!window.confirm('Save this edit as a new branch? The original answer and later messages remain in Chat tools → Conversation branches.')) return;
+    if (!await confirmAction({ title: 'Save this edit?', description: 'The answer and later messages will be removed.', accept: 'Save edit' }) || !turnStillMatches()) return;
     void Promise.resolve(api?.editChatMessageAt?.(index, updated)).then(() => {
       setEditing(false);
       showToast('Message saved. Select Regenerate to request a new answer.');
@@ -133,11 +151,11 @@ export function Turn({ message, index }: TurnProps) {
   return (
     <>
       {userText || images.length ? (
-        <article className="ramo-w-chat user" data-oc-turn-index={String(index)}>
-          <div className="oc-speaker">YOU</div>
+        <article className="ramo-w-chat user" aria-label="Your message" data-oc-turn-index={String(index)}>
           <div className="oc-response-body">
             {userText ? <div dangerouslySetInnerHTML={{ __html: renderMarkdown(userText) }} /> : null}
             {images.length ? <ImageRow images={images} /> : null}
+            {attachedFiles.length ? <div className="oc-attachment-files">{attachedFiles.map((file, at) => <span key={at} className="oc-attachment-file" data-kind={file.kind || 'file'}>{file.name || 'Attachment'}<small>{file.kind === 'videos' ? 'video' : 'document'}</small></span>)}</div> : null}
           </div>
           {editing ? (
             <div className="oc-turn-editor">
@@ -148,28 +166,35 @@ export function Turn({ message, index }: TurnProps) {
               </div>
             </div>
           ) : (
-            <div className="oc-message-actions">
+            <details className="ramo-message-options"><summary>Actions</summary><div className="oc-message-actions">
               <button type="button" data-oc-turn-edit={String(index)} aria-label="Edit message" onClick={startEdit} dangerouslySetInnerHTML={{ __html: '<span>' + EDIT + '</span> Edit' }} />
               <button type="button" data-oc-turn-delete={String(index)} aria-label="Delete user message" onClick={remove} dangerouslySetInnerHTML={{ __html: '<span>' + DELETE + '</span> Delete' }} />
-            </div>
+            </div></details>
           )}
+          {timeLabel ? <time className="oc-msg-time" dateTime={new Date(stamp).toISOString()} title={timeTitle}>{timeLabel}</time> : null}
         </article>
       ) : null}
       {(assistantText || run || pending) ? (
-        <article className="ramo-w-chat assistant" data-oc-turn-index={String(index)}>
-          <div className="oc-speaker">RAMO</div>
+        <article className="ramo-w-chat assistant" aria-label="Ramo’s reply" data-oc-turn-index={String(index)}>
           <div className="oc-response-body">
             <ActivityTimeline run={run} />
             {assistantText ? <div ref={chartRef} dangerouslySetInnerHTML={{ __html: renderMarkdown(assistantText) }} /> : null}
           </div>
-          <div className="oc-message-actions">
+          <div className="ramo-answer-options"><details className="ramo-message-options"><summary>Actions</summary><div className="oc-message-actions">
             {assistantText ? <button type="button" data-oc-message-speak="true" aria-label={speaking ? 'Stop reading' : 'Read answer aloud'} aria-pressed={speaking} onClick={speakAnswer} dangerouslySetInnerHTML={{ __html: '<span>' + SPEAKER + '</span> ' + (speaking ? 'Stop' : 'Speak') }} /> : null}
             <button type="button" data-oc-turn-fork={String(index)} aria-label="Branch from here" onClick={fork} dangerouslySetInnerHTML={{ __html: '<span>' + BRANCH + '</span> Branch' }} />
             <button type="button" data-oc-turn-retry={String(index)} aria-label="Regenerate answer" onClick={retry} dangerouslySetInnerHTML={{ __html: '<span>' + RETRY + '</span> Retry' }} />
             {assistantText ? <button type="button" data-oc-message-copy="true" aria-label="Copy answer" onClick={copy} dangerouslySetInnerHTML={{ __html: '<span>' + COPY + '</span> Copy' }} /> : null}
             <button type="button" data-oc-turn-delete={String(index)} aria-label="Delete answer only" onClick={removeReply} dangerouslySetInnerHTML={{ __html: '<span>' + DELETE + '</span> Delete' }} />
-            <ReplyStats run={run} />
-          </div>
+          </div></details><ReplyStats run={run} /></div>
+          {message.files?.length ? <div className="oc-file-cards" aria-label="Files from this message">{message.files.map((file) => <FileCard key={file.path} row={{ path: file.path }} />)}</div> : null}
+          {message.status === 'interrupted' ? (
+            <div className="oc-turn-stopped" role="note">
+              <span>Stopped before finishing.</span>
+              <button type="button" onClick={() => { const ask = (api as unknown as { askAI?: (args: Record<string, unknown>) => Promise<unknown> } | undefined)?.askAI; void Promise.resolve(ask?.({ TEXT: 'Continue from where you stopped. Do not repeat what is already done.' })).catch((error) => showToast(String((error as Error)?.message || error))); }}>Continue</button>
+            </div>
+          ) : null}
+          {timeLabel ? <time className="oc-msg-time" dateTime={new Date(stamp).toISOString()} title={timeTitle}>{timeLabel}</time> : null}
         </article>
       ) : null}
     </>

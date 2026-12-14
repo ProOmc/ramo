@@ -85,25 +85,43 @@ export function createCodemodeCapability(invoker: CodemodeInvoker): Capability {
 			const consoleLines: string[] = [];
 			const store = new Map<string, unknown>();
 			let finished = false;
+			// Internal controller: a timeout/abort rejects the wrapper AND
+			// cancels nested invokes, so a timed-out script cannot keep
+			// calling capabilities in the background after the turn moved on.
+			const scriptAbort = new AbortController();
+			let textChars = 0;
+			let consoleChars = 0;
 
 			const addText = (value: unknown): void => {
 				if (value === undefined || value === null) return;
-				texts.push(typeof value === "string" ? value : JSON.stringify(value));
+				const piece = typeof value === "string" ? value : JSON.stringify(value);
+				if (textChars >= maxOutput) return;
+				const clipped = piece.slice(0, maxOutput - textChars);
+				texts.push(clipped);
+				textChars += clipped.length;
+			};
+
+			const addConsole = (...args: unknown[]): void => {
+				if (consoleChars >= maxOutput || consoleLines.length >= 500) return;
+				const line = args.map(formatValue).join(" ");
+				const clipped = line.slice(0, maxOutput - consoleChars);
+				consoleLines.push(clipped);
+				consoleChars += clipped.length;
 			};
 
 			const consoleProxy = {
-				log: (...args: unknown[]) => consoleLines.push(args.map(formatValue).join(" ")),
-				info: (...args: unknown[]) => consoleLines.push(args.map(formatValue).join(" ")),
-				warn: (...args: unknown[]) => consoleLines.push(args.map(formatValue).join(" ")),
-				error: (...args: unknown[]) => consoleLines.push(args.map(formatValue).join(" ")),
+				log: addConsole,
+				info: addConsole,
+				warn: addConsole,
+				error: addConsole,
 			};
 
 			const tools: Record<string, (args: JsonObject) => Promise<string>> = {};
 			for (const declaration of invoker.declarations()) {
 				if (declaration.name === CODEMODE_CAPABILITY_NAME) continue;
 				tools[declaration.name] = async (args: JsonObject) => {
-					if (finished) throw new Error("The script has already ended");
-					const result = await invoker.invoke(declaration.name, args ?? {}, signal);
+					if (finished || scriptAbort.signal.aborted) throw new Error("The script has already ended");
+					const result = await invoker.invoke(declaration.name, args ?? {}, scriptAbort.signal);
 					if (result.isError) throw new Error(textOfResult(result));
 					return textOfResult(result);
 				};
@@ -118,6 +136,7 @@ export function createCodemodeCapability(invoker: CodemodeInvoker): Capability {
 				})),
 				text: addText,
 				image: (value: unknown) => {
+					if (images.length >= 10) return;
 					if (typeof value === "string" && value.startsWith("data:")) {
 						const match = /^data:([^;]+);base64,(.+)$/s.exec(value);
 						if (match) images.push({ type: "image", data: match[2], mimeType: match[1] });
@@ -147,7 +166,10 @@ export function createCodemodeCapability(invoker: CodemodeInvoker): Capability {
 			let value: unknown;
 			try {
 				const running = vm.runInContext(wrapped, context, { timeout, displayErrors: true }) as Promise<unknown>;
-				value = await withTimeout(running, timeout, signal);
+				value = await withTimeout(running, timeout, signal, () => {
+					finished = true;
+					scriptAbort.abort();
+				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				const body = [
@@ -212,21 +234,33 @@ function readOptions(script: string): CodemodeOptions {
 	}
 }
 
-/** Stop a script that runs for too long. */
-function withTimeout<T>(running: Promise<T>, timeout: number, signal?: AbortSignal): Promise<T> {
+/** Stop a script that runs for too long; `onStop` fences off further tool calls. */
+function withTimeout<T>(running: Promise<T>, timeout: number, signal?: AbortSignal, onStop?: () => void): Promise<T> {
 	return new Promise<T>((resolve, reject) => {
-		const timer = setTimeout(() => reject(new Error(`The script ran for more than ${timeout} ms`)), timeout);
-		const onAbort = () => reject(new Error("The script was aborted"));
+		let settled = false;
+		const finish = (done: () => void) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			done();
+		};
+		const timer = setTimeout(() => finish(() => {
+			onStop?.();
+			reject(new Error(`The script ran for more than ${timeout} ms`));
+		}), timeout);
+		const onAbort = () => finish(() => {
+			onStop?.();
+			reject(new Error("The script was aborted"));
+		});
+		if (signal?.aborted) {
+			onAbort();
+			return;
+		}
 		signal?.addEventListener("abort", onAbort, { once: true });
 		running.then(
-			(value) => {
-				clearTimeout(timer);
-				resolve(value);
-			},
-			(error) => {
-				clearTimeout(timer);
-				reject(error instanceof Error ? error : new Error(String(error)));
-			},
+			(value) => finish(() => resolve(value)),
+			(error) => finish(() => reject(error instanceof Error ? error : new Error(String(error)))),
 		);
 	});
 }

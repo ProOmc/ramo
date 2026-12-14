@@ -13,6 +13,44 @@ export type ControlMode = "agent" | "user";
 
 export interface PaneBounds { x: number; y: number; width: number; height: number }
 
+/** A viewport-relative rectangle, as getBoundingClientRect returns it. */
+export interface Rect { left: number; top: number; right: number; bottom: number }
+
+/**
+ * The part of `rect` that survives every clip rectangle, or null when nothing
+ * is left. The element's own edges are never pinned to a clip edge: a rect
+ * scrolled above the viewport yields no visible top instead of a y of 0.
+ */
+export function visibleBounds(rect: Rect, clips: readonly Rect[] = []): PaneBounds | null {
+  let left = rect.left, top = rect.top, right = rect.right, bottom = rect.bottom;
+  for (const clip of clips) {
+    left = Math.max(left, clip.left);
+    top = Math.max(top, clip.top);
+    right = Math.min(right, clip.right);
+    bottom = Math.min(bottom, clip.bottom);
+  }
+  const width = Math.round(right - left);
+  const height = Math.round(bottom - top);
+  if (width <= 0 || height <= 0) return null;
+  return { x: Math.round(left), y: Math.round(top), width, height };
+}
+
+/**
+ * The bounds the native child view may occupy, or null when it must hide.
+ *
+ * A native view cannot be clipped by a scrolling DOM ancestor, so a rect whose
+ * top edge is scrolled out is hidden instead of being pinned to the clip's top
+ * (the old top-crop artifact: the top of the page stayed on screen while the
+ * card scrolled away). A merely bottom-clipped rect keeps its visible part.
+ */
+export function paneVisibleRect(rect: Rect, clips: readonly Rect[] = [], minSize = 60): PaneBounds | null {
+  const visible = visibleBounds(rect, clips);
+  if (!visible) return null;
+  if (Math.round(rect.top) < visible.y) return null;
+  if (visible.width < minSize || visible.height < minSize) return null;
+  return visible;
+}
+
 export interface PaneState {
   url: string;
   title: string;
@@ -68,6 +106,23 @@ export function normalizeState(raw: unknown): PaneState {
 
 export function controlLabel(mode: ControlMode): string {
   return mode === "user" ? "You control the browser" : "Ramo controls the browser";
+}
+
+/** True for the real browser capabilities, so the chat card can appear on use. */
+export function isBrowserTool(name: unknown): boolean {
+  const tool = String(name || "");
+  // The kernel reports browser_navigate; the host's own state reports navigate.
+  return tool.startsWith("browser_") || ["navigate", "snapshot", "read", "screenshot", "wait", "click", "type"].includes(tool);
+}
+
+/**
+ * The inline browser card belongs to the chat that drove the browser (the
+ * same per-session scoping OpenCode's browser pane uses). A chat switch or a
+ * new chat hides it instead of leaving the live BrowserView over the view.
+ */
+export function browserCardVisible(input: { browserLive: boolean; browserChatId: string | null; activeChatId: string; lastTool?: string }): boolean {
+  if (!input.browserChatId || input.browserChatId !== input.activeChatId) return false;
+  return input.browserLive || isBrowserTool(input.lastTool);
 }
 
 /** The address bar accepts a hostname or a full http(s) URL, nothing else. */

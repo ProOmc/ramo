@@ -1,0 +1,75 @@
+/* Feed activity view: one slim strip, the detail only when expanded.
+   In the composer it takes its own full row (the composer wraps), above the
+   scope chips and the input row. */
+.ramo-feed-activity { flex: 1 1 100%; order: -3; margin: 0 0 6px; max-width: none; }
+
+.ramo-feed-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 2px; }
+.ramo-feed-actions-note { margin: 0 0 8px; font-size: 12px; line-height: 1.5; }
+.ramo-feed-run {
+  border: 1px solid var(--oc-accent, #a0c4b0); border-radius: 9px;
+  background: var(--oc-surface, #303437); color: var(--oc-text, #eef0ef);
+  font: 600 12px/1.2 "Segoe UI", system-ui, sans-serif; padding: 7px 12px; cursor: pointer;
+}
+.ramo-feed-run:hover:not(:disabled) { background: var(--oc-hover, #393e41); }
+.ramo-feed-run:disabled { opacity: .5; cursor: default; }
+.ramo-feed-notice { margin: 8px 0 0; font-size: 12px; color: var(--oc-accent, #a0c4b0); }
+
+.ramo-feed-strip {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  border: 1px solid var(--oc-rule, #3e4545); border-radius: 10px;
+  background: var(--oc-field, #313538); color: var(--oc-soft, #d1d6d3);
+  font: 500 12px/1.2 "Segoe UI", system-ui, sans-serif;
+  padding: 7px 10px; cursor: pointer; text-align: left;
+}
+.ramo-feed-strip:hover { border-color: var(--oc-accent, #a0c4b0); color: var(--oc-text, #eef0ef); }
+.ramo-feed-strip-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ramo-feed-chevron { flex: none; color: var(--oc-muted, #a0a8a5); }
+.ramo-feed-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--oc-muted, #a0a8a5); }
+.ramo-feed-dot[data-live="true"] { background: var(--oc-accent, #a0c4b0); box-shadow: 0 0 0 3px rgba(160, 196, 176, 0.18); }
+
+.ramo-feed-panel {
+  border: 1px solid var(--oc-rule, #3e4545); border-top: 0;
+  border-radius: 0 0 10px 10px; background: var(--oc-paper, #282b2d);
+  padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 12px;
+  max-height: 45vh; overflow: auto;
+}
+.ramo-feed-block h4 {
+  margin: 0 0 6px; font: 600 11px/1.2 "Segoe UI", system-ui, sans-serif;
+  text-transform: uppercase; letter-spacing: .6px; color: var(--oc-muted, #a0a8a5);
+}
+.ramo-feed-muted { color: var(--oc-muted, #a0a8a5); font-weight: 400; text-transform: none; letter-spacing: 0; }
+.ramo-feed-error { margin: 0; color: #e8a08f; font-size: 12px; }
+
+.ramo-feed-store { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 4px 18px; }
+.ramo-feed-store li { display: flex; align-items: baseline; gap: 8px; font-size: 12px; color: var(--oc-soft, #d1d6d3); }
+.ramo-feed-store code { color: var(--oc-text, #eef0ef); }
+.ramo-feed-store span { color: var(--oc-muted, #a0a8a5); }
+.ramo-feed-store-path code { overflow-wrap: anywhere; }
+.ramo-browser-viewport.feed-browser-viewport { position: sticky; top: 8px; z-index: 5; height: min(62vh, 560px); }
+
+.ramo-feed-links { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.ramo-feed-links li { border: 1px solid var(--oc-rule, #3e4545); border-radius: 8px; padding: 7px 9px; background: var(--oc-field, #313538); }
+.ramo-feed-link-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+.ramo-feed-link-head a { color: var(--oc-accent, #a0c4b0); text-decoration: none; font-weight: 600; }
+.ramo-feed-link-head a:hover { text-decoration: underline; }
+.ramo-feed-badge { border: 1px solid var(--oc-rule, #3e4545); border-radius: 999px; padding: 1px 7px; font-size: 10px; color: var(--oc-muted, #a0a8a5); }
+.ramo-feed-badge[data-liked="true"] { color: #e6b477; border-color: rgba(230, 180, 119, .4); }
+.ramo-feed-badge[data-verdict="confirmed"] { color: #9fd6b2; border-color: rgba(159, 214, 178, .4); }
+.ramo-feed-badge[data-verdict="partly_true"] { color: #e6d477; border-color: rgba(230, 212, 119, .4); }
+.ramo-feed-badge[data-verdict="hype"], .ramo-feed-badge[data-verdict="false"] { color: #e8a08f; border-color: rgba(232, 160, 143, .4); }
+.ramo-feed-loc { margin-left: auto; font-size: 10px; color: var(--oc-muted, #a0a8a5); }
+.ramo-feed-note, .ramo-feed-claim, .ramo-feed-apply, .ramo-feed-source { margin: 4px 0 0; font-size: 12px; color: var(--oc-soft, #d1d6d3); }
+.ramo-feed-claim { color: var(--oc-text, #eef0ef); }
+.ramo-feed-source a { color: var(--oc-accent, #a0c4b0); word-break: break-all; }
+
+.ramo-feed-runs { margin: 0; padding-left: 18px; font: 11px/1.5 "Consolas", monospace; color: var(--oc-muted, #a0a8a5); max-height: 130px; overflow: auto; }
+.ramo-feed-report { margin-top: 8px; }
+.ramo-feed-report summary { cursor: pointer; font-size: 12px; color: var(--oc-soft, #d1d6d3); }
+.ramo-feed-report pre { margin: 6px 0 0; padding: 8px; border-radius: 8px; background: var(--oc-field, #313538); color: var(--oc-soft, #d1d6d3); font: 11px/1.5 "Consolas", monospace; white-space: pre-wrap; max-height: 220px; overflow: auto; }
+
+.ramo-report-item { padding: 12px 0; border-bottom: 1px solid var(--oc-rule); overflow-wrap: anywhere; }
+.ramo-report-item p { margin: 0 0 6px; }
+.ramo-report-review { margin-top: 8px; }
+.ramo-report-review summary, .ramo-report-review label { color: var(--oc-muted); }
+.ramo-report-review textarea { display: block; width: 100%; margin: 4px 0 8px; padding: 8px; border: 1px solid var(--oc-rule); border-radius: 6px; background: var(--oc-field); color: var(--oc-text); font: inherit; }
+.ramo-report-review button[aria-pressed=true] { background: var(--oc-accent); color: var(--oc-accent-ink, #1f2123); }

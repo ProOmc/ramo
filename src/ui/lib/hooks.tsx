@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { assistantApi, conversationMessages, isBusy, activeChat, type ChatMessage, type ChatRecord } from './chat';
+import { isBrowserTool } from '../browser/pane-wire';
 
 export interface ShellToast { text: string; key: number; action?: { label: string; run: () => void } }
 export interface ShellValue {
@@ -25,12 +26,23 @@ export interface ShellValue {
   toggleInlineDetail: (key: string, open?: boolean) => void;
   liveText: string;
   liveThinking: string;
+  browserLive: boolean;
+  /** The chat that drove the browser; the inline card shows only there. */
+  browserChatId: string | null;
   busy: boolean;
   activeChatId: string;
+  /** A brand-new conversation page is a draft, not a chat: no record or
+   * sidebar row exists until the first message is sent from it. */
+  draftChat: boolean;
+  startDraftChat: () => void;
+  endDraftChat: () => void;
   messages: ChatMessage[];
   chat: ChatRecord | undefined;
   pendingUser: string | null;
-  submitPendingUser: (text: string) => void;
+  pendingChatId: string | null;
+  /** Attachment names of the pending message, shown as soon as it is sent. */
+  pendingAttachments: Array<{ kind: string; name: string }>;
+  submitPendingUser: (text: string, attachments?: Array<{ kind: string; name: string }>) => void;
 }
 const ShellContext = createContext<ShellValue | null>(null);
 
@@ -42,21 +54,33 @@ export function ShellProvider({ children }: { children: ReactNode }) {
   const [inlineDetailOpen, setInlineDetailOpen] = useState<Record<string, boolean>>({});
   const [liveText, setLiveText] = useState('');
   const [liveThinking, setLiveThinking] = useState('');
+  const [browserLive, setBrowserLive] = useState(false);
+  const [browserChatId, setBrowserChatId] = useState<string | null>(null);
   const [busy, setBusy] = useState(isBusy());
+  const [draftChat, setDraftChat] = useState(false);
+  const startDraftChat = useCallback(() => setDraftChat(true), []);
+  const endDraftChat = useCallback(() => setDraftChat(false), []);
   const [pendingUser, setPendingUser] = useState<string | null>(null);
+  const [pendingChatId, setPendingChatId] = useState<string | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<Array<{ kind: string; name: string }>>([]);
   const liveRef = useRef({ text: '', thinking: '' });
   const pendingRef = useRef<{ chatId: string; baseline: number } | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
   const bumpChat = useCallback(() => setChatVersion((v) => v + 1), []);
 
-  const submitPendingUser = useCallback((text: string) => {
+  const submitPendingUser = useCallback((text: string, attachments: Array<{ kind: string; name: string }> = []) => {
     const clean = String(text || '').trim();
     if (clean) {
-      pendingRef.current = { chatId: activeChat()?.id ?? 'main', baseline: conversationMessages().length };
+      const chatId = activeChat()?.id ?? 'main';
+      pendingRef.current = { chatId, baseline: conversationMessages().length };
+      setPendingChatId(chatId);
       setPendingUser(clean);
+      setPendingAttachments(attachments);
     } else {
       pendingRef.current = null;
+      setPendingChatId(null);
       setPendingUser(null);
+      setPendingAttachments([]);
     }
   }, []);
   const showToast = useCallback((text: string, action?: { label: string; run: () => void }) => {
@@ -81,8 +105,16 @@ export function ShellProvider({ children }: { children: ReactNode }) {
   // Subscribe to the runtime's own event stream; keep views fresh.
   useEffect(() => {
     if (typeof window.RamoRuntime?.onEvent !== 'function') return undefined;
-    const unsubscribe = window.RamoRuntime.onEvent((event: { type?: unknown; assistantMessageEvent?: { type?: string; delta?: string; content?: string } }) => {      const type = String((event as { type?: unknown })?.type ?? '');
+    const unsubscribe = window.RamoRuntime.onEvent((event: { type?: unknown; toolName?: unknown; assistantMessageEvent?: { type?: string; delta?: string; content?: string } }) => {      const type = String((event as { type?: unknown })?.type ?? '');
+      const toolName = (event as { toolName?: unknown })?.toolName;
       const assistantMessageEvent = (event as { assistantMessageEvent?: { type?: string; delta?: string; content?: string } })?.assistantMessageEvent;
+      if ((type === 'tool_execution_start' || type === 'tool_execution_end') && isBrowserTool(toolName)) {
+        // Remember which chat owns the browser activity so the inline card
+        // cannot leak into another chat (or a new one) after switching.
+        setBrowserChatId(activeChat()?.id ?? 'main');
+        setBrowserLive(true);
+      }
+      if (type === 'agent_start') { setBrowserLive(false); setBrowserChatId(null); }
       if (type === 'message_update' && assistantMessageEvent) {
         if (assistantMessageEvent.type === 'text_delta' || assistantMessageEvent.type === 'text_start') {
           liveRef.current.text = liveRef.current.text + (assistantMessageEvent.delta ?? '');
@@ -138,17 +170,20 @@ export function ShellProvider({ children }: { children: ReactNode }) {
   }, [bumpChat]);
 
   const chat = useMemo(() => activeChat(), [chatVersion]); // eslint-disable-line react-hooks/exhaustive-deps
-  const messages = useMemo(() => conversationMessages(), [chatVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+  const messages = useMemo(() => (draftChat ? [] : conversationMessages()), [chatVersion, draftChat]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Retire the optimistic row only when THIS chat gains a new message. Matching
-  // by text broke repeated questions: the older copy cleared the new one at once.
+  // Retire the optimistic row only when its chat gains a new message or is
+  // deleted. Switching to another chat must NOT clear it: coming back to a
+  // still-generating chat has to show the message that is in flight. Matching
+  // by text broke repeated questions, so the baseline index is used instead.
   useEffect(() => {
     if (!pendingUser) return;
     const pending = pendingRef.current;
-    if (!pending || pending.chatId !== (chat?.id ?? 'main') || messages.length > pending.baseline) {
-      pendingRef.current = null;
-      setPendingUser(null);
-    }
+    if (!pending) { setPendingUser(null); setPendingChatId(null); return; }
+    const chats = (assistantApi() as { engine?: { store?: { data?: { chats?: ChatRecord[] } } } } | undefined)?.engine?.store?.data?.chats ?? [];
+    const stillExists = chats.length === 0 || chats.some((c) => c.id === pending.chatId);
+    const landed = pending.chatId === (chat?.id ?? 'main') && messages.length > pending.baseline;
+    if (landed || !stillExists) { pendingRef.current = null; setPendingUser(null); setPendingChatId(null); setPendingAttachments([]); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatVersion, chat?.id, messages.length]);
 
@@ -166,9 +201,16 @@ export function ShellProvider({ children }: { children: ReactNode }) {
     toggleInlineDetail,
     liveText,
     liveThinking,
+    browserLive,
+    browserChatId,
     busy,
     activeChatId: chat?.id ?? 'main',
+    draftChat,
+    startDraftChat,
+    endDraftChat,
     pendingUser,
+    pendingChatId,
+    pendingAttachments,
     submitPendingUser,
     messages,
     chat,

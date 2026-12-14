@@ -280,29 +280,34 @@ export class McpClient {
 	/** Send one request and wait for its answer. */
 	private request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
 		if (!this.child) return Promise.reject(new Error(`MCP server ${this.name} is not running`));
+		if (signal?.aborted) return Promise.reject(new Error("MCP request was aborted"));
 		const id = this.nextId++;
 		return new Promise((resolve, reject) => {
-			const timer = setTimeout(() => {
-				this.pending.delete(id);
-				reject(new Error(`MCP request ${method} timed out`));
-			}, DEFAULT_TIMEOUT_MS);
-			this.pending.set(id, { resolve, reject, timer });
-			const onAbort = () => {
-				const entry = this.pending.get(id);
-				if (!entry) return;
-				this.pending.delete(id);
-				clearTimeout(entry.timer);
-				entry.reject(new Error("MCP request was aborted"));
+			let entry!: PendingRequest;
+			const cleanup = (): void => {
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", onAbort);
 			};
+			const timer = setTimeout(() => {
+				if (this.pending.delete(id)) entry.reject(new Error(`MCP request ${method} timed out`));
+			}, DEFAULT_TIMEOUT_MS);
+			const onAbort = () => {
+				if (this.pending.delete(id)) entry.reject(new Error("MCP request was aborted"));
+			};
+			entry = {
+				resolve: (value) => { cleanup(); resolve(value); },
+				reject: (error) => { cleanup(); reject(error); },
+				timer,
+			};
+			this.pending.set(id, entry);
 			signal?.addEventListener("abort", onAbort, { once: true });
 			const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
 			this.child?.stdin?.write(payload, (error) => {
 				if (!error) return;
-				const entry = this.pending.get(id);
-				if (!entry) return;
+				const pending = this.pending.get(id);
+				if (!pending) return;
 				this.pending.delete(id);
-				clearTimeout(entry.timer);
-				entry.reject(error);
+				pending.reject(error);
 			});
 		});
 	}

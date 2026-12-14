@@ -15,7 +15,6 @@
 
 import { spawn } from "node:child_process";
 import { accessSync, constants } from "node:fs";
-import { access } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Capability, JsonObject } from "../kernel/types.js";
@@ -158,10 +157,10 @@ export function runPowerShell(
 			return;
 		}
 
-		access(cwd, constants.F_OK).catch(() => {
+		if (!fileExists(cwd)) {
 			reject(new Error(`Working directory does not exist: ${cwd}\nCannot execute PowerShell commands.`));
 			return;
-		});
+		}
 
 		const child = spawn(shell, [...args, `${UTF8_OUTPUT_PREFIX}${command}`], {
 			cwd,

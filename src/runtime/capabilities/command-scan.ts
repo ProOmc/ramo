@@ -78,3 +78,23 @@ export function scanPowerShellInvocations(command: string): ScannedInvocation[] 
   }
   return invocations;
 }
+
+/**
+ * Segments the scanner could not attribute to a program and that may still
+ * execute something: variable invocations (`&$x`), subexpressions
+ * (`$(Remove-Item …)`), scriptblock assignments (`$x = { … }`). Pure
+ * assignments without a subexpression/scriptblock and bare control-flow
+ * headers execute nothing by themselves and are not reported. Callers that
+ * make security decisions (tier-R gate, "always allow" fingerprints) must
+ * treat a non-empty result as "not fully scanned", never as safe.
+ */
+export function unscannedPowerShellSegments(command: string): string[] {
+  const unscanned: string[] = [];
+  for (const segment of splitPowerShell(command)) {
+    if (scanPowerShellInvocations(segment).length > 0) continue;
+    if (/^\$[\w-]+\s*=/.test(segment) && !segment.includes("$(") && !segment.includes("{")) continue;
+    if (/^(?:if|else|elseif|foreach|for|while|do|switch|try|catch|finally|function|filter|param|begin|process|end|return|exit|throw|break|continue)\b[^{]*\{?\s*$/i.test(segment)) continue;
+    unscanned.push(segment);
+  }
+  return unscanned;
+}

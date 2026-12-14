@@ -45,6 +45,7 @@ test('converter spawns the local worker, feeds only Markdown back, and cleans up
   process.env.RAMO_MARKITDOWN_PYTHON = python;
   const pending = converter.convert({url:'https://example.org/paper.pdf'});
   await settle();
+  for (let i = 0; i < 300 && !children[0]; i++) await new Promise((resolve) => setTimeout(resolve, 10));
   const child = children[0];
   child.stdout.emit('data', Buffer.from(WORKER_JSON + '\n'));
   child.emit('close', 0);

@@ -21,7 +21,8 @@ const answered=state=>{const last=state.messages.filter(m=>m.role==='assistant')
 test('assistant restores actual Pi history, retains images and runs host tools in the same loop',async t=>{
  let call=0,hostCalls=0;
  const {service,cwd}=fixture(t,async(_model,body,{onChunk})=>{
-  call++;assert.ok(body.messages.some(m=>JSON.stringify(m.content).includes('old preference')));
+  if(!body.tools?.length){done(onChunk);return;}
+   call++;assert.ok(body.messages.some(m=>JSON.stringify(m.content).includes('old preference')));
   assert.ok(JSON.stringify(body.messages).includes('data:image/png;base64,'));
   // Lazy discovery: memory_recall is indexed in the prompt, not declared with
   // its full schema; the first call returns the schema for a retry.
@@ -49,7 +50,8 @@ test('the assistant surface reads no project instructions and cannot write files
 });
 test('project uses real Pi file and PowerShell tools and survives mode changes',async t=>{
  let calls=0;const {service,cwd}=fixture(t,async(_model,body,{onChunk})=>{
-  const steps=[['write',{path:'proof.txt',content:'REAL_FILE'}],['powershell',{command:'Get-Content proof.txt'}]];
+  if(!body.tools?.length){done(onChunk);return;}
+   const steps=[['write',{path:'proof.txt',content:'REAL_FILE'}],['powershell',{command:'Get-Content proof.txt'}]];
   if(calls<steps.length){const [name,args]=steps[calls++];onChunk({choices:[{delta:{role:'assistant',tool_calls:[{index:0,id:'t'+calls,type:'function',function:{name,arguments:JSON.stringify(args)}}]},finish_reason:'tool_calls'}]});}else done(onChunk);
  });
  const project=await service.request('open',{cwd,trusted:true,permission:'full',mode:'project',model:'fixture'});
@@ -57,5 +59,5 @@ test('project uses real Pi file and PowerShell tools and survives mode changes',
  await service.request('open',{cwd,trusted:true,mode:'assistant',permission:'read',model:'fixture'});
  const restored=await service.request('open',{cwd,trusted:true,permission:'full',mode:'project',model:'fixture',sessionId:project.sessionId});assert.equal(restored.messages.length,result.messages.length);
 });
-test('configured session context is bounded and shared by Pi and the native gateway',async t=>{const {service,cwd}=fixture(t,async(model,_body,{onChunk})=>{assert.equal(model.context,8192);assert.equal(_body.max_tokens,512);assert.equal(_body.temperature,0.2);done(onChunk);});const state=await service.request('open',{cwd,trusted:true,mode:'assistant',model:'fixture',contextWindow:8192,generation:{outputTokens:512,temperature:0.2}});assert.equal(state.generation.contextWindow,8192);const result=await service.request('prompt',{text:'context',model:'fixture'});assert.equal(result.generation.contextWindow,8192);});
+test('configured session context is bounded and shared by Pi and the native gateway',async t=>{const {service,cwd}=fixture(t,async(model,_body,{onChunk})=>{assert.equal(model.context,8192);assert.equal(_body.max_tokens,-1);assert.equal(_body.temperature,0.2);done(onChunk);});const state=await service.request('open',{cwd,trusted:true,mode:'assistant',model:'fixture',contextWindow:8192,generation:{outputTokens:512,temperature:0.2}});assert.equal(state.generation.contextWindow,8192);const result=await service.request('prompt',{text:'context',model:'fixture'});assert.equal(result.generation.contextWindow,8192);});
 

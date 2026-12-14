@@ -11,6 +11,7 @@ const {contextPlan,inspectMemory}=require('./work/context.cjs');
 const {findProjector,findQwenModel,projectorArgs,tunedQwenOptions}=require('./work/vision.cjs');
 const {writePreset}=require('./work/llama-preset.cjs');
 const {llamaLaunchArgs}=require('./work/llama-args.cjs');
+const {matchesModelRow}=require('./model-alias.js');
 
 const HOME = os.homedir();
 const BONSAI = path.join(process.env.LOCALAPPDATA||path.join(HOME,'AppData','Local'), 'Ramo', 'models', 'bonsai2');
@@ -91,11 +92,25 @@ class ModelManager {
         modelPath:path.join(BONSAI,'models','bonsai2-gguf','27B','Ternary-Bonsai-2-27B-PTQ1_0.gguf'),
         preset:path.join(BONSAI,'bonsai-models.ini'), model:'bonsai2', context:8192,
         description:'Uses your existing autostart router when present; never stops a server Ramo did not launch.'},
-      qwen36:{id:'qwen36',title:'Qwen3.6 35B-A3B CPU-MoE',kind:'llama',port:8081,
-        exe:path.join(process.env.LOCALAPPDATA||path.join(HOME,'AppData','Local'),'Ramo','llama.cpp','llama-server.exe'),modelPath:'',model:'qwen3:32b',context:65536,
+      qwen36:{id:'qwen36',title:'Qwen 3.6 35B',kind:'llama',port:60880,
+        exe:path.join(process.env.LOCALAPPDATA||path.join(HOME,'AppData','Local'),'Ramo','llama.cpp','llama-server.exe'),modelPath:'',model:'qwen36-tune',context:65536,
         gpu:'all',flash:true,cpuMoe:true,kv:'q8_0',threads:12,threadsBatch:12,
         batchSize:8192,ubatchSize:8192,prio:2,prioBatch:2,sleepIdleSeconds:600,
-        description:'Optional configurable llama.cpp server for a large local model. Available RAM and VRAM are checked before startup.'}
+        description:'Optional configurable llama.cpp server for a large local model. Available RAM and VRAM are checked before startup.'},
+      unbound:{id:'unbound',title:'Inkling 2 Mini Unbound',kind:'llama',port:8080,
+        exe:path.join(process.env.LOCALAPPDATA||path.join(HOME,'AppData','Local'),'Programs','Python','Python311','python.exe'),modelPath:'',model:'inkling-unbound-v3',context:131072,
+        gpu:'all',flash:true,cpuMoe:true,kv:'fp8',threads:16,threadsBatch:16,
+        batchSize:8192,ubatchSize:8192,prio:2,prioBatch:2,sleepIdleSeconds:600,
+        description:'Inkling 2 Mini Unbound, served locally by PolyStrata. Fast agent model that fits comfortably in 8GB of VRAM.'},
+      qwen4:{id:'qwen4',title:'Qwen 4 35B',kind:'llama',port:8081,
+        exe:path.join(process.env.LOCALAPPDATA||path.join(HOME,'AppData','Local'),'Programs','Python','Python311','python.exe'),modelPath:'',model:'qwen4-35b-a3b',context:131072,
+        gpu:'all',flash:true,cpuMoe:true,kv:'q8_0',threads:16,threadsBatch:16,
+        batchSize:8192,ubatchSize:8192,prio:2,prioBatch:2,sleepIdleSeconds:600,
+        description:'Qwen 4 35B, served locally by PolyStrata. Large local model with 128K context.'},
+      qwen4basalt:{id:'qwen4basalt',title:'Qwen 4 35B (Basalt)',kind:'basalt',port:8082,
+        exe:path.join(HOME,'Basalt','basalt-v0.7.3-windows-x64','bin','basalt.exe'),modelPath:'',model:'Qwen4-35B-A3B-NVFP4.basalt',context:131072,
+        config:path.join(HOME,'Basalt','basalt_config.json'),python:path.join(process.env.LOCALAPPDATA||path.join(HOME,'AppData','Local'),'Programs','Python','Python313','python.exe'),vision:true,
+        description:'Qwen 4 35B on the Basalt engine — same weights as the PolyStrata Qwen 4, much faster. Near the VRAM limit: switching to it stops the other large model first.'}
     };
   }
   load(){
@@ -131,6 +146,7 @@ class ModelManager {
     if(this.runtimeContexts.has(id))p.context=this.runtimeContexts.get(id);
     if(id==='qwen36'&&!p.modelPath)p.modelPath=existingQwenBlob()||findQwenModel();
     if(id==='qwen36'){p.mmprojPath=p.mmprojPath||findProjector(p.modelPath);p.vision=!!p.mmprojPath&&isGGUF(p.mmprojPath);}
+    if(id==='unbound'){p.mmprojPath=p.mmprojPath||'D:\\models\\Inkling-2-Mini-Unbound-v3\\mmproj-Inkling-2-Mini-Q8_0.gguf';p.vision=!!p.mmprojPath&&isGGUF(p.mmprojPath);}
     return p;
   }
   profiles(){
@@ -153,7 +169,7 @@ class ModelManager {
       if(resp.status<500 && resp.status!==404 && resp.status!==401 &&
         (p.kind==='ollama'? !!resp.body.version : Array.isArray(resp.body.data))){
         const aliases=p.kind==='ollama'?[]:resp.body.data.map(m=>m.id);
-        const row=p.kind==='ollama'?null:resp.body.data.find(m=>m.id===p.model||(Array.isArray(m.aliases)&&m.aliases.includes(p.model)));
+        const row=p.kind==='ollama'?null:resp.body.data.find(m=>matchesModelRow(p.model,m));
         const matched=p.kind==='ollama'||!!row;
         return {online:true,aliases,ready:matched,context:Number(row?.meta?.n_ctx)||null,modelState:modelStateValue(row?.status),detail:matched?'API responding; alias available':'API responding; configured alias not advertised'};
       }
@@ -195,14 +211,14 @@ class ModelManager {
       const active=!!running&&running.exitCode===null&&!running.killed;
       const modelState=readText(probe.modelState).toLowerCase(),ready=!!probe.ready&&(p.kind==='ollama'||isModelReadyState(modelState));
       const unavailable=probe.online&&probe.ready&&!ready;
-      const state=probe.online?(probe.ready?(modelState==='loaded'?'Model loaded':unavailable?'Model '+modelState:'API ready'):'Alias mismatch'):active?'Loading':fs.existsSync(p.exe)&&(p.kind==='ollama'||isGGUF(p.modelPath)||fs.existsSync(p.preset||''))?'Installed · stopped':'Needs configuration';
+      const state=probe.online?(probe.ready?(modelState==='loaded'?'Model loaded':unavailable?'Model '+modelState:'API ready'):'Alias mismatch'):active?'Loading':fs.existsSync(p.exe)&&(p.kind==='ollama'||isGGUF(p.modelPath)||fs.existsSync(p.preset||'')||(p.kind==='basalt'&&fs.existsSync(p.config||'')))?'Installed · stopped':'Needs configuration';
       const detail=unavailable?'Configured alias '+p.model+' reports '+modelState+'. '+(['failed','error'].includes(modelState)?'Inspect server logs in Local Models, then retry Start model.':'Use Start model to load it or wait for loading to finish.'):probe.detail;
       return {id:p.id,title:p.title,kind:p.kind,port:p.port,model:p.model,context:probe.context||p.context||null,gpu:p.gpu||'all',cpuMoe:!!p.cpuMoe,flash:p.flash!==false,kv:p.kv||'q8_0',threads:p.threads||8,preset:p.preset||'',
         startup:this.startups.get(p.id)?.summary||null,
         online:probe.online,occupied:!!probe.occupied,detail,
         ready,modelState,aliases:probe.aliases||[],state,
         ownership:active?'Ramo started':probe.online?'Already running / external':'Not running',
-        canStop:active,loaded:modelState==='loaded',canStartServerOnly:(p.kind==='llama'||p.kind==='custom')&&!probe.online,modelPath:p.modelPath||'',exe:p.exe||'',
+        canStop:active,loaded:modelState==='loaded',canStartServerOnly:(p.kind==='llama'||p.kind==='custom'||p.kind==='basalt')&&!probe.online,modelPath:p.modelPath||'',exe:p.exe||'',
         description:p.description||'',loaderPath:p.loaderPath||'',logs:(this.logs.get(p.id)||[]).slice(-15),
         endpoint:p.kind==='ollama'?endpoints(p.port).base:endpoints(p.port).chat};
     }));
@@ -352,6 +368,11 @@ class ModelManager {
         if(!fs.existsSync(p.modelPath))throw new Error('Bonsai GGUF missing: '+p.modelPath);
         args=['-m',p.modelPath,'--alias',p.model,'--host','127.0.0.1','--port',String(p.port),'-ngl','99','-fa','on','-c',String(p.context||8192),'-t',String(p.threads||8),'-np','1','--jinja','--sleep-idle-seconds','300'];
       }
+    } else if(p.kind==='basalt'){
+      if(!exe||!fs.existsSync(exe))throw new Error('Basalt executable is missing: '+exe);
+      if(!p.config||!fs.existsSync(p.config))throw new Error('Basalt config is missing: '+p.config);
+      if(!p.python||!fs.existsSync(p.python))throw new Error('Python 3.13 is missing for the Basalt launcher: '+p.python);
+      args=['serve','--config',p.config,'--python',p.python];
     } else if(p.kind==='script'){
       if(!p.loaderPath||!fs.existsSync(p.loaderPath)||path.extname(p.loaderPath).toLowerCase()!=='.ps1')throw new Error('Select an existing .ps1 PowerShell loader first.');
       exe=path.join(process.env.SystemRoot||'C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
@@ -375,7 +396,7 @@ class ModelManager {
         args=launchArgs;
       }
     }
-    const child=spawn(exe,args,{cwd:p.kind==='script'?path.dirname(p.loaderPath):path.dirname(exe),windowsHide:true,shell:false,stdio:['ignore','pipe','pipe']});
+    const child=spawn(exe,args,{cwd:p.kind==='script'?path.dirname(p.loaderPath):p.kind==='basalt'?path.dirname(p.config):path.dirname(exe),windowsHide:true,shell:false,stdio:['ignore','pipe','pipe'],...(p.kind==='basalt'?{env:{...process.env,PATH:path.dirname(p.python)+path.delimiter+(process.env.PATH||'')}}:{})});
     this.managed.set(id,child);
     this.log(id,'Starting '+path.basename(exe)+' on 127.0.0.1:'+p.port+' (PID '+child.pid+')');
     for(const stream of [child.stdout,child.stderr]){
@@ -418,7 +439,7 @@ class ModelManager {
         try{
           const response=await request(p.port,'/v1/models',{signal,timeout:Math.max(1,Math.min(1800,deadline-Date.now()))});
           if(response.status===200&&Array.isArray(response.body.data)){
-            const row=response.body.data.find(m=>m.id===p.model||(Array.isArray(m.aliases)&&m.aliases.includes(p.model)));
+            const row=response.body.data.find(m=>matchesModelRow(p.model,m));
             const modelState=modelStateValue(row?.status);
             if(row&&['failed','error'].includes(modelState)){
               const error=Error('Configured model '+p.model+' reports '+modelState+'. Open Local Models and inspect server logs.');error.startupFailure=true;throw error;

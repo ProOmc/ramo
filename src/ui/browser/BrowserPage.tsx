@@ -157,18 +157,11 @@ export function BrowserPage() {
           </header>
 
           <section className="ramo-browser-window" aria-label="Ramo browser viewing window">
-            <header className="ramo-browser-window-head">
-              <span className="ramo-browser-avatar" aria-hidden="true">R</span>
-              <div className="ramo-browser-window-title">
-                <strong>Ramo</strong>
-                <span className="ramo-browser-window-status">{state.status}</span>
-              </div>
-              <button type="button" className="ramo-browser-close" disabled={!!actionBusy} onClick={close} aria-label="Close browser window">×</button>
-            </header>
             <form className="ramo-browser-addressbar" onSubmit={openAddress}>
               <input aria-label="Page address" value={address} onChange={event => { addressDirty.current = true; setAddress(event.target.value); }} onFocus={event => event.target.select()} spellCheck={false} placeholder="example.com or https://example.com" />
               <button type="submit" className="oc-shell-button" disabled={navBusy} title="Open this address (Enter)">{navBusy ? 'Opening…' : 'Open'}</button>
               <button type="button" className="oc-shell-button-quiet" disabled={navBusy || !state.url} title="Reload this page" onClick={() => openAddress(undefined, state.url)}>Reload</button>
+              <button type="button" className="ramo-browser-close" disabled={!!actionBusy} onClick={close} aria-label="Close browser window" title="Close browser window">×</button>
             </form>
             <div id={BROWSER_VIEWPORT_ID} ref={viewport} className="ramo-browser-viewport" aria-label="Live browser page">
               <span className="ramo-browser-viewport-note">{state.url ? 'Live browser view' : 'Opening the browser…'}</span>

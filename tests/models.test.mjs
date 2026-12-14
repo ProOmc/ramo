@@ -37,6 +37,23 @@ test('known models remain preferred and explicit tier assignments win when insta
   assert.equal(assigned.find((m) => m.tier === 'superSmart').model, 'heretic-9b-vision');
 });
 
+test('a fully pinned private setup does not scan Ollama for models', async () => {
+  let scanned = false;
+  const manager = {
+    probe: async () => ({ ready: false }),
+    profileSummary: () => [{ id: 'qwen36', kind: 'llama', model: 'configured-moe', port: 8091, context: 65536 }],
+    get: () => ({ port: 11434 }),
+    listOllamaModels: async () => { scanned = true; throw Error('discovery should not run'); },
+  };
+  const app = { getPath: () => path.resolve('evidence/model-profile-no-scan'), on() {} };
+  const work = installWork({ app, ipcMain: { handle() {} }, manager, apiProviders: { list: () => [], setup: () => ({ tiers: { fast: 'heretic-4b-vision', smart: 'heretic-9b-vision', superSmart: 'qwen36' }, complete: true, ollamaPort: 11434 }) } });
+  const models = await work.models();
+  assert.equal(scanned, false);
+  assert.equal(models.find((m) => m.tier === 'fast').model, 'heretic-4b-vision');
+  assert.equal(models.find((m) => m.tier === 'smart').model, 'heretic-9b-vision');
+  assert.equal(models.find((m) => m.tier === 'superSmart').id, 'qwen36');
+});
+
 test('cloud API profiles can own every tier without Ollama', async () => {
   const api = [{ id: 'api-fast', name: 'Cloud fast' }, { id: 'api-smart', name: 'Cloud smart' }, { id: 'api-super', name: 'Cloud super' }];
   const models = await fixture([], { fast: 'api:api-fast', smart: 'api:api-smart', superSmart: 'api:api-super' }, api).models();

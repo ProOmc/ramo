@@ -3,7 +3,7 @@
 (function(root){
  'use strict';
  const copy=x=>JSON.parse(JSON.stringify(x)),uid=()=>Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,10);
- const defaults={context:16384,maxTokens:1400,thinkingTokens:4096,maxToolRounds:6,temperature:.4,instructions:'',web:true,skills:true,tools:true,autoSummary:false};
+ const defaults={context:131072,maxToolRounds:6,temperature:.4,instructions:'',web:true,skills:true,tools:true,autoSummary:false};
  // Syntax validation only. Non-profile models are additionally checked against the
  // LOCAL installed Ollama inventory by ModelService before inference.
  function allowedModel(name){
@@ -20,8 +20,7 @@
  }
  function validateSettings(raw={}){
   const o={...defaults};
-  for(const [key,min,max] of [['context',8192,65536],['maxTokens',128,8192],['thinkingTokens',128,16384],['maxToolRounds',1,24],['temperature',0,2]])if(raw[key]!==undefined){const n=Number(raw[key]);if(!Number.isFinite(n)||n<min||n>max||key!=='temperature'&&!Number.isInteger(n))throw Error('Invalid '+key+' setting');o[key]=n;}
-  if(o.maxTokens>o.context/2||o.thinkingTokens>o.context/2)throw Error('Response budget must be at most half the context size.');
+  for(const [key,min,max] of [['context',8192,131072],['maxToolRounds',1,24],['temperature',0,2]])if(raw[key]!==undefined){const n=Number(raw[key]);if(!Number.isFinite(n)||n<min||n>max||key!=='temperature'&&!Number.isInteger(n))throw Error('Invalid '+key+' setting');o[key]=n;}
   for(const k of ['web','skills','tools','autoSummary'])if(raw[k]!==undefined){if(typeof raw[k]!=='boolean')throw Error('Invalid '+k+' setting');o[k]=raw[k];}
   if(raw.instructions!==undefined){if(typeof raw.instructions!=='string'||raw.instructions.length>4000)throw Error('Instructions must be 4,000 characters or fewer.');o.instructions=raw.instructions;}
   return o;

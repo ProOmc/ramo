@@ -303,3 +303,52 @@ html[data-ramo-theme="graphite"]{--oc-bg:#1f2123;--oc-nav:#242628;--oc-paper:#28
 /* ---- OC_MODEL_DISCOVERY_CSS (extracted verbatim from src/compat/workspace.js) ---- */
 #ramo-composer-v180 .oc-model-refresh{display:block;width:100%;background:var(--oc-surface);border:1px solid var(--oc-rule);border-radius:8px;color:var(--oc-text);padding:8px 11px;margin:8px 0 5px;font:500 12px 'Segoe UI',sans-serif;cursor:pointer;text-align:left}#ramo-composer-v180 .oc-model-refresh:hover{background:var(--oc-hover)}#ramo-composer-v180 .oc-model-refresh:disabled{opacity:.6;cursor:wait}#ramo-composer-v180 .oc-model-refresh-note{font:11px 'Segoe UI',sans-serif;color:var(--oc-muted);line-height:1.35;padding:2px 1px 8px}
 
+
+/* Hover timestamp on each message: display only, never sent to the model. */
+.oc-msg-time { display: block; margin-top: 4px; font-size: 10.5px; line-height: 1.3; opacity: 0; transition: opacity .15s ease; pointer-events: none; }
+.ramo-w-chat:hover .oc-msg-time { opacity: .6; }
+
+/* Multi-queue: every queued message is listed, restorable or removable. */
+.oc-queued-list { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: 100%; margin: 2px 0 4px; }
+.oc-queued-head { color: var(--oc-muted); font-size: 10px; font-weight: 650; letter-spacing: .09em; text-transform: uppercase; }
+.oc-queued-item { display: inline-flex; align-items: center; max-width: min(100%, 280px); border: 1px solid var(--oc-rule); border-radius: 999px; background: var(--oc-surface); overflow: hidden; }
+.oc-queued-text { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 6px 4px 10px; border: 0; background: transparent; color: var(--oc-soft); font-size: 11px; text-align: left; }
+.oc-queued-text:hover { color: var(--oc-text); }
+.oc-queued-item:has(.oc-queued-remove) .oc-queued-text { padding-right: 2px; }
+.oc-queued-remove { width: 24px; height: 24px; flex: none; border: 0; background: transparent; color: var(--oc-muted); font-size: 14px; line-height: 1; }
+.oc-queued-remove:hover { color: var(--oc-text); background: var(--oc-hover); }
+
+/* Stop glyph: the generic icon rule blanks rects, so the stop square opts back in. */
+#ramo-composer-send svg rect.oc-stop-glyph { fill: var(--oc-text); stroke: none; }
+/* Queue vs steer while Ramo is working. */
+.oc-queue-mode { display: inline-flex; align-items: center; gap: 2px; margin-right: 4px; color: var(--oc-muted); }
+.oc-queue-mode button { min-height: 22px; padding: 1px 8px; border: 1px solid transparent; border-radius: 999px; background: transparent; color: var(--oc-muted); font-size: 10.5px; }
+.oc-queue-mode button[aria-pressed="true"] { border-color: var(--oc-rule); background: var(--oc-surface); color: var(--oc-text); }
+/* Context chip hover readout (works where the native title does not). */
+.oc-context-chip { position: relative; }
+.oc-context-chip[data-tip]:hover::after, .oc-context-chip[data-tip]:focus-visible::after { content: attr(data-tip); position: absolute; bottom: calc(100% + 8px); right: 0; z-index: 40; width: max-content; max-width: 320px; padding: 8px 10px; border: 1px solid var(--oc-rule); border-radius: 8px; background: var(--oc-paper); color: var(--oc-text); font-size: 11px; line-height: 1.45; white-space: normal; pointer-events: none; box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+
+/* HTML artifact preview: a small, clean viewport under the file card. */
+.oc-file-card { flex-wrap: wrap; }
+.oc-file-preview { flex-basis: 100%; margin-top: 6px; padding-top: 7px; border-top: 1px solid var(--oc-rule); }
+.oc-file-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--oc-muted); font-size: 11px; }
+.oc-file-preview-head button { min-height: 24px; padding: 1px 9px; border: 1px solid var(--oc-rule); border-radius: 999px; background: transparent; color: var(--oc-soft); font-size: 11px; }
+.oc-file-preview-head button:hover { color: var(--oc-text); background: var(--oc-hover); }
+.oc-file-preview-viewport { height: 260px; margin-top: 7px; overflow: hidden; border: 1px solid var(--oc-rule); border-radius: 9px; background: #fff; }
+.oc-file-preview-viewport iframe { display: block; width: 100%; height: 100%; border: 0; }
+.oc-file-preview-error { margin-top: 7px; color: #efb0a7; font-size: 11px; }
+
+/* An aborted turn says so, and offers to continue, instead of looking finished. */
+.oc-turn-stopped { display: flex; align-items: center; gap: 10px; margin-top: 6px; color: var(--oc-muted); font-size: 11px; }
+.oc-turn-stopped button { min-height: 24px; padding: 1px 10px; border: 1px solid var(--oc-rule); border-radius: 999px; background: transparent; color: var(--oc-soft); font-size: 11px; }
+.oc-turn-stopped button:hover { color: var(--oc-text); background: var(--oc-hover); }
+
+/* Attachments stay visible where they belong: on the message that carried them. */
+.oc-pending-attachments, .oc-attachment-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.oc-pending-attachment, .oc-attachment-file { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 9px; border: 1px solid var(--oc-rule); border-radius: 999px; color: inherit; opacity: .8; font-size: 11px; }
+.oc-attachment-file small { margin-left: 6px; font-size: 10px; opacity: .7; }
+
+/* Inline browser: a failed open is stated, with a retry, not a silent empty box. */
+.ramo-chat-browser-error { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; height: 100%; padding: 12px; text-align: center; color: var(--oc-muted); font-size: 12px; }
+.ramo-chat-browser-error button { min-height: 26px; padding: 1px 12px; border: 1px solid var(--oc-rule); border-radius: 999px; background: transparent; color: var(--oc-soft); font-size: 11px; }
+.ramo-chat-browser-error button:hover { color: var(--oc-text); background: var(--oc-hover); }

@@ -40,5 +40,16 @@ export class SessionCoordinator {
    try{const value=await this.transport.request('prompt',input);if(!isSessionState(value))throw Error('Runtime returned invalid completion state.');this.currentState=value;return value;}
    finally{this.running=false;}
   }
+  /**
+   * Queue a message into the running turn ('steer') or after it ('follow')
+   * without taking ownership of the run. The worker drains the queue itself;
+   * this deliberately bypasses the `running` guard above.
+   */
+  async queue(input:Record<string,unknown>,mode:'steer'|'follow'):Promise<void>{
+   const opening=this.pendingOpen;
+   if(opening)await opening;
+   if(!this.currentKey)throw Error('Open a session first.');
+   await this.transport.request('prompt',{...input,queue:mode});
+  }
   async abort(){return this.transport.request('abort');}
 }

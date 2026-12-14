@@ -12,7 +12,8 @@
 .oc-chat-row:hover, .oc-chat-row:focus-within, .oc-chat-row.menu-open { background: var(--oc-hover); }
 .oc-chat-row.active { background: var(--oc-surface); color: var(--oc-text); }
 .oc-chat-open { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; border: 0; background: transparent; color: inherit; text-align: left; padding: 8px 8px 8px 11px; cursor: pointer; }
-.oc-chat-title { display: flex; align-items: center; gap: 5px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 500 13px/1.35 "Segoe UI", system-ui, sans-serif; }
+.oc-chat-title { display: flex; align-items: center; gap: 5px; overflow: hidden; white-space: nowrap; font: 500 13px/1.35 "Segoe UI", system-ui, sans-serif; }
+.oc-chat-title-text { min-width: 0; overflow: hidden; overflow-wrap: anywhere; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .oc-chat-pin { display: inline-flex; flex: none; color: var(--oc-accent); }
 .oc-chat-meta { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--oc-muted); font: 400 10.5px/1.25 "Segoe UI", system-ui, sans-serif; }
 .oc-chat-quick { flex: none; display: grid; place-items: center; width: 29px; height: 29px; margin-right: 1px; border: 0; border-radius: 7px; background: transparent; color: var(--oc-muted); cursor: pointer; opacity: 0; }
@@ -94,15 +95,53 @@
 .oc-image-pick { font: inherit; border: 1px solid var(--oc-rule); border-radius: 9px; background: var(--oc-field); color: inherit; padding: 6px 10px; cursor: pointer; white-space: nowrap; }
 
 #oc-studio-sidebar button:focus-visible, .oc-transcript-search input:focus-visible, .ramo-browser-addressbar input:focus-visible, .oc-chat-rename input:focus-visible { outline: 2px solid var(--oc-focus); outline-offset: 2px; }
+/* Pages centre their reading column instead of hugging the sidebar edge. */
+.oc-page { margin-inline: auto; }
+
 @media (max-width: 900px) {
   .oc-sidebar-close { display: inline-flex; }
   .oc-chat-quick { opacity: 1; }
+  /* Compact shell: the sidebar is a drawer (off-canvas until opened), the
+     pane and composer inset from the edges instead of bleeding full-width,
+     and the composer gives its secondary readouts up first. The geometry
+     pins in ui.css use the same two-id specificity, so the extra class
+     here is what wins. */
+  #ramo-stage-overlay-v180.oc-compact #oc-studio-sidebar { transform: translateX(-105%); transition: transform .15s ease; }
+  #ramo-stage-overlay-v180.oc-compact.sidebar-open #oc-studio-sidebar { transform: none; }
+  #ramo-stage-overlay-v180.oc-compact.sidebar-open #oc-mobile-backdrop { display: block; position: fixed; inset: 0; background: #0007; z-index: 2147483200; pointer-events: auto; }
+  #ramo-stage-overlay-v180.oc-compact #oc-mobile-nav { display: inline-flex; align-items: center; justify-content: center; position: fixed; top: 10px; left: 10px; z-index: 2147483400; pointer-events: auto; background: var(--oc-nav); color: var(--oc-text); border: 1px solid var(--oc-rule); border-radius: 9px; padding: 7px; }
+  #ramo-stage-overlay-v180.oc-compact #ramo-workspace-pane-v180 { left: 8px !important; width: calc(100% - 16px) !important; top: 8px; }
+  #ramo-stage-overlay-v180.oc-compact #ramo-composer-v180 { left: 8px !important; width: calc(100% - 16px) !important; bottom: 14px; padding: 8px 10px !important; gap: 5px !important; }
+  #ramo-stage-overlay-v180.oc-compact > .oc-toast { left: 8px; width: calc(100% - 16px); }
+  #ramo-stage-overlay-v180.oc-compact #ramo-composer-v180 .oc-model-chip { max-width: 150px; }
+  /* Short model label at compact widths (full name stays in title). */
+  #ramo-stage-overlay-v180.oc-compact #ramo-composer-v180 .oc-model-chip > span:first-child { font-size: 0; }
+  #ramo-stage-overlay-v180.oc-compact #ramo-composer-v180 .oc-model-chip > span:first-child::after { content: attr(data-short); font-size: 11.5px; }
+  /* Every page gets the hamburger clearance, not just the chat bar. */
+  #ramo-stage-overlay-v180.oc-compact .oc-page-scroll { padding-left: 56px; }
+  #ramo-stage-overlay-v180.oc-compact .oc-jump-latest { right: 20px; }
+  #ramo-stage-overlay-v180.oc-compact #ramo-composer-v180 > .oc-context-chip { display: none; }
+  #ramo-stage-overlay-v180.oc-compact #ramo-composer-v180 .oc-model-compact-context { display: flex; }
+  /* The hamburger sits over the head's left edge; give the heading room. */
+  #ramo-stage-overlay-v180.oc-compact #ramo-workspace-pane-v180 .ramo-w-head { padding-left: 54px !important; }
+  #ramo-stage-overlay-v180.oc-compact .oc-chat-workspace-bar { padding-left: 52px; }
+}
+@media (max-width: 1280px) {
+  /* Crowded but docked: shrink the composer's secondary controls and cap
+     the model label before they crush the input. The context readout
+     survives here; it is the compact tier that gives it up. */
+  #ramo-stage-overlay-v180 #ramo-composer-v180 .oc-model-chip { max-width: 172px; }
+  #ramo-stage-overlay-v180 #ramo-composer-v180 .oc-model-chip > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #ramo-stage-overlay-v180 #ramo-composer-v180 .oc-thinking-quick { padding: 6px 7px !important; font-size: 11px !important; }
+  #ramo-stage-overlay-v180 #ramo-composer-v180 .oc-context-chip { padding: 0 6px; }
+  #ramo-stage-overlay-v180 #ramo-workspace-pane-v180 .ramo-w-head { min-height: 48px !important; }
 }
 @media (max-width: 650px) {
-  #ramo-composer-v180 { flex-wrap: nowrap; gap: 5px; padding-left: 6px; padding-right: 6px; }
+  #ramo-stage-overlay-v180 .ramo-feed-panel { max-height: 38vh; }
+  #ramo-composer-v180 { flex-wrap: wrap; gap: 5px; padding-left: 6px; padding-right: 6px; }
   #ramo-composer-v180 > #ramo-composer-attach, #ramo-composer-v180 > #ramo-composer-mic, #ramo-composer-v180 > .oc-model-chip, #ramo-composer-v180 > #ramo-composer-send { align-self: center; }
-  #ramo-command-input-v180 { flex: 1 1 40px; min-width: 30px; min-height: 24px; padding: 0 5px; }
-  #ramo-composer-v180 .oc-model-chip { min-width: 0; max-width: 104px; padding: 0 8px; overflow: hidden; }
+  #ramo-command-input-v180 { flex: 1 1 120px; min-width: 80px; min-height: 24px; padding: 0 5px; }
+  #ramo-composer-v180 .oc-model-chip { min-width: 0; max-width: 132px; padding: 0 8px; overflow: hidden; }
   #ramo-composer-v180 .oc-model-chip > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #ramo-composer-v180 > .oc-thinking-quick, #ramo-composer-v180 > .oc-context-chip { display: none; }
   #ramo-composer-v180 .oc-model-compact-context { display: flex; }
@@ -116,6 +155,15 @@
   #ramo-composer-v180 { gap: 3px; }
   #ramo-composer-v180 .oc-model-chip { max-width: 62px; padding: 0 5px; }
   #ramo-composer-v180 .oc-model-chip svg { display: none; }
+}
+@media (max-height: 600px) {
+  /* Short windows give space back vertically: tighter composer inset,
+     smaller feed panel, and the empty-home decorations step aside. */
+  #ramo-stage-overlay-v180 #ramo-composer-v180 { bottom: 12px; }
+  #ramo-stage-overlay-v180 #ramo-workspace-pane-v180 { top: 6px; }
+  #ramo-stage-overlay-v180 .oc-core-gpu-readouts { display: none; }
+  #ramo-stage-overlay-v180 .oc-welcome-services { display: none; }
+  #ramo-stage-overlay-v180 .ramo-feed-panel { max-height: 32vh; }
 }
 @media (prefers-reduced-motion: reduce) {
   .oc-working-dot, .oc-process-live-dot, .oc-stt-dot { animation: none !important; }

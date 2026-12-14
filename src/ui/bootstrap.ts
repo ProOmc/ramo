@@ -34,6 +34,12 @@ window.RamoState.subscribe((name: string) => {
 });
 
 const application = new RamoApplication(window.ramoDesktop, (host, storage) => new AssistantEngine(host, storage));
+// Every StateStore save mirrors the chat list to the shared registry the
+// browser window reads; a cleared conversation retires its kernel session
+// there too. Both hooks are optional by design (absent outside desktop).
+const sharedWindow = window as unknown as Record<string, unknown>;
+sharedWindow.__ramoChatsMirror = () => application.mirrorSharedChats();
+sharedWindow.__ramoRetireSession = (sessionId: string) => application.retireSharedSession(sessionId);
 window.RamoApplication = application;
 window.RamoRuntime = {
   request: (method: string, params?: Record<string, unknown>) => application.request(method, params),

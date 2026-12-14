@@ -1,0 +1,14 @@
+{
+  "enabled": true,
+  "automations": [
+    {
+      "name": "disk-space-check",
+      "trigger": { "type": "every", "every": "1 hour" },
+      "action": {
+        "type": "code",
+        "script": "disk-space-check.js",
+        "args": { "path": "C:\\", "minFreeBytes": 5368709120 }
+      }
+    }
+  ]
+}

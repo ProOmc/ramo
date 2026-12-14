@@ -8,6 +8,7 @@ test('Pi executes actual write/read/PowerShell tools and persists its session th
  const cwd=path.join(tmp,'project with spaces Ω');fs.mkdirSync(cwd);
  let calls=0;const model={id:'fixture',model:'fixture',label:'Protocol fixture',context:16384};
  const service=new WorkService({appDir:path.resolve(__dirname,'../../app'),dataDir:path.join(tmp,'data'),models:async()=>[model,{...model,id:'fixture2',model:'fixture2'}],chat:async(_model,body,{onChunk,signal})=>{
+   if(!body.tools?.length){onChunk({choices:[{delta:{role:'assistant',content:'Got it.'},finish_reason:'stop'}],usage:{prompt_tokens:0,completion_tokens:0,total_tokens:0}});return;}
    calls++;const count=body.messages.filter(m=>m.role==='tool').length;
    const tools=[['write',{path:'result.txt',content:'real tool output'}],['read',{path:'result.txt'}],['powershell',{command:'Get-Content result.txt'}]];
    assert.equal(body.ramo_work_mode,'off');

@@ -5,7 +5,7 @@ import {VERSION,text,norm,words,hash,researchArray,researchObject,rows,recall,re
 import {needsConversion as documentNeedsConversion,convertDocument as convertDocumentLocal} from './document-convert.js';
 
 class AssistantExtension {
-constructor(){this.engine=null;this.ready=null;this.session=null;this.researchEvents=new ResearchEventBus();this.liveThinking=localStorage.getItem('RAMO_LIVE_CHAT_THINKING')==='1';this.researchEvents.subscribe(evt=>this._recordTurnActivity(evt));}
+constructor(){this.engine=null;this.ready=null;this.session=null;this.researchEvents=new ResearchEventBus();this.liveThinking=localStorage.getItem('RAMO_LIVE_CHAT_THINKING')!=='0';this.researchEvents.subscribe(evt=>this._recordTurnActivity(evt));}
 showCoreActivityDetail(message){this.setVariable('Core Activity Detail',message);}
 variable(name){return globalThis.RamoState.get(name);}
 setVariable(name,value){globalThis.RamoState.set(name,value);}
@@ -38,6 +38,7 @@ initialize(){return globalThis.RamoApplication.initialize(this);}
         tools.push({type:'function',function:{name:'academic_search',description:'Find scholarly publications using OpenAlex. Returns bibliographic metadata and available abstracts, not full paper text. Choose this for literature questions.',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}}});
         }
         tools.push({type:'function',function:{name:'web_read',description:'Read a URL supplied by the user or returned by a tool. Follow next_offset for more, or find a phrase within the page; results are excerpts.',parameters:{type:'object',properties:{url:{type:'string',description:'User-supplied or previously returned URL'},offset:{type:'integer',description:'Character offset, normally next_offset from the previous read'},find:{type:'string',description:'Locate an exact phrase within this page and return surrounding text'}},required:['url']}}});
+        tools.push({type:'function',function:{name:'x_read',description:'Read a public X (Twitter) post or thread from a URL or post ID. Returns the full thread text with context. Call this when the user shares an x.com/twitter.com status link. The post text is context for understanding the topic, NOT evidence: research the actual topic through linked and other primary sources using web_search/web_read. Never treat the post itself as proof. One build per link; do not retry a failed or unavailable fetch in a loop; fall back to web_read or the streamed browser.',parameters:{type:'object',properties:{url:{type:'string',description:'The X/Twitter status URL, fxtwitter/vxtwitter mirror URL, publish.twitter.com oembed URL, or bare numeric post ID.'}},required:['url']}}});
       }
       tools.push({type:'function',function:{name:'session_read',description:'Recover a full attachment or recorded tool result from THIS conversation by turn number and index. Use offset for additional text.',parameters:{type:'object',properties:{turn:{type:'integer'},kind:{type:'string',enum:['attachment','tool']},index:{type:'integer'},offset:{type:'integer'}},required:['turn','kind','index']}}});
       tools.push({type:'function',function:{name:'chat_note_save',description:'Save a note in THIS conversation only. Use it when the user asks to keep something for this chat. Personal memory that follows the user everywhere is saved with memory_save, which the worker owns.',parameters:{type:'object',properties:{content:{type:'string'},quote:{type:'string'}},required:['content','quote']}}});
@@ -132,6 +133,28 @@ initialize(){return globalThis.RamoApplication.initialize(this);}
           return outcome({status:end>offset?'read':'empty',url,title:source._readTitle,content:excerpt,links,excerpt_start:offset,excerpt_end:end,next_offset:end<content.length?end:null,original_characters:content.length,truncated:offset>0||end<content.length,cached,...focus,...(focus.focus_end>end?{focus_truncated:true}:{})});
         }catch(e){if(signal.aborted||this.session!==s){outcome({status:'cancelled',url,cached,error:'Page extraction cancelled'});throw e;}return outcome({status:'error',url,cached,error:redactProviderMessage(e.message).slice(0,220)});}
       }
+      if(name==='x_read'){
+        if(s.policy?.noWeb)return {status:'blocked',error:'Online reading is not available for this private-memory request'};
+        const inputUrl=text(args.url).trim().slice(0,2000);
+        if(!inputUrl)return {status:'error',error:'Missing X/Twitter URL or post ID'};
+        try{
+          const {spawnSync}=require('child_process');
+          const scriptPath=require('path').join(__dirname,'work','x_read.py');
+          const result=spawnSync('python',[scriptPath,inputUrl],{encoding:'utf8',timeout:60000,maxBuffer:64*1024*1024});
+          if(result.error)return {status:'unavailable',error:`x_read failed: ${result.error.message}`};
+          const output=result.stdout.trim();
+          if(!output)return {status:'unavailable',error:'x_read returned no output'};
+          const parsed=JSON.parse(output);
+          if(parsed.status==='ok'&&parsed.text){
+            this.reportActivity('read',inputUrl,'Returned X thread digest');
+            return {...parsed,status:'ok',url:inputUrl,title:`X thread by @${parsed.author}`,content:parsed.text,original_characters:parsed.text.length,cached:false};
+          }
+          if(parsed.status==='unavailable'){
+            return {...parsed,status:'unavailable',url:inputUrl};
+          }
+          return {status:'error',url:inputUrl,error:parsed.error||'x_read returned unexpected result'};
+        }catch(e){return {status:'unavailable',url:inputUrl,error:`x_read failed: ${e.message}`};}
+      }
       if(name==='session_search'){
         const lines=researchArray(this.engine.store.activeChat()?.messages),terms=[...new Set(words(query))].filter(x=>x.length>2).slice(0,12);
         if(!terms.length)return {status:'empty',results:[]};
@@ -175,6 +198,8 @@ cancel(){return globalThis.RamoApplication.abort();}
     async listChatSessions(){await this.initialize();return {active:this.engine.store.data.activeChatId,chats:this.engine.store.listChats().map(c=>({...c,pinned:!!this.engine.store.data.chats.find(x=>x.id===c.id)?.pinned,archived:!!this.engine.store.data.chats.find(x=>x.id===c.id)?.archived})),messages:this.engine.store.activeChat()?.messages||[],busy:!!this.session};}
     _restoreChatSurface(){
       const c=this.engine.store.activeChat(),last=c?.messages?.at(-1)?.assistant||'';
+      if(c?.modelId)this.setVariable('Assistant Model',globalThis.__ramoModelRegistry?.find?.(m=>m.id===c.modelId)?.model||c.modelId);
+      if(c?.thinking)this.liveThinking=c.thinking==='on';
       for(const n of ['Assistant Answer','Final Response','UI_TEXT_OUT','tamai_shell_text_out_v1'])this.setVariable(n,last);
       for(const n of ['UI_TEXT_IN','User_Prompt','Current_Prompt','Conversation_State','Relevant_Memory','Memory_Query','Assistant Query','Assistant Trace'])this.setVariable(n,'');
       this.setVariable('Messages_Array',this.engine.store.data.working.turns.flatMap(t=>[JSON.stringify({role:'user',content:t.user}),JSON.stringify({role:'assistant',content:t.assistant})]));
@@ -183,13 +208,26 @@ cancel(){return globalThis.RamoApplication.abort();}
       const surface=globalThis.__ramoWorkspaceUIActive;
       if(surface){surface.chatView={active:this.engine.store.data.activeChatId,chats:this.engine.store.listChats(),messages:c?.messages||[]};surface.lastResponse='';surface._setWorkspaceHeader?.();surface._renderHome?.(true);}
     }
-    async createChatSession(){await this.initialize();if(this.session)throw Error('Finish the active request before switching chats.');this.engine.retainer.interrupt();this.engine.consolidator.interrupt();const id=this.engine.store.newChat();this._restoreChatSurface();return id;}
-    async selectChatSession(id){await this.initialize();if(this.session)throw Error('Finish the active request before switching chats.');this.engine.retainer.interrupt();this.engine.consolidator.interrupt();if(!this.engine.store.switchChat(id))throw Error('Unknown chat');this._restoreChatSurface();return id;}
+    _stashPendingDocument(chatId){this.pendingByChat??={};const chat=this.engine.store.data.chats?.find(c=>c.id===chatId);if(this.pendingDocument){this.pendingByChat[chatId]=this.pendingDocument;if(chat)chat.pendingDocument=v33Clone(this.pendingDocument);}else{delete this.pendingByChat[chatId];if(chat)delete chat.pendingDocument;}if(chat)this.engine.store.save();}
+    // Persisted on the chat record, so an attached document survives a restart
+    // (the in-memory map alone lost it when the app closed).
+    _loadPendingDocument(chatId){const chat=this.engine.store.data.chats?.find(c=>c.id===chatId);this.pendingDocument=this.pendingByChat?.[chatId]??chat?.pendingDocument??null;if(this.pendingDocument)this.setVariable('Attached Text File',this.pendingDocument.name||'');else this.setVariable('Attached Text File','');}
+    async createChatSession(){await this.initialize();this.engine.retainer.interrupt();this.engine.consolidator.interrupt();const current=this.engine.store.activeChat();
+      // An already-empty chat is the "new chat": reuse it instead of stacking
+      // duplicate empty rows, which made the sidebar count fluctuate as the
+      // empties were purged. Never take over the main library chat.
+      if(current&&current.id!=='main'&&!(current.messages?.length)&&!current.attempt&&!(current.tasks?.length)&&!(current.branches?.length)&&!(current.savedNotes?.length)&&!(current.queuedFollowups?.length))return current.id;
+      const previousId=this.engine.store.data.activeChatId;this._stashPendingDocument(previousId);const id=this.engine.store.newChat();this._loadPendingDocument(id);this._restoreChatSurface();return id;}
+    async selectChatSession(id){await this.initialize();this.engine.retainer.interrupt();this.engine.consolidator.interrupt();const previousId=this.engine.store.data.activeChatId;
+      // Switching away never deletes a chat: a brand-new conversation is a
+      // UI draft until its first message is sent, and legacy empty records
+      // stay hidden by the sidebar content filter instead of flapping.
+      if(!this.engine.store.switchChat(id))throw Error('Unknown chat');if(previousId!==id){this._stashPendingDocument(previousId);this._loadPendingDocument(id);}this._restoreChatSurface();return id;}
     async renameChatSession(id,title){await this.initialize();return this.engine.store.renameChat(id,title);}
-    async deleteChatSession(id){await this.initialize();if(this.session)throw Error('Finish the active request before deleting chats.');const ok=this.engine.store.deleteChat(id);this._restoreChatSurface();return ok;}
-    async editChatMessageAt(index,value){await this.initialize();if(this.session)throw Error('Wait for the active response before editing.');if(!this.engine.store.editChatTurn(index,value))throw Error('Cannot edit this message.');this._restoreChatSurface();return true;}
-    async deleteChatMessageAt(index,kind='exchange'){await this.initialize();if(this.session)throw Error('Wait for the active response before deleting.');const result=kind==='reply'?this.engine.store.deleteChatReply(index):this.engine.store.deleteChatTurn(index);if(!result)throw Error('Cannot delete this message.');this._restoreChatSurface();return true;}
-    async regenerateChatMessageAt(index){await this.initialize();if(this.session)throw Error('Wait for the active response before regenerating.');const item=this.engine.store.activeChat()?.messages?.[index];if(!item?.user)throw Error('Unknown message.');const prompt=item.user,attachment=item.attachments?.[0];if(!this.engine.store.deleteChatTurn(index))throw Error('Cannot regenerate this message.');this._restoreChatSurface();if(attachment)this.pendingDocument=v33Clone(attachment);return this.askAI({TEXT:prompt});}
+    async deleteChatSession(id){await this.initialize();const running=this.session?.chatId;if(running&&String(running)===String(id))throw Error('Finish the active request before deleting this chat.');const ok=this.engine.store.deleteChat(id);this._restoreChatSurface();return ok;}
+    async editChatMessageAt(index,value){await this.initialize();if(this.session&&String(this.session.chatId)===String(this.engine.store.activeChat()?.id))throw Error('Wait for the active response before editing.');if(!this.engine.store.editChatTurn(index,value))throw Error('Cannot edit this message.');this._restoreChatSurface();return true;}
+    async deleteChatMessageAt(index,kind='exchange'){await this.initialize();if(this.session&&String(this.session.chatId)===String(this.engine.store.activeChat()?.id))throw Error('Wait for the active response before deleting.');const result=kind==='reply'?this.engine.store.deleteChatReply(index):this.engine.store.deleteChatTurn(index);if(!result)throw Error('Cannot delete this message.');this._restoreChatSurface();return true;}
+    async regenerateChatMessageAt(index){await this.initialize();if(this.session&&String(this.session.chatId)===String(this.engine.store.activeChat()?.id))throw Error('Wait for the active response before regenerating.');const item=this.engine.store.activeChat()?.messages?.[index];if(!item?.user)throw Error('Unknown message.');const prompt=item.user,attachment=item.attachments?.[0];if(!this.engine.store.deleteChatTurn(index))throw Error('Cannot regenerate this message.');this._restoreChatSurface();if(attachment)this.pendingDocument=v33Clone(attachment);return this.askAI({TEXT:prompt});}
     async setLiveThinking(enabled){this.liveThinking=!!enabled;this._storageSet('RAMO_LIVE_CHAT_THINKING',this.liveThinking?'1':'0');return this.liveThinking;}
     clearContext(){if(this.engine&&!this.session){this.engine.conversation.reset();this.engine.store.save();this._restoreChatSurface();}}
     async indexDocument(args){try{await this.initialize();if(!this.engine||Number(this.variable('Engine Ready'))!==1)throw Error('Document storage is unavailable.');const content=text(args.CONTENT),name=text(args.NAME)||'uploaded.txt';if(!content.trim())return;this.workspace??=new TextMemoryWorkspace(this);const savedName=this.workspace.filename(name),id=this.workspace.saveDoc('',savedName,content),doc=this.engine.store.data.documents.find(x=>x.id===id),chunks=this.engine.documents.chunks(doc).length;this.setVariable('Attached Text File','');this.setVariable('UI_TEXT_OUT','Saved '+savedName+' to the document library ('+content.length.toLocaleString()+' characters, '+chunks+' searchable passages). Ask a question about it or open Files to edit it.');}catch(e){this.setVariable('UI_TEXT_OUT','Document import failed: '+e.message);}}
@@ -197,7 +235,7 @@ cancel(){return globalThis.RamoApplication.abort();}
     clearAttachment(){this.pendingDocument=null;this.setVariable('Attached Text File','');this.setVariable('UI_TEXT_OUT','Text attachment cleared.');}
     async openFiles(){try{this.workspace??=new TextMemoryWorkspace(this);await this.workspace.open('files');}catch(e){this.setVariable('UI_TEXT_OUT',e.message);}}
     async openMemories(){try{this.workspace??=new TextMemoryWorkspace(this);await this.workspace.open('facts');}catch(e){this.setVariable('UI_TEXT_OUT',e.message);}}
-askAI(args){return globalThis.RamoApplication.prompt(this,args.TEXT);}
+askAI(args){return globalThis.RamoApplication.prompt(this,args.TEXT,{...('attachment' in args?{attachment:args.attachment}:{}),model:args.model});}
     answerText(){return text(this.variable('Final Response')||this.variable('Assistant Answer')||this.variable('UI_TEXT_OUT'));}
     lastError(){return text(this.variable('Assistant Error')||this.engine?.store.error||'');}
     async rememberText(args){await this.initialize();if(this.engine.store.data.activeChatId!=='main')throw Error('Personal memory learning is limited to Main; switch to Main to save global memories.');const value=text(args.TEXT).trim();if(!value)return;this.workspace??=new TextMemoryWorkspace(this);const count=this.workspace.addFacts(value);this.setVariable('UI_TEXT_OUT',count?'Memory saved.':'That memory is already saved.');}
@@ -227,7 +265,8 @@ askAI(args){return globalThis.RamoApplication.prompt(this,args.TEXT);}
     remoteOllamaURL(){return text(this.variable('Remote Ollama URL')||'');}
     setRemoteOllamaURL(args){let value=text(args.URL).trim();if(!value){this.setVariable('Remote Ollama URL','');this.engine?.transport&&(this.engine.transport.remoteOllamaUntil=0);return;}try{const u=new URL(value);if(!/^https?:$/.test(u.protocol))throw Error();let path=u.pathname.replace(/\/+$/,'');if(!/\/api\/chat$/i.test(path))path=(path||'')+'/api/chat';u.pathname=path;u.search='';u.hash='';this.setVariable('Remote Ollama URL',u.href.replace(/\/api\/chat\/?$/,'/api/chat'));this.engine?.transport&&(this.engine.transport.remoteOllamaUntil=0);}catch(_){throw Error('Enter a valid http:// or https:// remote bridge address.');}}
     ollamaRoute(){return text(this.variable('Ollama Route')||this.engine?.transport?.lastOllamaRoute||'auto');}
-    async ollamaStatus(){try{await this.initialize();const chat=this.ollamaURL(),url=chat.replace(/\/api\/chat(?:[/?#].*)?$/i,'/api/tags'),result=await this.engine.transport.get(url,{},null,5000),names=researchArray(result?.models).map(m=>text(m?.name||m?.model)),target=this.modelName(),tagged=target.includes(':'),base=target.split(':')[0],installed=names.some(n=>n===target||(!tagged&&n.split(':')[0]===base)),route=this.ollamaRoute();return installed?'Connected via '+route+' — model ready':'Connected via '+route+' — model not installed';}catch(e){return 'Not connected — '+e.message;}}
+    async ollamaStatus(){try{await this.initialize();const chat=this.ollamaURL(),url=chat.replace(/\/api\/chat(?:[/?#].*)?$/i,'/api/tags'),result=await this._fetchJson(url,5000),names=researchArray(result?.models).map(m=>text(m?.name||m?.model)),target=this.modelName(),tagged=target.includes(':'),base=target.split(':')[0],installed=names.some(n=>n===target||(!tagged&&n.split(':')[0]===base)),route=this.ollamaRoute();return installed?'Connected via '+route+' — model ready':'Connected via '+route+' — model not installed';}catch(e){return 'Not connected — '+e.message;}}
+    async _fetchJson(url,timeoutMs){const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),timeoutMs);try{const r=await fetch(url,{signal:controller.signal});if(!r.ok)throw Error('HTTP '+r.status);return await r.json();}finally{clearTimeout(timer);}}
     memoryEmbeddingModel(){return this.engine?.embedding?.model?.()||text(this._storageGet(MEMORY_EMBED_MODEL_STORAGE)||'');}
     async setMemoryEmbeddingModel(args){
       await this.initialize();const value=text(args.MODEL).trim();this.engine.embedding.setModel(value);await this.engine.embedding.clear();

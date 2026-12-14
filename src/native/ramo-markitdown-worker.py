@@ -2,7 +2,7 @@
 """Ramo local document-to-Markdown worker.
 
 Core conversion uses MarkItDown. Near-empty/scanned results fall back to
-LiteParse with OCRia-nano-1 on CPU. No Ollama, vision model, LLM or cloud API is
+LiteParse with OCRia-nano-1.5 on CPU. No Ollama, vision model, LLM or cloud API is
 used. Stdout is exactly one JSON line for the Electron parent.
 """
 import argparse
@@ -34,7 +34,7 @@ def main() -> int:
             text = str(parsed.text or "")
             if len(text.strip()) > result["chars"]:
                 result.update(markdown=text, chars=len(text.strip()), ok=True,
-                              ocr_used=True, ocr_model="OCRia-nano-1", error="")
+                              ocr_used=True, ocr_model="OCRia-nano-1.5", error="")
         except Exception as exc:
             result["ocr_error"] = str(exc)[:500]
     sys.stdout.write(json.dumps(result, ensure_ascii=True) + "\n")

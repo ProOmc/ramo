@@ -44,6 +44,12 @@ export interface ModelProfile {
 	 * the desktop declares the same context for Fast and Smart.
 	 */
 	memoryTier?: string;
+	/**
+	 * Optional per-profile override of the wait for response headers. Cloud
+	 * providers that think before returning headers need longer than a cold
+	 * local model; the default stays 120 seconds for every existing profile.
+	 */
+	headerTimeoutMs?: number;
 }
 
 /** The local gateway connection details the worker receives at startup. */
@@ -61,6 +67,10 @@ export interface StreamRequest {
 	tools?: { type: "function"; function: { name: string; description: string; parameters: unknown } }[];
 	maxTokens?: number;
 	temperature?: number;
+	/** Nucleus sampling; vendor-recommended per model and mode. */
+	topP?: number;
+	topK?: number;
+	minP?: number;
 	/** Applied to the request body before it is sent, for example to set the thinking mode. */
 	transformPayload?: PayloadTransform;
 }
@@ -71,6 +81,14 @@ export interface StreamOptions {
 	headerTimeoutMs?: number;
 	/** Overrides how many times a failed request is sent again. */
 	maxAttempts?: number;
+	/**
+	 * Reactive n_ctx-overflow hook. Called ONLY when the stream ends with
+	 * `finish_reason === "length"` because prompt + generated tokens hit the
+	 * context window. NOT called for max_tokens-limited stops. `max_tokens`
+	 * stays -1; nothing is clamped. The hook can trigger auto_compaction +
+	 * continuation. (Separate follow-up wiring; see report.)
+	 */
+	onContextOverflow?: (info: { nCtx: number; promptTokens: number; generatedTokens: number; stopReason: string }) => void;
 }
 
 /**
@@ -80,7 +98,8 @@ export interface StreamOptions {
  * generous. It applies to the response headers only: once the stream has
  * started, the answer is allowed to run as long as it needs.
  */
-export const HEADER_TIMEOUT_MS = 120_000;
+/** Default bound for profiles that set no header timeout of their own. Long tasks are unaffected: this only fires when the server never starts answering at all. */
+export const HEADER_TIMEOUT_MS = 180_000;
 
 /** How many times a failed request is sent again before the task is failed. */
 export const MAX_ATTEMPTS = 3;
@@ -175,30 +194,53 @@ export function parseToolArguments(text: string): { arguments: Record<string, un
  * task open indefinitely. The bound covers the headers only: the stream that
  * follows is never cut off, because a long answer is normal.
  */
+/** Abort listeners registered per in-flight response; detached by the body consumer. */
+const responseDetachers = new WeakMap<Response, () => void>();
+
 async function sendOnce(
 	payload: Record<string, unknown>,
 	connection: ModelConnection,
 	signal?: AbortSignal,
 	headerTimeoutMs: number = HEADER_TIMEOUT_MS,
 ): Promise<Response> {
-	const headerWait = AbortSignal.timeout(headerTimeoutMs);
-	const requestSignal = signal ? AbortSignal.any([signal, headerWait]) : headerWait;
+	const requestController = new AbortController();
+	let headerTimedOut = false;
+	// A positive value keeps the old bounded wait (tests and explicit callers);
+	// the default 0 waits indefinitely for the model.
+	const headerTimer = headerTimeoutMs > 0 ? setTimeout(() => {
+		headerTimedOut = true;
+		requestController.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+	}, headerTimeoutMs) : undefined;
+	const forwardAbort = (): void => requestController.abort(signal?.reason);
+	if (signal?.aborted) forwardAbort();
+	else signal?.addEventListener("abort", forwardAbort, { once: true });
 	try {
-		return await fetch(`${connection.baseUrl}/chat/completions`, {
+		const response = await fetch(`${connection.baseUrl}/chat/completions`, {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
 				Authorization: `Bearer ${connection.token}`,
 			},
 			body: JSON.stringify(payload),
-			signal: requestSignal,
+			signal: requestController.signal,
 		});
+		// fetch resolves at response headers. The header deadline must not abort
+		// the response body; long streamed generations are normal. The forwarded
+		// caller signal stays attached so Stop still cancels body streaming.
+		clearTimeout(headerTimer);
+		if (signal) responseDetachers.set(response, () => signal.removeEventListener("abort", forwardAbort));
+		return response;
 	} catch (error) {
 		if (signal?.aborted) throw error;
-		if (headerWait.aborted) {
+		if (headerTimedOut) {
 			throw new Error(`The local model did not start answering within ${Math.round(headerTimeoutMs / 1000)} seconds.`);
 		}
 		throw error;
+	} finally {
+		clearTimeout(headerTimer);
+		// The abort listener intentionally stays attached after headers
+		// arrive so Stop can still cancel body streaming; the consumer
+		// (streamResponse) detaches it when the body ends.
 	}
 }
 
@@ -233,9 +275,25 @@ export async function sendWithRetry(
 ): Promise<Response> {
 	const attempts = Math.max(1, options.maxAttempts ?? MAX_ATTEMPTS);
 	let failure: unknown;
+	let fitted = false;
 	for (let attempt = 1; attempt <= attempts; attempt++) {
 		try {
 			const response = await sendOnce(payload, connection, signal, options.headerTimeoutMs);
+			// The server knows the real room left and says so when the output
+			// budget does not fit ("Send a smaller max_tokens (at most N here)").
+			// Our estimate can undershoot its tokenizer, so honor its number once
+			// instead of failing the turn outright.
+			if (!response.ok && response.status === 400 && !fitted && payload.max_tokens !== undefined) {
+				const detail = (await response.clone().text().catch(() => "")).slice(0, 4000);
+				const room = /at most (\d+) here/.exec(detail);
+				const fit = room ? Math.max(256, Number(room[1]) - 512) : null;
+				if (fit !== null && (Number(payload.max_tokens) < 0 || Number(payload.max_tokens) > fit)) {
+					fitted = true;
+					payload = { ...payload, max_tokens: fit };
+					attempt -= 1;
+					continue;
+				}
+			}
 			if (response.ok || response.status < 500 || response.status === 429) return response;
 			const detail = (await response.text().catch(() => "")).slice(0, 2000);
 			failure = new Error(`Local model returned HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
@@ -291,6 +349,7 @@ export function streamResponse(
 		const callBlocks = new Map<number, ToolCallBlock>();
 		const partialArguments = new Map<number, string>();
 		let sawFinishReason = false;
+		let streamError: string | null = null;
 		// Set when the gateway sent a usage chunk. The fallback below only runs
 		// then, because there is nothing to base token rates on otherwise.
 		let sawUsageChunk = false;
@@ -330,6 +389,7 @@ export function streamResponse(
 			return block;
 		};
 
+		let response: Response | undefined;
 		try {
 			let payload: Record<string, unknown> = {
 				model: request.profile.id,
@@ -339,10 +399,13 @@ export function streamResponse(
 			};
 			if (request.maxTokens !== undefined) payload.max_tokens = request.maxTokens;
 			if (request.temperature !== undefined) payload.temperature = request.temperature;
+			if (request.topP !== undefined) payload.top_p = request.topP;
+			if (request.topK !== undefined) payload.top_k = request.topK;
+			if (request.minP !== undefined) payload.min_p = request.minP;
 			if (request.tools && request.tools.length > 0) payload.tools = request.tools;
 			if (request.transformPayload) payload = request.transformPayload(payload);
 
-			const response = await sendWithRetry(payload, connection, options.signal, {
+			response = await sendWithRetry(payload, connection, options.signal, {
 				headerTimeoutMs: options.headerTimeoutMs,
 				maxAttempts: options.maxAttempts,
 			});
@@ -368,6 +431,13 @@ export function streamResponse(
 				try {
 					chunk = JSON.parse(data) as WireChunk;
 				} catch {
+					return;
+				}
+				const chunkError = (chunk as { error?: unknown }).error;
+				if (chunkError) {
+					// Gateway/server error frames (no choices) must surface as a
+					// failed turn, not as an empty completed reply.
+					streamError = typeof chunkError === "string" ? chunkError : String((chunkError as { message?: unknown }).message ?? JSON.stringify(chunkError));
 					return;
 				}
 				if (chunk.usage) {
@@ -462,6 +532,7 @@ export function streamResponse(
 			}
 			if (buffer.trim()) consumeLine(buffer);
 
+			if (streamError && !sawFinishReason) throw new Error(streamError);
 			if (options.signal?.aborted) throw new Error("Request was aborted");
 
 			// llama.cpp's OpenAI-compatible endpoint reports token counts in usage
@@ -519,6 +590,18 @@ export function streamResponse(
 			if (!sawFinishReason) {
 				output.stopReason = callBlocks.size > 0 ? "toolUse" : "stop";
 			}
+			// Reactive n_ctx-overflow: `finish_reason === "length"` because
+			// prompt + generated tokens hit n_ctx. `max_tokens=-1`, no clamp.
+			// Fire hook ONLY then; do nothing otherwise.
+			if (output.stopReason === "length" && options.onContextOverflow) {
+				const nCtx = Number.isFinite(Number(request.profile.context)) ? Number(request.profile.context) : 0;
+				options.onContextOverflow({
+					nCtx,
+					promptTokens: output.usage.input,
+					generatedTokens: output.usage.output,
+					stopReason: output.stopReason,
+				});
+			}
 			output.durationMs = Date.now() - startedAt;
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
@@ -528,6 +611,8 @@ export function streamResponse(
 			output.durationMs = Date.now() - startedAt;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
+		} finally {
+			if (response) responseDetachers.get(response)?.();
 		}
 	})();
 

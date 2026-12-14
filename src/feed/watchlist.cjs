@@ -1,0 +1,11 @@
+'use strict';
+/**
+ * The seed watchlist (Step 1), synced from the owner’s live watchlist.md.
+ * the owner edits the live file directly; topics are his words, not search
+ * queries. `trusted_sources` is discovery only - every claim is still
+ * verified by the analyst against primary sources. This seed only fills a
+ * fresh store; an existing watchlist.md is never overwritten.
+ */
+const SEED_WATCHLIST = "# watchlist.md\n## Watch\n- next-gen and new best local models that can run on my 8GB laptop GPU through any technique (quantization, offload, compression, MoE, new runtimes). The bar: my current local lineup — a 4B-class model for fast work, a 9B-class model for heavy work, and a 35B-class MoE for complex work. A new model matters if it beats one of those in speed or intelligence at the same or smaller footprint.\n- new tech or methods to get more out of the hardware I already have — faster inference, longer context, better VRAM use, offload and compression tricks\n- freebies worth noting — free credits, free tiers, free training or compute, free models and APIs\n- open-weight releases and small-model progress in general\n- Qwen4 next-gen and Solar Mini 4.5 open weights, as examples of what to watch for — not an exhaustive list\n## Interest\n- harness research, eGPU hardware, model compression\n## the owner’s notes\n- More topic and model diversity in the daily report: try more different topics and different models/techniques, not only AI, and do not let one model family dominate the report.\n- Non-AI items are welcome when genuinely useful or interesting.\n- Exploration categories to rotate through (feedback prunes these; not every category needs to appear daily): different AI model families and techniques, PC hardware/eGPU, gaming and Quest/VR, 3D printing, baking/sweets, books, science/technology, useful freebies/deals.\n- Avoid known poor fits: drones, controllers/accessories for things I already have, retro/board games, and AI-image generation.\n- Reacting 👍/👎 to report items teaches taste slowly — one reaction is never a hard ban.\n## trusted_sources\n- @NFT_Chen https://x.com/NFT_Chen # first follow; no daily profile check — their posts surface via For You\n## Added from chat\n(dated entries are appended here whenever the owner says \"keep an eye out for X\" — do not add any now)\n";
+
+module.exports = { SEED_WATCHLIST };

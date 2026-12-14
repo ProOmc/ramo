@@ -72,8 +72,8 @@ html.oc-studio[data-ramo-theme="paper"] { --oc-bg:#f7f8f6;--oc-nav:#eff1ed;--oc-
 .oc-studio #ramo-composer-v180 #ramo-command-input-v180 {font:14px/1.6 'Segoe UI',sans-serif!important;min-width:20px!important;padding:2px 4px!important;color:var(--oc-text)!important;background:transparent!important}
 .oc-studio #ramo-composer-v180 #ramo-composer-mic,.oc-studio #ramo-composer-v180 #ramo-composer-attach,.oc-studio #ramo-composer-v180 #ramo-composer-send {width:36px!important;height:36px!important;min-width:36px!important;border-radius:10px!important;border:0!important;flex:none;color:var(--oc-soft)!important}
 .oc-studio #ramo-composer-v180 #ramo-composer-send {background:var(--oc-accent)!important;color:var(--oc-bg)!important;font:22px/1 'Segoe UI',sans-serif!important}
-.oc-studio #ramo-composer-v180 .oc-thinking-quick {padding:7px 10px!important;border-radius:8px!important;border:1px solid var(--oc-rule)!important;font-size:12px!important;min-height:34px!important;color:var(--oc-muted)!important;background:transparent!important}
-.oc-studio #ramo-composer-v180 .oc-thinking-quick[aria-pressed="true"] {color:var(--oc-accent)!important;background:var(--oc-surface)!important}
+.oc-studio #ramo-composer-v180 .oc-thinking-quick {padding:7px 10px!important;border-radius:0!important;border:0!important;font-size:12px!important;min-height:34px!important;color:var(--oc-muted)!important;background:transparent!important}
+.oc-studio #ramo-composer-v180 .oc-thinking-quick[aria-pressed="true"] {color:var(--oc-accent)!important;background:transparent!important}
 .oc-studio #ramo-composer-v180 .oc-more-quick {display:none!important}
 .oc-studio .oc-composer-tools {order:-1}
 .oc-studio .oc-composer-note {position:absolute;bottom:-26px;left:0;right:0;text-align:center;font-size:11px;color:var(--oc-muted);pointer-events:none}

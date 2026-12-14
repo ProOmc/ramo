@@ -2,18 +2,21 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ShellProvider, useShell } from '../lib/hooks';
 import '../ui.css';
 import { Sidebar } from './Sidebar';
+import { RamoDialogProvider } from '../dialogs/RamoDialog';
 import { Composer } from '../conversation/Composer';
-import { Core } from './Core';
 import { HomePage } from '../conversation/Home';
-import { ResearchPage, SystemPage, SessionTreePage } from '../pages/index';
-import { BrowserPage } from '../browser/BrowserPage';
+import { SystemPage, FeedPage } from '../pages/index';
+import {AgentBrowser,TaskList} from '../AgentViews';
 import { SetupGate } from '../setup/SetupScreen';
 
-/** The one horizontal measurement: the column the pane and its contents centre on. */
+/** The one horizontal measurement: the column the pane and its contents centre on.
+ *  Capped at 800px so the default 1100px window keeps breathing room around
+ *  the column (it was edge-to-edge at 884px — the "cramped" complaint)
+ *  instead of filling every pixel beside the sidebar. */
 function contentBox(stageW: number): { left: number; width: number } {
   const docked = stageW > 900 ? 216 : 0;
   const avail = Math.max(0, stageW - docked);
-  const width = Math.min(916, avail);
+  const width = Math.min(800, avail);
   const left = Math.max(0, docked + Math.floor((avail - width) / 2));
   return { left: Math.round(left), width: Math.round(width) };
 }
@@ -93,9 +96,9 @@ function Shell() {
   }, [occupied, compact, sidebarOpen]);
 
   const pageContent = page === 'home' ? <HomePage />
-    : page === 'research' ? <ResearchPage />
-    : page === 'browser' ? <BrowserPage />
-    : page === 'sessions' ? <SessionTreePage />
+    : page === 'browser' ? <AgentBrowser />
+    : page === 'tasks' ? <TaskList />
+    : page === 'feed' ? <FeedPage />
     : page === 'system' ? <SystemPage />
     : <HomePage />;
 
@@ -113,7 +116,6 @@ function Shell() {
           {pageContent}
         </div>
       </section>
-      <Core />
       <Composer />
       <ToastHost />
       <SetupGate />
@@ -124,7 +126,7 @@ function Shell() {
 export function App() {
   return (
     <ShellProvider>
-      <Shell />
+      <RamoDialogProvider><Shell /></RamoDialogProvider>
     </ShellProvider>
   );
 }

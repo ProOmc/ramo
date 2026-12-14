@@ -20,6 +20,7 @@ export function useDialogFocus<T extends HTMLElement>(onClose: () => void, modal
     if (!container.contains(document.activeElement)) (focusable()[0] ?? container).focus();
 
     const onKey = (event: KeyboardEvent) => {
+      if (document.querySelector('dialog.ramo-dialog[open]')) return;
       // A modal must not also trigger New chat, global search, or response stop.
       if (event.ctrlKey || event.metaKey || event.altKey) event.stopPropagation();
       if (event.key === 'Escape') {

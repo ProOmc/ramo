@@ -11,9 +11,13 @@
  * instead of an error the model can't act on.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+
+const MAX_TEXT_CHARS = 20_000;
+const OUTBOX_MAX_BYTES = 10 * 1024 * 1024;
 
 import type { Capability, CapabilityResult, JsonObject } from "../kernel/types.js";
 
@@ -30,7 +34,11 @@ function readToken(): string | null {
 function queue(to: string, kind: string, text: string, reason: string): CapabilityResult {
   try {
     fs.mkdirSync(envDir, { recursive: true, mode: 0o700 });
-    const entry = { from: "ramo", to, kind, text, id: Date.now().toString(16), reason, timestamp: Date.now() };
+    // Bound the outbox: rotate once past the cap instead of growing forever.
+    try {
+      if (fs.statSync(OUTBOX_FILE).size > OUTBOX_MAX_BYTES) fs.renameSync(OUTBOX_FILE, `${OUTBOX_FILE}.1`);
+    } catch { /* no outbox yet */ }
+    const entry = { from: "ramo", to, kind, text, id: crypto.randomUUID(), reason, timestamp: Date.now() };
     fs.appendFileSync(OUTBOX_FILE, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
     return {
       content: [{ type: "text", text: `queued (reason: ${reason})` }],
@@ -40,6 +48,7 @@ function queue(to: string, kind: string, text: string, reason: string): Capabili
     return {
       content: [{ type: "text", text: `could not reach the Agent Hub and could not queue the message: ${error instanceof Error ? error.message : String(error)}` }],
       details: { queued: false } as unknown as JsonObject,
+      isError: true,
     };
   }
 }
@@ -65,13 +74,16 @@ export function createAgentSendCapability(): Capability {
       const kind = String((args as JsonObject).kind ?? "message").trim().toLowerCase();
       const rawText = String((args as JsonObject).text ?? "").trim();
       if (!/^[a-z0-9_-]{1,32}$/.test(to)) {
-        return { content: [{ type: "text", text: "`to` must match ^[a-z0-9_-]{1,32}$" }], details: { ok: false } as unknown as JsonObject };
+        return { content: [{ type: "text", text: "`to` must match ^[a-z0-9_-]{1,32}$" }], details: { ok: false } as unknown as JsonObject, isError: true };
       }
       if (!["message", "question", "job"].includes(kind)) {
-        return { content: [{ type: "text", text: "`kind` must be message, question or job" }], details: { ok: false } as unknown as JsonObject };
+        return { content: [{ type: "text", text: "`kind` must be message, question or job" }], details: { ok: false } as unknown as JsonObject, isError: true };
       }
       if (!rawText) {
-        return { content: [{ type: "text", text: "`text` must not be empty" }], details: { ok: false } as unknown as JsonObject };
+        return { content: [{ type: "text", text: "`text` must not be empty" }], details: { ok: false } as unknown as JsonObject, isError: true };
+      }
+      if (rawText.length > MAX_TEXT_CHARS) {
+        return { content: [{ type: "text", text: `\`text\` is too long (${rawText.length} chars, max ${MAX_TEXT_CHARS}); shorten it and send again` }], details: { ok: false } as unknown as JsonObject, isError: true };
       }
       const text = rawText.startsWith("[Ramo] ") ? rawText : `[Ramo] ${rawText}`;
       const token = readToken();
@@ -84,6 +96,15 @@ export function createAgentSendCapability(): Capability {
           body,
           signal: AbortSignal.timeout(6000),
         });
+        if (response.status === 401 || response.status === 403) {
+          // A rejected token will never deliver: surface it distinctly
+          // instead of piling undeliverable messages into the outbox.
+          return {
+            content: [{ type: "text", text: `Agent Hub rejected Ramo's token (HTTP ${response.status}); the message was NOT queued. The hub token file may be stale.` }],
+            details: { ok: false, authRejected: true, status: response.status } as unknown as JsonObject,
+            isError: true,
+          };
+        }
         if (!response.ok) return queue(to, kind, text, `hub answered HTTP ${response.status}`);
         const data = (await response.json().catch(() => ({}))) as { delivered?: number; queued?: number };
         return {

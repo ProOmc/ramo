@@ -2,7 +2,7 @@
 const {contextBridge,ipcRenderer}=require('electron');
 // No filesystem or arbitrary process methods in the PenguinMod/extension renderer.
 contextBridge.exposeInMainWorld('ramoDesktop', Object.freeze({
-  work:Object.freeze({request:(method,params)=>ipcRenderer.invoke('ramo:work:request',method,params),onEvent:callback=>{const handler=(_event,packet)=>callback(packet);ipcRenderer.on('ramo:work:event',handler);return ()=>ipcRenderer.removeListener('ramo:work:event',handler);}}),
+  work:Object.freeze({agent:process.env.RAMO_LEGACY_HOST!=='1',request:(method,params)=>ipcRenderer.invoke('ramo:work:request',method,params),onEvent:callback=>{const handler=(_event,packet)=>callback(packet);ipcRenderer.on('ramo:work:event',handler);return ()=>ipcRenderer.removeListener('ramo:work:event',handler);}}),
   // The memory projection the worker writes, and the command inbox it reads.
   // The renderer never touches the fact store itself.
   memory:Object.freeze({
@@ -15,6 +15,35 @@ contextBridge.exposeInMainWorld('ramoDesktop', Object.freeze({
       return ()=>ipcRenderer.removeListener('ramo:memory:changed',handler);
     }
   }),
+  // The shared chat registry + kernel-session projection. The desktop
+  // store mirrors every save here; the host pushes browser-side changes
+  // back the moment the shared files move.
+  chats:Object.freeze({
+    read:()=>ipcRenderer.invoke('ramo:chats:read'),
+    mirror:(entries)=>ipcRenderer.invoke('ramo:chats:mirror',Array.isArray(entries)?entries:[]),
+    retire:(id,sessionId)=>ipcRenderer.invoke('ramo:chats:retire',id||'',sessionId||''),
+    onChanged:callback=>{
+      if(typeof callback!=='function')return ()=>{};
+      const handler=(_event,packet)=>callback(packet);
+      ipcRenderer.on('ramo:chats:changed',handler);
+      return ()=>ipcRenderer.removeListener('ramo:chats:changed',handler);
+    }
+  }),
+  vram:Object.freeze({unloadAll:()=>ipcRenderer.invoke('ramo:vram:unload-all')}),
+  // Feed store for the activity view: read the snapshot, or run the daily
+  // report generator (analyst over the waiting links) on the owner’s request.
+  feed:Object.freeze({read:date=>ipcRenderer.invoke('ramo:feed:read',date),preferences:value=>ipcRenderer.invoke('ramo:feed:preferences',value),rate:options=>ipcRenderer.invoke('ramo:feed:rate',options),run:options=>ipcRenderer.invoke('ramo:feed:run',options||{}),night:()=>ipcRenderer.invoke('ramo:feed:night')}),
+  discord:Object.freeze({status:()=>ipcRenderer.invoke('ramo:discord:status'),start:()=>ipcRenderer.invoke('ramo:discord:start'),stop:()=>ipcRenderer.invoke('ramo:discord:stop')}),
+  // Settings → Connections config (Discord / Email / Phone). Status replies
+  // are masked; saves return masked status, never secret values.
+  integrations:Object.freeze({
+    status:()=>ipcRenderer.invoke('ramo:integrations:status'),
+    save:patch=>ipcRenderer.invoke('ramo:integrations:save',patch||{}),
+    testDiscord:()=>ipcRenderer.invoke('ramo:integrations:test-discord'),
+    testEmail:()=>ipcRenderer.invoke('ramo:integrations:test-email'),
+    tailscale:()=>ipcRenderer.invoke('ramo:integrations:tailscale'),
+    open:url=>ipcRenderer.invoke('ramo:integrations:open',url),
+  }),
   openModelManager:()=>ipcRenderer.invoke('ramo:open-manager'),
   // Local-only document conversion. The main process spawns the Python worker;
   // the renderer never receives raw document bytes or a cloud endpoint.
@@ -24,10 +53,13 @@ contextBridge.exposeInMainWorld('ramoDesktop', Object.freeze({
   files:Object.freeze({
     openPath:p=>ipcRenderer.invoke('ramo:system:open-path',p).catch(error=>{throw Error(String(error?.message??error).replace(/^Error invoking remote method '[^']*':\s*([A-Za-z]*Error:\s*)?/,''));}),
     revealPath:p=>ipcRenderer.invoke('ramo:system:reveal-path',p).catch(error=>{throw Error(String(error?.message??error).replace(/^Error invoking remote method '[^']*':\s*([A-Za-z]*Error:\s*)?/,''));}),
+    readText:p=>ipcRenderer.invoke('ramo:system:read-text',p).catch(error=>{throw Error(String(error?.message??error).replace(/^Error invoking remote method '[^']*':\s*([A-Za-z]*Error:\s*)?/,''));}),
   }),
   computer:Object.freeze({snapshot:()=>ipcRenderer.invoke('ramo:system:snapshot')}),
   // Typed in-app browser only. No eval and no CDP access cross this bridge.
   browser:Object.freeze({
+    stream:action=>ipcRenderer.invoke('ramo:browser:stream',action),
+    onFrame:callback=>{const handler=(_event,packet)=>callback(packet);ipcRenderer.on('ramo:browser:frame',handler);return ()=>ipcRenderer.removeListener('ramo:browser:frame',handler);},
     tool:(tool,args)=>ipcRenderer.invoke('ramo:browser:tool',tool,args||{}),
     metrics:()=>ipcRenderer.invoke('ramo:browser:metrics'),
     pane:Object.freeze({

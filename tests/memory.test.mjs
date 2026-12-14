@@ -578,6 +578,35 @@ test('the deep tier injects the whole file when it is inside its cap', () => {
   }
 });
 
+test('the injected memory is byte-stable across calls and carries the whole file', () => {
+  const dir = temporary();
+  try {
+    ensureLayout(dir);
+    seedHot(dir, [
+      '# MEMORY.md', '',
+      '<!-- durable facts only -->', '',
+      '## Facts',
+      '- Fact one about the user.',
+      '- Fact two.', '',
+      '## Preferences',
+      '- Prefers concise answers.',
+    ].join('\n') + '\n');
+    const build = (sessionId) => new MemorySystem({ dir, endpoint: () => '127.0.0.1:9', sessionId: () => sessionId, memoryTier: () => 'fast' });
+    const system = build('test');
+    const first = system.promptSection();
+    assert.equal(system.promptSection(), first, 'the same bytes on every call');
+    assert.equal(build('other-session').promptSection(), first, 'no session-dependent text in the block');
+    for (const line of ['<!-- durable facts only -->', '- Fact one about the user.', '- Fact two.', '- Prefers concise answers.']) {
+      assert.ok(first.includes(line), `the whole file is injected: ${line}`);
+    }
+    assert.ok(!/\d{4}-\d{2}-\d{2}/.test(first), 'no date in the memory block');
+    assert.ok(!/\d{2}:\d{2}:\d{2}/.test(first), 'no timestamp in the memory block');
+    assert.ok(estimateTokens(first) < MEMORY_TIERS.fast.max, 'fits the tightest tier whole');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ------------------------------------------------------- dream input + gate
 
 test('the dreamer receives the whole memory file, not the first 8000 characters', async () => {
@@ -746,6 +775,50 @@ test('the projection reports the tier, its budget and the injected token count',
     assert.equal(projection.budget, MEMORY_TIERS.fast.max);
     assert.ok(projection.status.injectedTokens <= projection.budget);
     assert.ok(projection.status.estimatedTokens >= projection.status.injectedTokens);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------- answer-only truncation
+
+test('a model that THINKS hugely but answers short is NOT truncated; total output is not counted toward the answer cap', async () => {
+  const dir = temporary();
+  try {
+    seedHot(dir, '# Memory\n\n## About you\n- keep me.\n\n## Facts\n\n## Preferences\n\n## Commitments\n\n## Projects\n\n## Notes about Muse\n');
+    const model = {
+      id: 'long-thinker',
+      async complete({ system, prompt }) {
+        const text = system.includes('merge step') ? mergeFixture(prompt) : compressFixture(prompt);
+        // usage.output is server TOTAL completion (thinking + answer); huge, but answer is short and not truncated.
+        return { text, usage: { input: 10, output: 999_999 } };
+      },
+    };
+    const result = await runDream({ paths: memoryPaths(dir), model, trigger: 'manual' });
+    assert.equal(result.status, 'completed', result.reason);
+    assert.ok(!/truncated at the/.test(result.reason), result.reason);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('answer-only overflow WITHOUT a truncated flag is still reported as truncation (answerTokens vs cap)', async () => {
+  const dir = temporary();
+  try {
+    seedHot(dir, '# Memory\n\n## About you\n- keep me.\n\n## Facts\n\n## Preferences\n\n## Commitments\n\n## Projects\n\n## Notes about Muse\n');
+    const before = fs.readFileSync(path.join(dir, 'MEMORY.md'), 'utf-8');
+    const model = {
+      id: 'overflow-answer',
+      async complete({ system }) {
+        // merge answer itself is huge -> answer-only token count exceeds mergeCap; no truncated flag set.
+        const text = system.includes('merge step') ? ('- ' + 'pad '.repeat(50_000)) : '';
+        return { text, usage: { input: 1, output: 1 } };
+      },
+    };
+    const result = await runDream({ paths: memoryPaths(dir), model, trigger: 'manual' });
+    assert.equal(result.status, 'failed');
+    assert.match(result.reason, /truncated at the \d+-token cap/);
+    assert.equal(fs.readFileSync(path.join(dir, 'MEMORY.md'), 'utf-8'), before);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

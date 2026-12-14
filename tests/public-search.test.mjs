@@ -20,6 +20,9 @@ test('Tavily is a keyed reserve after AnySearch failure and is not called withou
     if (calls === 1) throw Error('primary unavailable');
     assert.equal(url, 'https://api.tavily.com/search');
     assert.equal(options.headers.Authorization, 'Bearer ' + key);
+    const body = JSON.parse(options.body);
+    assert.equal(body.search_depth, 'advanced', 'Tavily reserve defaults to advanced depth');
+    assert.equal(body.auto_parameters, false, 'depth is explicit, never auto-switched');
     return { results: [{ title: 'Result', url: 'https://example.com', content: 'Text' }] };
   } };
   const result = await new SearchService(host({ RAMO_TAVILY_API_KEY_V1: key }), fallbackTransport, {}).webSearch('test', undefined, {});

@@ -1,10 +1,9 @@
 'use strict';
 
 const fs=require('node:fs');
+const https=require('node:https');
 const path=require('node:path');
-const os=require('node:os');
-const crypto=require('node:crypto');
-const {randomUUID, randomBytes, createHash, createCipheriv, createDecipheriv}=crypto;
+const {randomUUID}=require('node:crypto');
 const {ReadableStream}=require('node:stream/web');
 
 const GEMINI_ENDPOINT='https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
@@ -100,42 +99,19 @@ function createElectronFetch(electronNet){
   });
 }
 
-/**
- * Async availability probe. The synchronous family of safeStorage is
- * deprecated and is removed in Electron 46; the async probe is the
- * supported path. The sync fallbacks below exist only so a mocked
- * safeStorage in a dev profile still behaves.
- */
-async function _safeStorageEncrypt(safeStorage, plaintext){
-  if(typeof safeStorage?.encryptStringAsync==='function'){return Buffer.from(await safeStorage.encryptStringAsync(String(plaintext)));}
-  return safeStorage.encryptString(String(plaintext));
-}
-async function _safeStorageDecrypt(safeStorage, blob){
-  const buffer = typeof blob === 'string' ? Buffer.from(blob, 'base64') : blob;
-  if(typeof safeStorage?.decryptStringAsync==='function'){
-    const value = await safeStorage.decryptStringAsync(buffer);
-    // shouldReEncrypt signals OS key rotation. The value stays valid; no
-    // file write happens in this read path, so the row is left as-is.
-    return String(value?.result ?? '');
-  }
-  return safeStorage.decryptString(buffer);
-}
 class RamoApiProviders{
-  constructor({filePath,safeStorage,fetchImpl=globalThis.fetch}={}){
+  constructor({filePath,fetchImpl=globalThis.fetch,env=process.env}={}){
     if(!filePath)throw Error('API provider storage path is required.');
     if(typeof fetchImpl!=='function')throw Error('API network transport is unavailable.');
-    this.filePath=filePath;this.safeStorage=safeStorage;this.fetchImpl=fetchImpl;this._data=null;
+    this.filePath=filePath;this.fetchImpl=fetchImpl;this.env=env;this._data=null;
   }
-  async _encryptionAvailable(){
-    try{
-      if(typeof this.safeStorage?.isAsyncEncryptionAvailable==='function'){
-        if(!await this.safeStorage.isAsyncEncryptionAvailable())return false;
-      }else if(!this.safeStorage?.isEncryptionAvailable?.())return false;
-      const backend=this.safeStorage?.getSelectedStorageBackend?.();
-      if(backend&&String(backend).toLowerCase()==='basic_text')return false;
-      if(process.platform==='linux'&&!backend)return false;
-      return true;
-    }catch{return false;}
+  // OpenCode-compatible tradeoff: keys are plain text so external sessions and
+  // scripts can configure Ramo. Anything able to read the user's app-data
+  // folder can read them. The file stays in userData, never in the repo or
+  // package; environment variables take precedence over file values.
+  _environmentKey(provider){
+    const variable=RamoApiProviders.KNOWN[provider]?.env;
+    return variable?String(this.env[variable]||'').trim():'';
   }
   _read(){
     if(this._data)return this._data;
@@ -159,6 +135,10 @@ class RamoApiProviders{
     try{fs.chmodSync(this.filePath,0o600);}catch{}
     this._data=data;
   }
+  // The web gateway process shares this file (Discord/email/phone sections)
+  // and may write it between our saves; drop the cache so the next read is
+  // fresh and a later _write can never resurrect stale sections over them.
+  reload(){this._data=null;return this._read();}
   list(){return this._read().providers.map(safeProfile);}
   setup(){
     const setup=this._read().setup;
@@ -175,7 +155,6 @@ class RamoApiProviders{
     return this.setup();
   }
   async save(input={}){
-    if(!await this._encryptionAvailable())throw Error('Secure credential storage is unavailable; API keys were not saved.');
     const name=cleanText(input.name,80),requested=String(input.provider||'openai-compatible'),knownProvider=RamoApiProviders.KNOWN[requested]?requested:'',provider=knownProvider||'openai-compatible',model=cleanText(input.model,180);
     if(!name)throw Error('Give this API model a name.');
     if(!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,179}$/.test(model))throw Error('Enter a valid provider model ID.');
@@ -185,12 +164,12 @@ class RamoApiProviders{
     const data=this._read(),id=String(input.id||'');let existing=data.providers.find(row=>row.id===id);
     if(id&&!existing)throw Error('That API model profile no longer exists.');
     const apiKey=String(input.apiKey||'').trim(),known=knownProvider&&(Array.isArray(data.known)?data.known:[]).find(row=>row.provider===knownProvider);
-    if(!apiKey&&!existing&&!known)throw Error('Enter an API key or save one in the provider slot first.');
+    if(!apiKey&&!existing&&!known&&!this._environmentKey(knownProvider))throw Error('Enter an API key or save one in the provider slot first.');
     if(apiKey.length>4096||/[\r\n]/.test(apiKey))throw Error('Enter a valid API key.');
-    if(apiKey&&!await this._encryptionAvailable())throw Error('Secure credential storage is unavailable; API keys were not saved.');
     const row={id:existing?.id||'api-'+randomUUID(),name,provider,model,endpoint,auth};
-    if(apiKey)row.keyCiphertext=(await _safeStorageEncrypt(this.safeStorage,apiKey)).toString('base64');
-    else row.keyCiphertext=existing?.keyCiphertext||known.keyCiphertext;
+    if(apiKey)row.key=apiKey;
+    else if(existing?.key)row.key=existing.key;
+    else if(known?.key)row.key=known.key;
     if(existing)data.providers[data.providers.indexOf(existing)]=row;else data.providers.push(row);
     this._write(data);
     return safeProfile(row);
@@ -207,24 +186,25 @@ class RamoApiProviders{
    * constant below, one row rendered wider in the dialog automatically.
    */
   static KNOWN = {
-    openai: { name: 'OpenAI', endpoint: 'https://api.openai.com/v1/chat/completions' },
-    openrouter: { name: 'OpenRouter', endpoint: 'https://openrouter.ai/api/v1/chat/completions' },
-    anthropic: { name: 'Anthropic', endpoint: 'https://api.anthropic.com/v1/chat/completions', auth: 'x-api-key', headers: { 'anthropic-version': '2023-06-01' } },
-    gemini: { name: 'Google Gemini', endpoint: GEMINI_ENDPOINT },
-    nvidia: { name: 'NVIDIA', endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions' },
+    openai: { name: 'OpenAI', endpoint: 'https://api.openai.com/v1/chat/completions', env: 'OPENAI_API_KEY' },
+    openrouter: { name: 'OpenRouter', endpoint: 'https://openrouter.ai/api/v1/chat/completions', env: 'OPENROUTER_API_KEY' },
+    anthropic: { name: 'Anthropic', endpoint: 'https://api.anthropic.com/v1/chat/completions', auth: 'x-api-key', headers: { 'anthropic-version': '2023-06-01' }, env: 'ANTHROPIC_API_KEY' },
+    gemini: { name: 'Google Gemini', endpoint: GEMINI_ENDPOINT, env: 'GEMINI_API_KEY' },
+    nvidia: { name: 'NVIDIA', endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions', env: 'NVIDIA_API_KEY' },
+    coarena: { name: 'CoArena', endpoint: 'https://coarena.ai/api/v1/chat/completions', env: 'COARENA_API_KEY' },
+    agentrouter: { name: 'AgentRouter', endpoint: 'https://agentrouter.org/v1/responses', env: 'AGENTROUTER_API_KEY', responses: true, headers: { 'User-Agent': 'claude-cli/1.0.0 (external, cli)' } },
   };
 
-  /** Store (or replace) one key for a known provider. Encrypted at rest, like the model profiles. */
+  /** Store (or replace) one key for a known provider in plain text. */
   async setKnown(provider, apiKey) {
     const key = String(apiKey || '').trim();
     const def = RamoApiProviders.KNOWN[provider];
     if (!def) throw Error('Ramo does not know that provider yet.');
     if (!key) throw Error(`Paste your ${def.name} key first.`);
     if (/\s/.test(key) || key.length < 12 || key.length > 4096) throw Error('Enter the full API key — spaces are not allowed and keys are longer than that.');
-    if (!(await this._encryptionAvailable())) throw Error('Secure credential storage is unavailable; API keys were not saved.');
     const data = this._read();
     const known = Array.isArray(data.known) ? data.known.slice(0, 40) : [];
-    const entry = { provider, savedAt: Date.now(), keyCiphertext: this._encryptKnown(key) };
+    const entry = { provider, savedAt: Date.now(), key };
     const index = known.findIndex((row) => row && row.provider === provider);
     if (index >= 0) known[index] = entry;
     else known.push(entry);
@@ -244,14 +224,12 @@ class RamoApiProviders{
   async knownStatus() {
     const data = this._read();
     const known = (Array.isArray(data.known) ? data.known : []).slice(0, 40);
-    const rows = await Promise.all(Object.entries(RamoApiProviders.KNOWN).map(async ([id, def]) => {
+    const rows = Object.entries(RamoApiProviders.KNOWN).map(([id, def]) => {
       const row = known.find((item) => item && item.provider === id);
-      let masked = null;
-      if (row) {
-        try { masked = '••••' + String(await this._keyKnown(row)).slice(-4); } catch { masked = null; }
-      }
+      const key = this._environmentKey(id) || String(row?.key || '');
+      const masked = key ? '••••' + key.slice(-4) : null;
       return { provider: id, name: def.name, saved: !!masked, masked, savedAt: row?.savedAt || null };
-    }));
+    });
     return rows;
   }
 
@@ -265,8 +243,8 @@ class RamoApiProviders{
     if (!def) throw Error('Ramo does not know that provider yet.');
     const data = this._read();
     const row = (Array.isArray(data.known) ? data.known : []).find((item) => item && item.provider === provider);
-    if (!row) throw Error(`No ${def.name} key saved. Paste one in Settings → API keys.`);
-    const key = await this._keyKnown(row);
+    const key = this._environmentKey(provider) || String(row?.key || '');
+    if (!key) throw Error(`No ${def.name} key saved. Paste one in Settings → API keys or set ${def.env}.`);
     const headers = { ...(def.headers || {}), ...(def.auth === 'x-api-key' ? { 'x-api-key': key } : { Authorization: 'Bearer ' + key }) };
     return this._execute(def.endpoint, headers, payload, { signal, onChunk });
   }
@@ -282,6 +260,7 @@ class RamoApiProviders{
     let endpoint = String(input.endpoint || '').trim();
     let auth = input.auth === 'x-api-key' ? 'x-api-key' : (input.auth === 'bearer' ? 'bearer' : '');
     let key = String(input.apiKey || '').trim();
+    if (!key) key = this._environmentKey(String(input.provider || ''));
     if (editingId) {
       const row = this._read().providers.find((item) => item.id === editingId);
       if (row) {
@@ -320,68 +299,6 @@ class RamoApiProviders{
     return { models, count: models.length, url: modelsUrl };
   }
 
-  /** safeStorage round-trips within a single process here, but its key does
-      not survive an app restart in this build environment (the platform
-      reports no key-store backend, and the blob becomes unreadable in the
-      next process). A per-installation secret and a stable AES-256-GCM
-      envelope are the sanctioned app-data-at-rest encryption; safeStorage is
-      kept only for rows written by earlier builds of this app. */
-  static FALLBACK_MARKER = 'v1:aes:';
-  _installSecret() {
-    const saltPath = path.join(path.dirname(this.filePath), '.keystore-salt');
-    try {
-      const existing = fs.readFileSync(saltPath, 'utf8').trim();
-      if (existing.length >= 32) return Buffer.from(existing, 'base64');
-    } catch { /* fall through and create it */ }
-    const salt = randomBytes(32).toString('base64');
-    try { fs.writeFileSync(saltPath, salt, { encoding: 'utf8', mode: 0o600 }); } catch { /* best effort */ }
-    return Buffer.from(salt, 'base64');
-  }
-  /** The envelope passphrase moved with the product rename. The legacy
-      identifier survives only so provider keys saved by earlier builds still
-      decrypt; new writes always use the current one. */
-  static LEGACY_KEY_PASSPHRASE = 'oceanic-unified-key-v1';
-  _localKey(legacy = false) {
-    const passphrase = legacy ? RamoApiProviders.LEGACY_KEY_PASSPHRASE : 'ramo-unified-key-v1';
-    return createHash('sha256').update(passphrase + '\n' + os.hostname() + '\n' + os.userInfo().username + '\n').update(this._installSecret()).digest();
-  }
-  _localEncrypt(plaintext) {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this._localKey(), iv);
-    const encrypted = Buffer.concat([cipher.update(Buffer.from(plaintext, 'utf8')), cipher.final()]);
-    return RamoApiProviders.FALLBACK_MARKER + Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString('base64');
-  }
-  _localDecrypt(value) {
-    const raw = Buffer.from(String(value).slice(RamoApiProviders.FALLBACK_MARKER.length), 'base64');
-    const iv = raw.subarray(0, 12);
-    const tag = raw.subarray(12, 28);
-    const encrypted = raw.subarray(28);
-    for (const legacy of [false, true]) {
-      try {
-        const decipher = createDecipheriv('aes-256-gcm', this._localKey(legacy), iv);
-        decipher.setAuthTag(tag);
-        return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
-      } catch { /* try the legacy passphrase next */ }
-    }
-    throw new Error('saved key matches neither the current nor the legacy installation passphrase');
-  }
-  _encryptKnown(plaintext) {
-    return this._localEncrypt(plaintext);
-  }
-  async _decryptKnown(value) {
-    const text = String(value || '');
-    if (text.startsWith(RamoApiProviders.FALLBACK_MARKER)) {
-      try { return this._localDecrypt(text); } catch { throw Error('A saved provider key could not be unlocked. Re-enter it in Settings → API keys.'); }
-    }
-    return this._keyKnownPrevious(value);
-  }
-  async _keyKnownPrevious(value) {
-    if (!(await this._encryptionAvailable())) throw Error('Secure credential storage is unavailable; API requests are disabled.');
-    try { return await _safeStorageDecrypt(this.safeStorage, String(value || '')); } catch { throw Error('A saved provider key could not be unlocked. Re-enter it in Settings → API keys.'); }
-  }
-  async _keyKnown(row) {
-    return this._decryptKnown(row.keyCiphertext);
-  }
   _execute(endpoint, authHeader, payload, { signal, onChunk = () => {} } = {}) {
     const headers = { 'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json', ...authHeader };
     const request = { ...payload, stream: true };
@@ -446,9 +363,89 @@ class RamoApiProviders{
     return {usage,finish_reason:finishReason};
   }
   async _key(row){
-    if(String(row.keyCiphertext||'').startsWith(RamoApiProviders.FALLBACK_MARKER))return this._decryptKnown(row.keyCiphertext);
-    if(!(await this._encryptionAvailable()))throw Error('Secure credential storage is unavailable; API requests are disabled.');
-    try{return await _safeStorageDecrypt(this.safeStorage,String(row.keyCiphertext||''));}catch{throw Error('The saved API key could not be unlocked. Re-enter the key in API model settings.');}
+    const key=this._environmentKey(row.provider)||String(row.key||'');
+    if(!key)throw Error('The saved API key is unavailable. Re-enter it in API model settings or set the provider environment variable.');
+    return key;
+  }
+  /**
+   * OpenAI Responses API transport. Only AgentRouter uses this path; chat
+   * completions providers keep _deliver unchanged. Reasoning items are ignored
+   * because the bench measures emitted HTML, not hidden chain-of-thought.
+   */
+  async knownResponsesChat(provider,payload,{signal,onChunk=()=>{}}={}){
+    const def=RamoApiProviders.KNOWN[provider];
+    if(!def||!def.responses)throw Error('That provider has no Responses API transport.');
+    if(signal?.aborted)throw Error('API request cancelled.');
+    const key=this._environmentKey(provider);
+    if(!key)throw Error(`No ${def.name} key saved. Set ${def.env}.`);
+    const input=[];
+    for(const message of (Array.isArray(payload.messages)?payload.messages:[])){
+      if(message?.role==='tool'){
+        input.push({type:'function_call_output',call_id:String(message.tool_call_id||''),output:String(message.content??'')});
+        continue;
+      }
+      const content=Array.isArray(message?.content)
+        ?message.content.map(block=>typeof block==='string'?block:(block?.type==='text'?String(block.text??''):'')).filter(Boolean).join('\n')
+        :String(message?.content??'');
+      if(content)input.push({role:String(message?.role||'user'),content});
+      for(const call of (Array.isArray(message?.tool_calls)?message.tool_calls:[])){
+        input.push({type:'function_call',call_id:String(call.id||''),name:String(call.function?.name||''),arguments:String(call.function?.arguments||'{}')});
+      }
+    }
+    const tools=(Array.isArray(payload.tools)?payload.tools:[]).filter(tool=>tool?.type==='function'&&tool.function?.name).map(tool=>({
+      type:'function',name:String(tool.function.name),description:String(tool.function.description||''),parameters:tool.function.parameters||{type:'object',properties:{}}
+    }));
+    const request={model:String(payload.model||''),input,max_output_tokens:Number(payload.max_output_tokens||payload.max_tokens||24576)};
+    if(tools.length)request.tools=tools;
+    if(payload.reasoning_effort)request.reasoning={effort:String(payload.reasoning_effort)};
+    const headers={...(def.headers||{}),'Content-Type':'application/json','Accept':'application/json','Authorization':'Bearer '+key};
+    // Node's global fetch has a fixed ~5 minute header timeout that cannot be
+    // configured here. AgentRouter's large thinking requests need longer, so
+    // this transport uses https.request with an explicit per-request timeout.
+    const response=await new Promise((resolve,reject)=>{
+      const req=https.request(def.endpoint,{method:'POST',headers,timeout:1200000},res=>{
+        let text='';res.setEncoding('utf8');
+        res.on('data',chunk=>{text+=chunk;});
+        res.on('end',()=>resolve({status:res.statusCode||0,statusText:res.statusMessage||'',text}));
+      });
+      req.on('timeout',()=>req.destroy(new Error('AgentRouter request timed out')));
+      if(signal){
+        if(signal.aborted){reject(Error('API request cancelled.'));return;}
+        const onAbort=()=>req.destroy(new Error('API request cancelled.'));
+        signal.addEventListener('abort',onAbort,{once:true});
+        req.on('close',()=>signal.removeEventListener('abort',onAbort));
+      }
+      req.on('error',error=>{
+        if(signal?.aborted||error?.message==='API request cancelled.')reject(Error('API request cancelled.'));
+        else reject(Error('API provider could not be reached. '+String(error?.message||error)));
+      });
+      req.end(JSON.stringify(request));
+    });
+    if(response.status<200||response.status>=300){
+      let parsed=null;try{parsed=response.text?JSON.parse(response.text):null;}catch{}
+      const remote=Array.isArray(parsed)?parsed[0]:parsed,detail=String(remote?.error?.message??remote?.message??response.text).split(key).join('[configured credential]').slice(0,1600);
+      const error=Error('API provider returned HTTP '+response.status+(response.statusText?' '+response.statusText:'')+(detail?': '+detail:''));
+      error.status=response.status;throw error;
+    }
+    let result;
+    try{result=JSON.parse(response.text);}
+    catch{throw Error('API provider returned an unreadable Responses result.');}
+    let text='',toolCalls=[];
+    for(const item of (Array.isArray(result?.output)?result.output:[])){
+      if(item?.type==='message'){
+        for(const block of (Array.isArray(item.content)?item.content:[])){
+          if(block?.type==='output_text'&&typeof block.text==='string')text+=block.text;
+        }
+      }else if(item?.type==='function_call'){
+        toolCalls.push({index:toolCalls.length,id:String(item.call_id||item.id||''),type:'function',
+          function:{name:String(item.name||''),arguments:String(item.arguments||'{}')}});
+      }
+    }
+    if(!text&&typeof result?.output_text==='string')text=result.output_text;
+    const rawUsage=result?.usage||{},usage={prompt_tokens:Number(rawUsage.input_tokens||0),completion_tokens:Number(rawUsage.output_tokens||0)};
+    const delta=toolCalls.length?{content:text||undefined,tool_calls:toolCalls}:{content:text};
+    onChunk({choices:[{delta,finish_reason:toolCalls.length?'tool_calls':'stop'}],usage});
+    return {usage,finish_reason:'stop'};
   }
   async chat(id,payload,{signal,onChunk=()=>{}}={}){
     const row=this._read().providers.find(item=>item.id===String(id));

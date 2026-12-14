@@ -17,7 +17,7 @@
  * source-info object.
  */
 
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseFrontmatter } from "./frontmatter.js";
 import type { ResourceDiagnostic } from "./resources.js";
@@ -114,7 +114,19 @@ function walk(
 	includeRootFiles: boolean,
 	skills: Skill[],
 	diagnostics: ResourceDiagnostic[],
+	visited: Set<string> = new Set<string>(),
+	depth = 0,
 ): void {
+	// Symlink cycles and pathological trees must not recurse forever (this
+	// runs inside open(), after the old session was disposed).
+	if (depth > 20) return;
+	try {
+		const real = realpathSync(dir);
+		if (visited.has(real)) return;
+		visited.add(real);
+	} catch {
+		return;
+	}
 	let entries;
 	try {
 		entries = readdirSync(dir, { withFileTypes: true });
@@ -136,7 +148,7 @@ function walk(
 		const stats = statOf(fullPath);
 		if (!stats) continue;
 		if (stats.isDirectory()) {
-			walk(fullPath, source, false, skills, diagnostics);
+			walk(fullPath, source, false, skills, diagnostics, visited, depth + 1);
 			continue;
 		}
 		if (!includeRootFiles || !stats.isFile() || !entry.name.endsWith(".md")) continue;

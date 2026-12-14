@@ -1,12 +1,16 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
-test('Work exposes Off/On/Max and uses a larger finite allowance or explicit no-cap generation',()=>{
+test('Work exposes only Off/On and never applies a Ramo output cap',()=>{
  const policy=require('../../app/work/generation.cjs');
- assert.equal(policy.OUTPUT_TOKENS,32768);
- for(const [input,expected] of [['off','off'],['on','on'],['medium','on'],['minimal','on'],['high','max'],['xhigh','max'],['max','max']])assert.equal(policy.thinkingMode(input),expected);
- for(const mode of ['off','on']){const body=policy.requestPolicy({max_tokens:32768},mode);assert.equal(body.max_tokens,32768);assert.equal(body.chat_template_kwargs.enable_thinking,mode!=='off');}
- assert.equal(policy.requestPolicy({max_tokens:500},'high').max_tokens,-1);
- assert.equal(policy.requestPolicy({max_tokens:500},'on').max_tokens,500,'Context-aware smaller allowances remain valid');
- assert.equal(policy.piThinking('on'),'medium');
+ for(const [input,expected] of [['off','off'],['on','on'],['medium','on'],['minimal','on'],['high','on'],['xhigh','on'],['max','on']])assert.equal(policy.thinkingMode(input),expected);
+ for(const mode of ['off','on'])for(const incoming of [32768,500]){const body=policy.requestPolicy({max_tokens:incoming},mode);assert.equal(body.max_tokens,-1);assert.equal(body.chat_template_kwargs.enable_thinking,mode!=='off');}
+ assert.equal(policy.piThinking('on'),'on');
+ // Basalt gets the room left instead of the unlimited -1 cap.
+ // 10% of the window is reserved on top of the fixed margin.
+ assert.equal(policy.answerRoom(131072,2650),115314);
+ assert.equal(policy.answerRoom(131072,100000),17964);
+ assert.equal(policy.answerRoom(131072,120000),256);
+ assert.equal(policy.answerRoom(131072,130000),256);
+ assert.equal(policy.answerRoom(131072,0,512),117964);
 });
 test('Live progress counts streamed text/thinking/tool arguments as estimates then replaces them with actual cumulative usage',()=>{
  const {Progress}=require('../../app/work/progress.cjs');const p=new Progress('s');
@@ -25,7 +29,7 @@ test('Native Ollama adapter preserves actual tool calls, thinking, generation op
  const done=ollamaChunk({done:true,prompt_eval_count:30,eval_count:12,done_reason:'stop'},state);assert.equal(done.choices[0].finish_reason,'tool_calls');assert.equal(done.usage.completion_tokens,12);
 });
 test('Activity core shows real phases, pauses on approvals, labels estimates and exposes a stalled stream',()=>{
- const {mode,view}=require('../../app/work/activity.js');assert.equal(mode('medium'),'on');assert.equal(mode('xhigh'),'max');
+ const {mode,view}=require('../../app/work/activity.js');assert.equal(mode('medium'),'on');assert.equal(mode('xhigh'),'on');
  assert.equal(view({phase:'approval',generated:40,exact:true,startedAt:1000},3000).label,'Waiting for you');
  const live=view({phase:'thinking',generated:37,exact:false,startedAt:1000,lastTokenAt:2000},3000);assert.equal(live.tokenLabel,'~37 generated tokens');assert.equal(live.phase,'thinking');
  const stalled=view({phase:'writing',generated:37,startedAt:1000,lastTokenAt:2000},8000);assert.equal(stalled.label,'Waiting for next token');assert.equal(stalled.phase,'processing');

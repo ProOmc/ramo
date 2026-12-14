@@ -16,7 +16,7 @@
     a.studioConversationsInstalled=true;
     const create=a.createChatSession.bind(a),select=a.selectChatSession.bind(a),remove=a.deleteChatSession.bind(a),list=a.listChatSessions.bind(a);
     a.createChatSession=async()=>{
-      await a.initialize();if(a.session) throw Error('Finish the active request before starting a new conversation.');
+      await a.initialize();
       const store=a.engine.store;
       // Never reuse an archived blank as the fresh chat: the React sidebar
       // intentionally hides archived rows, so that would strand the new chat.
@@ -32,16 +32,18 @@
       return {...info,chats:info.chats.filter(c=>visible.has(c.id)).map(c=>({...c,title:visible.get(c.id).title,main:false}))};
     };
     a.deleteChatSession=async id=>{
-      await a.initialize();if(a.session)throw Error('Stop generation before deleting a conversation.');
+      await a.initialize();const running=a.session?.chatId;if(running&&String(running)===String(id))throw Error('Stop generation before deleting this conversation.');
       const wasActive=a.engine.store.data.activeChatId===id;
       if(id==='main'){
         // Delete the confirmed transcript while preserving skills and global personal memory.
+        const retiredSessionId=a.engine.store.data.chats.find(c=>c.id==='main')?.pi?.id;
         a.harness.write(()=>{
           const c=a.engine.store.data.chats.find(c=>c.id==='main');
           for(const k of ['contextSummary','contextSummaryThroughAt','toolRuns','tasks','taskRevision','attempt','savedNotes','branches','branchId','queuedFollowups','contextUsage','harness','pinned','archived'])delete c[k];
           c.messages=[];c.title='Main';c.working=a.engine.store._blankWorking();c.researchState=a.engine.store._blankResearch();
           if(wasActive){a.engine.store.data.working=c.working;a.engine.store.data.researchState=c.researchState;}
         });
+        if(retiredSessionId)globalThis.__ramoRetireSession?.(retiredSessionId);
         if(wasActive)a._restoreChatSurface();
       }else await remove(id);
       if(wasActive)await a.createChatSession();

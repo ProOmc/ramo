@@ -72,6 +72,26 @@ export function outcomeFile(memoryDir: string, id: string): string {
 	return path.join(inboxDir(memoryDir), `${id}.done.json`);
 }
 
+/** The file a command is renamed to while a worker applies it (the claim). */
+export function claimFile(memoryDir: string, id: string): string {
+	return path.join(inboxDir(memoryDir), `${id}.claim.json`);
+}
+
+/**
+ * Atomically claim a command by renaming it. Exactly one worker wins: the
+ * loser sees ENOENT and skips. This is what stops the desktop and web
+ * workers (separate processes, one shared inbox) applying the same
+ * command twice.
+ */
+export function claimCommand(memoryDir: string, id: string): boolean {
+	try {
+		fs.renameSync(commandFile(memoryDir, id), claimFile(memoryDir, id));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Write a command into the inbox.
  *
@@ -98,6 +118,7 @@ export function writeOutcome(memoryDir: string, outcome: MemoryCommandOutcome): 
 	fs.renameSync(temporary, target);
 	try {
 		fs.rmSync(commandFile(memoryDir, outcome.id), { force: true });
+		fs.rmSync(claimFile(memoryDir, outcome.id), { force: true });
 	} catch {
 		// The command file is already gone, which is the state we wanted.
 	}
@@ -116,9 +137,45 @@ export function pendingCommands(memoryDir: string): MemoryCommand[] {
 	} catch {
 		return [];
 	}
+	// Reclaim claims from a worker that died mid-apply (stale: no live
+	// drain holds a command that long except dream, hence 10 minutes);
+	// finished claims are deleted. Then prune old outcome records so
+	// `.done.json` files do not accumulate forever.
+	for (const name of names) {
+		if (!name.endsWith(".claim.json")) continue;
+		const id = name.slice(0, -".claim.json".length);
+		const claimed = path.join(inboxDir(memoryDir), name);
+		try {
+			if (fs.existsSync(outcomeFile(memoryDir, id))) {
+				fs.rmSync(claimed, { force: true });
+			} else if (Date.now() - fs.statSync(claimed).mtimeMs > 10 * 60_000) {
+				fs.renameSync(claimed, commandFile(memoryDir, id));
+			}
+		} catch { /* raced with the owning worker; harmless */ }
+	}
+	try {
+		const outcomes = names
+			.filter((name) => name.endsWith(".done.json"))
+			.map((name) => {
+				let mtime = 0;
+				try { mtime = fs.statSync(path.join(inboxDir(memoryDir), name)).mtimeMs; } catch { /* gone */ }
+				return { name, mtime };
+			})
+			.sort((a, b) => b.mtime - a.mtime);
+		outcomes.forEach((outcome, index) => {
+			if (index >= 500 || Date.now() - outcome.mtime > 7 * 24 * 60 * 60_000) {
+				try { fs.rmSync(path.join(inboxDir(memoryDir), outcome.name), { force: true }); } catch { /* best effort */ }
+			}
+		});
+	} catch { /* pruning is best effort */ }
+	try {
+		names = fs.readdirSync(inboxDir(memoryDir));
+	} catch {
+		return [];
+	}
 	const commands: MemoryCommand[] = [];
 	for (const name of names.sort()) {
-		if (!name.endsWith(".json") || name.endsWith(".done.json")) continue;
+		if (!name.endsWith(".json") || name.endsWith(".done.json") || name.endsWith(".claim.json")) continue;
 		const id = name.slice(0, -".json".length);
 		if (fs.existsSync(outcomeFile(memoryDir, id))) {
 			try {

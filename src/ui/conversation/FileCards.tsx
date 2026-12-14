@@ -12,6 +12,7 @@
  * are refused by the main process; the card surfaces the reason as a toast.
  */
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useShell } from '../lib/hooks';
 
 interface RamoChange { path: string; before?: string | null }
@@ -55,10 +56,14 @@ function typeLabel(name: string): string {
   }
 }
 
-function FileCard({ row }: { row: RamoChange }) {
+export function FileCard({ row }: { row: RamoChange }) {
   const { showToast } = useShell();
-  const [menuOpen, setMenuOpen] = useState(false);
+  // The menu renders in a portal on <body>: the card and the chat scroller both
+  // clip their children, which cut the old in-card dropdown off at the top edge.
+  const [menu, setMenu] = useState<{ right: number; top?: number; bottom?: number } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const menuOpen = !!menu;
   const name = String(row.path).split(/[\\/]/).pop() ?? row.path;
   const { ext, tone } = extMeta(name);
   const dir = String(row.path).split(/[\\/]/).slice(0, -1).join('\\');
@@ -66,22 +71,62 @@ function FileCard({ row }: { row: RamoChange }) {
   useEffect(() => {
     if (!menuOpen) return undefined;
     const onDown = (event: PointerEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node | null)) setMenuOpen(false);
+      const target = event.target as Node | null;
+      if (menuRef.current && !menuRef.current.contains(target) && !buttonRef.current?.contains(target)) setMenu(null);
     };
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') setMenu(null); };
+    // A fixed menu cannot follow the card while it scrolls, so it closes.
+    const onScroll = () => setMenu(null);
     document.addEventListener('pointerdown', onDown, true);
-    return () => document.removeEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onScroll);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', onScroll);
+    };
   }, [menuOpen]);
 
+  const toggleMenu = () => {
+    if (menuOpen) { setMenu(null); return; }
+    const rect = buttonRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const right = Math.max(8, window.innerWidth - rect.right);
+    // Open upward by default; downward when there is no room above.
+    setMenu(rect.top > 200
+      ? { right, bottom: window.innerHeight - rect.top + 6 }
+      : { right, top: rect.bottom + 6 });
+  };
+
+  // HTML artifacts get a small, clean viewport: the file is read through the
+  // guarded IPC and drawn in a sandboxed iframe (scripts run, same-origin
+  // access does not), so dynamic HTML works without touching Ramo's page.
+  const isHtml = /^(html?|xhtml)$/.test(ext);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewHtml, setPreviewHtml] = useState('');
+  const [previewError, setPreviewError] = useState('');
+  const togglePreview = async () => {
+    if (previewOpen) { setPreviewOpen(false); return; }
+    try {
+      const html = await window.ramoDesktop.files?.readText?.(row.path);
+      setPreviewHtml(String(html ?? '')); setPreviewError(''); setPreviewOpen(true);
+    } catch (error) {
+      setPreviewError(error instanceof Error ? error.message : String(error)); setPreviewOpen(true);
+    }
+  };
+
   const openDefault = () => {
-    setMenuOpen(false);
+    setMenu(null);
     void window.ramoDesktop.files?.openPath?.(row.path).catch((error: unknown) => showToast(error instanceof Error ? error.message : String(error)));
   };
   const reveal = () => {
-    setMenuOpen(false);
+    setMenu(null);
     void window.ramoDesktop.files?.revealPath?.(row.path).catch((error: unknown) => showToast(error instanceof Error ? error.message : String(error)));
   };
   const copyPath = () => {
-    setMenuOpen(false);
+    setMenu(null);
     void navigator.clipboard?.writeText(row.path).then(() => showToast('Path copied.')).catch((error) => showToast(String(error)));
   };
 
@@ -95,18 +140,30 @@ function FileCard({ row }: { row: RamoChange }) {
           <span className="oc-file-type">{typeLabel(name)}</span>
         </span>
       </button>
-      <div className="oc-file-open" ref={menuRef}>
-        <button type="button" className="oc-file-open-btn" aria-haspopup="menu" aria-expanded={menuOpen} aria-label={'Open with… ' + name} onClick={() => setMenuOpen((value) => !value)}>
+      <div className="oc-file-open">
+        <button ref={buttonRef} type="button" className="oc-file-open-btn" aria-haspopup="menu" aria-expanded={menuOpen} aria-label={'Open with… ' + name} onClick={toggleMenu}>
           Open with <span dangerouslySetInnerHTML={{ __html: ICON_CHEVRON }} />
         </button>
-        {menuOpen ? (
-          <div className="oc-file-menu" role="menu" aria-label="Open actions">
+        {menu ? createPortal(
+          <div ref={menuRef} className="oc-file-menu" data-portal="true" role="menu" aria-label="Open actions" style={{ position: 'fixed', zIndex: 2147483500, right: menu.right, top: menu.top ?? 'auto', bottom: menu.bottom ?? 'auto' }}>
             <button type="button" role="menuitem" onClick={openDefault}><span dangerouslySetInnerHTML={{ __html: ICON_OPEN }} />Open with default app</button>
             <button type="button" role="menuitem" onClick={reveal}><span dangerouslySetInnerHTML={{ __html: ICON_REVEAL }} />Reveal in folder</button>
             <button type="button" role="menuitem" onClick={copyPath}><span dangerouslySetInnerHTML={{ __html: ICON_COPY }} />Copy path</button>
-          </div>
+          </div>,
+          document.body,
         ) : null}
       </div>
+      {isHtml ? (
+        <div className="oc-file-preview">
+          <div className="oc-file-preview-head">
+            <span>HTML preview</span>
+            <button type="button" aria-expanded={previewOpen} onClick={() => void togglePreview()}>{previewOpen ? 'Hide' : 'Preview'}</button>
+          </div>
+          {previewOpen ? (previewError
+            ? <div className="oc-file-preview-error">{previewError}</div>
+            : <div className="oc-file-preview-viewport"><iframe title={'Preview of ' + name} sandbox="allow-scripts allow-forms" srcDoc={previewHtml} /></div>) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -148,7 +205,9 @@ export function FileCards() {
 
   if (!baseline.current) return null;
   const rows = files.filter((row) => !baseline.current!.has(row.path));
-  if (rows.length === 0) return null;
+  // Live cards only while the turn runs; once it ends the same cards live on
+  // the message itself (persisted), so showing both would duplicate them.
+  if (rows.length === 0 || !busy) return null;
   return (
     <div className="oc-file-cards" aria-label="Files created in this turn">
       {rows.map((row) => <FileCard key={row.path} row={row} />)}

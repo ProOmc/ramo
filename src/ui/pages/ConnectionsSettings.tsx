@@ -1,0 +1,361 @@
+import { useCallback, useEffect, useState } from 'react';
+
+// Settings → Connections: Discord, Email and Phone (Tailscale) setup.
+// Everything is configured here in plain language — no file editing and no
+// terminal. Secret fields are write-only (they show the saved masked hint),
+// saves keep the previously saved secret when the field is left blank, and
+// nothing happens until Save / Test / Start is pressed.
+interface ServerCfg { host: string; port: number; secure: boolean }
+interface IntegrationsStatus {
+  discord: { configured: boolean; hasToken: boolean; tokenMasked: string | null; appId: string; allowlist: string[] };
+  email: { configured: boolean; account: string; hasPassword: boolean; passwordMasked: string | null; imap: ServerCfg; smtp: ServerCfg };
+  webPhone: { port: number; hasToken: boolean; tokenMasked: string | null };
+}
+interface TailscaleStatus { installed: boolean; online: boolean; state?: string; dnsName?: string; ips?: string[]; address?: string | null }
+interface DiscordLiveStatus { gateway?: boolean; configured?: boolean; running?: boolean; connected?: boolean; problem?: string | null }
+interface IntegrationsBridge {
+  status: () => Promise<IntegrationsStatus>;
+  save: (patch: Record<string, unknown>) => Promise<IntegrationsStatus>;
+  testDiscord: () => Promise<{ ok: boolean; botName?: string; botId?: string }>;
+  testEmail: () => Promise<{ ok: boolean; account?: string; imapHost?: string; smtpHost?: string }>;
+  tailscale: () => Promise<TailscaleStatus>;
+  open: (url: string) => Promise<unknown>;
+}
+interface DesktopBridge {
+  integrations?: IntegrationsBridge;
+  discord?: { status?: () => Promise<unknown>; start?: () => Promise<unknown>; stop?: () => Promise<unknown> };
+  work?: { request?: (method: string, params?: Record<string, unknown>) => Promise<any> };
+}
+
+const EMAIL_PRESETS: Record<string, { label: string; imap: ServerCfg; smtp: ServerCfg }> = {
+  gmail: { label: 'Gmail', imap: { host: 'imap.gmail.com', port: 993, secure: true }, smtp: { host: 'smtp.gmail.com', port: 587, secure: false } },
+  outlook: { label: 'Outlook / Microsoft 365', imap: { host: 'outlook.office365.com', port: 993, secure: true }, smtp: { host: 'smtp-mail.outlook.com', port: 587, secure: false } },
+  icloud: { label: 'iCloud Mail', imap: { host: 'imap.mail.me.com', port: 993, secure: true }, smtp: { host: 'smtp.mail.me.com', port: 587, secure: false } },
+  yahoo: { label: 'Yahoo Mail', imap: { host: 'imap.mail.yahoo.com', port: 993, secure: true }, smtp: { host: 'smtp.mail.yahoo.com', port: 465, secure: true } },
+  custom: { label: 'Custom server (enter below)', imap: { host: '', port: 993, secure: true }, smtp: { host: '', port: 587, secure: false } },
+};
+
+const bridge = (): DesktopBridge | undefined => (window as unknown as { ramoDesktop?: DesktopBridge }).ramoDesktop;
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+async function copyText(text: string, label: string, setNote: (value: string) => void) {
+  try {
+    await navigator.clipboard.writeText(text);
+    setNote(`${label} copied.`);
+  } catch {
+    setNote(`${label} (copy failed — select the text above): ${text}`);
+  }
+}
+
+export function ConnectionsSettings() {
+  const [status, setStatus] = useState<IntegrationsStatus | null>(null);
+  const [tailscale, setTailscale] = useState<TailscaleStatus | null>(null);
+  const [discordLive, setDiscordLive] = useState<DiscordLiveStatus | null>(null);
+  const [phoneAddress, setPhoneAddress] = useState('');
+  const [busy, setBusy] = useState('');
+  const [phoneNote, setPhoneNote] = useState('');
+  const [discordNote, setDiscordNote] = useState('');
+  const [emailNote, setEmailNote] = useState('');
+
+  const [dToken, setDToken] = useState('');
+  const [dAppId, setDAppId] = useState('');
+  const [dAllowlist, setDAllowlist] = useState('');
+
+  const [eAccount, setEAccount] = useState('');
+  const [ePassword, setEPassword] = useState('');
+  const [ePreset, setEPreset] = useState('gmail');
+  const [imapHost, setImapHost] = useState('imap.gmail.com');
+  const [imapPort, setImapPort] = useState('993');
+  const [imapSecure, setImapSecure] = useState(true);
+  const [smtpHost, setSmtpHost] = useState('smtp.gmail.com');
+  const [smtpPort, setSmtpPort] = useState('587');
+  const [smtpSecure, setSmtpSecure] = useState(false);
+
+  const [phonePort, setPhonePort] = useState('8787');
+  const [phoneToken, setPhoneToken] = useState('');
+
+  const copy = copyText;
+
+  const applyStatus = useCallback((next: IntegrationsStatus) => {
+    setStatus(next);
+    setDAppId(next.discord.appId || '');
+    setDAllowlist((next.discord.allowlist || []).join('\n'));
+    setEAccount(next.email.account || '');
+    setImapHost(next.email.imap.host);
+    setImapPort(String(next.email.imap.port));
+    setImapSecure(next.email.imap.secure);
+    setSmtpHost(next.email.smtp.host);
+    setSmtpPort(String(next.email.smtp.port));
+    setSmtpSecure(next.email.smtp.secure);
+    setPhonePort(String(next.webPhone.port));
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    const api = bridge();
+    const tasks: Promise<unknown>[] = [];
+    if (api?.integrations) {
+      tasks.push(api.integrations.status().then(applyStatus).catch(() => undefined));
+      tasks.push(api.integrations.tailscale().then(setTailscale).catch(() => undefined));
+    }
+    if (api?.discord?.status) tasks.push(api.discord.status().then((value) => setDiscordLive(value as DiscordLiveStatus)).catch(() => undefined));
+    if (api?.work?.request) {
+      tasks.push(api.work.request('health').then((value: any) => {
+        const phone = value?.phone;
+        setPhoneAddress(phone?.running && phone?.address ? `http://${phone.address}:${phone.port}` : '');
+      }).catch(() => undefined));
+    }
+    await Promise.allSettled(tasks);
+  }, [applyStatus]);
+
+  useEffect(() => { void loadAll(); }, [loadAll]);
+
+  const run = async (key: string, action: () => Promise<void>) => {
+    setBusy(key);
+    try { await action(); }
+    catch (error) {
+      const text = errorText(error);
+      if (key.startsWith('discord')) setDiscordNote(text);
+      else if (key.startsWith('email')) setEmailNote(text);
+      else setPhoneNote(text);
+    } finally { setBusy(''); }
+  };
+
+  const open = (url: string) => { void bridge()?.integrations?.open(url).catch((error) => setPhoneNote(errorText(error))); };
+
+  const saveDiscord = () => void run('discord-save', async () => {
+    const api = bridge()?.integrations;
+    if (!api) throw new Error('Connections are only available in the desktop app.');
+    const patch: Record<string, unknown> = {
+      appId: dAppId,
+      allowlist: dAllowlist.split(/[\n,;]+/).map((value) => value.trim()).filter(Boolean),
+    };
+    if (dToken.trim()) patch.token = dToken.trim();
+    applyStatus(await api.save({ discord: patch }));
+    setDToken('');
+    setDiscordNote('Discord settings saved. Use Test connection, then Start the bot.');
+  });
+
+  const clearDiscordToken = () => void run('discord-clear', async () => {
+    const api = bridge()?.integrations;
+    if (!api) throw new Error('Connections are only available in the desktop app.');
+    applyStatus(await api.save({ discord: { clearToken: true } }));
+    setDiscordNote('Saved Discord token removed. The bot stays off until a new token is saved.');
+  });
+
+  const testDiscord = () => void run('discord-test', async () => {
+    const api = bridge()?.integrations;
+    if (!api) throw new Error('Connections are only available in the desktop app.');
+    const result = await api.testDiscord();
+    setDiscordNote(`Connected to Discord as ${result.botName || 'your bot'}${result.botId ? ` (ID ${result.botId})` : ''}.`);
+  });
+
+  const toggleDiscord = (start: boolean) => void run(start ? 'discord-start' : 'discord-stop', async () => {
+    const api = bridge();
+    const result = await (start ? api?.discord?.start?.() : api?.discord?.stop?.()) as DiscordLiveStatus | undefined;
+    if (result) setDiscordLive(result);
+    setDiscordNote(result?.problem ? `Discord: ${String(result.problem).replace(/-/g, ' ')}.` : (start ? 'Discord bot started.' : 'Discord bot stopped.'));
+    await loadAll();
+  });
+
+  const inviteUrl = (): string => {
+    const appId = (dAppId || status?.discord.appId || '').trim();
+    if (!/^\d+$/.test(appId)) return '';
+    // View Channel + Send Messages + Embed Links + Attach Files + Read Message History
+    return `https://discord.com/oauth2/authorize?client_id=${appId}&scope=bot%20applications.commands&permissions=117760`;
+  };
+
+  const saveEmail = () => void run('email-save', async () => {
+    const api = bridge()?.integrations;
+    if (!api) throw new Error('Connections are only available in the desktop app.');
+    const patch: Record<string, unknown> = {
+      account: eAccount,
+      imap: { host: imapHost, port: Number(imapPort), secure: imapSecure },
+      smtp: { host: smtpHost, port: Number(smtpPort), secure: smtpSecure },
+    };
+    if (ePassword.trim()) patch.appPassword = ePassword.trim();
+    applyStatus(await api.save({ email: patch }));
+    setEPassword('');
+    setEmailNote('Email settings saved. Use Test connection to check the sign-in.');
+  });
+
+  const clearEmailPassword = () => void run('email-clear', async () => {
+    const api = bridge()?.integrations;
+    if (!api) throw new Error('Connections are only available in the desktop app.');
+    applyStatus(await api.save({ email: { clearPassword: true } }));
+    setEmailNote('Saved email password removed. Enter a new one above and choose Save to use email again.');
+  });
+
+  const testEmail = () => void run('email-test', async () => {
+    const api = bridge()?.integrations;
+    if (!api) throw new Error('Connections are only available in the desktop app.');
+    const result = await api.testEmail();
+    setEmailNote(`Signed in to ${result.imapHost} and ${result.smtpHost} as ${result.account}. Email is ready.`);
+  });
+
+  const pickPreset = (id: string) => {
+    setEPreset(id);
+    const preset = EMAIL_PRESETS[id];
+    if (!preset) return;
+    if (preset.imap.host) { setImapHost(preset.imap.host); setImapPort(String(preset.imap.port)); setImapSecure(preset.imap.secure); }
+    if (preset.smtp.host) { setSmtpHost(preset.smtp.host); setSmtpPort(String(preset.smtp.port)); setSmtpSecure(preset.smtp.secure); }
+  };
+
+  const savePhone = () => void run('phone-save', async () => {
+    const api = bridge()?.integrations;
+    if (!api) throw new Error('Connections are only available in the desktop app.');
+    const patch: Record<string, unknown> = { port: Number(phonePort) };
+    if (phoneToken.trim()) patch.token = phoneToken.trim();
+    applyStatus(await api.save({ webPhone: patch }));
+    setPhoneToken('');
+    setPhoneNote('Phone settings saved. The port applies the next time phone access is started.');
+  });
+
+  const clearPhoneToken = () => void run('phone-clear', async () => {
+    const api = bridge()?.integrations;
+    if (!api) throw new Error('Connections are only available in the desktop app.');
+    applyStatus(await api.save({ webPhone: { clearToken: true } }));
+    setPhoneNote('Phone access token removed. Phone requests no longer need a token (Tailscale membership is still required).');
+  });
+
+  const generatePhoneToken = () => {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    setPhoneToken(Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join(''));
+    setPhoneNote('New token generated — choose Save, then paste the same token into the phone browser when it asks (add ?token=… to the phone address, or your browser/app may store it).');
+  };
+
+  const togglePhone = (enabled: boolean) => void run(enabled ? 'phone-on' : 'phone-off', async () => {
+    const request = bridge()?.work?.request;
+    if (!request) throw new Error('Phone access can only be started from the desktop app.');
+    const result = await request('webGateway', { enabled });
+    setPhoneAddress(result?.address ? `http://${result.address}:${result.port}` : '');
+    setPhoneNote(result?.address ? 'Phone access is on.' : 'Phone access is off.');
+    await loadAll();
+  });
+
+  const phoneUrl = phoneAddress || (tailscale?.address ? `http://${tailscale.address}:${phonePort}` : '');
+
+  return <div className="oc-connections">
+    <section className="oc-connections-card" aria-label="Phone access through Tailscale">
+      <h3>Phone access (Tailscale)</h3>
+      <p className="oc-page-note">Use Ramo from your phone through your private Tailscale network. Ramo never listens on your home Wi-Fi or the public internet — only on this computer’s Tailscale address.</p>
+      <div className="oc-settings-row">
+        <span className="oc-settings-row-label">Tailscale on this computer</span>
+        <span className="oc-settings-row-control"><span className="oc-settings-row-value">{tailscale === null ? 'Checking…' : !tailscale.installed ? 'Not installed yet' : tailscale.online ? `Signed in${tailscale.address ? ` · ${tailscale.address}` : ''}` : 'Installed, but not signed in / offline'}</span>
+          <button type="button" className="oc-shell-button-quiet" disabled={busy === 'phone-ts'} onClick={() => void run('phone-ts', loadAll)}>Refresh</button></span>
+      </div>
+      <div className="oc-settings-row">
+        <span className="oc-settings-row-label">Phone access in Ramo</span>
+        <span className="oc-settings-row-control"><span className="oc-settings-row-value">{phoneAddress ? `On · ${phoneAddress}` : 'Off'}</span>
+          {phoneAddress
+            ? <button type="button" className="oc-shell-button" disabled={busy === 'phone-off'} onClick={() => togglePhone(false)}>Turn off</button>
+            : <button type="button" className="oc-shell-button" disabled={busy === 'phone-on'} onClick={() => togglePhone(true)}>Turn on</button>}</span>
+      </div>
+      {phoneUrl ? <div className="oc-settings-row">
+        <span className="oc-settings-row-label">Address to open on your phone</span>
+        <span className="oc-settings-row-control"><code className="oc-connections-url">{phoneUrl}</code>
+          <button type="button" className="oc-shell-button-quiet" onClick={() => void copy(phoneUrl, 'Phone address', setPhoneNote)}>Copy</button></span>
+      </div> : null}
+      <div className="oc-connections-grid">
+        <label className="oc-page-field">Port (default 8787)<input inputMode="numeric" aria-label="Phone access port" value={phonePort} onChange={(event) => setPhonePort(event.target.value)} /></label>
+        <label className="oc-page-field">Access token (optional)<input type="password" autoComplete="new-password" spellCheck={false} aria-label="Phone access token" placeholder={status?.webPhone.hasToken ? `Saved · ${status.webPhone.tokenMasked}` : 'No token'} value={phoneToken} onChange={(event) => setPhoneToken(event.target.value)} /></label>
+      </div>
+      <div className="oc-connections-actions">
+        <button type="button" className="oc-shell-button" disabled={busy === 'phone-save'} onClick={savePhone}>Save phone settings</button>
+        <button type="button" className="oc-shell-button-quiet" onClick={generatePhoneToken}>Generate token</button>
+        <button type="button" className="oc-shell-button-quiet" disabled={!status?.webPhone.hasToken || busy === 'phone-clear'} onClick={clearPhoneToken}>Remove token</button>
+        {!tailscale?.installed && <button type="button" className="oc-shell-button-quiet" onClick={() => open('https://tailscale.com/download/windows')}>Download Tailscale</button>}
+      </div>
+      <details className="oc-connections-guide">
+        <summary>Step-by-step: phone setup (no terminal needed)</summary>
+        <ol>
+          <li>Install Tailscale on this computer (button above), then sign in with your account when it opens.</li>
+          <li>Install Tailscale on your phone (App Store / Google Play) and sign in with the <strong>same</strong> account.</li>
+          <li>Choose <strong>Refresh</strong> above until this computer shows “Signed in”, then <strong>Turn on</strong> phone access.</li>
+          <li>Copy the phone address and open it in your phone’s browser. If you set an access token, append <code>?token=YOURTOKEN</code> once — the browser keeps it from there.</li>
+          <li>Keep Ramo running on this computer while you use it from the phone. Turn phone access off any time above.</li>
+        </ol>
+      </details>
+      {phoneNote ? <p className="oc-page-note" role="status">{phoneNote}</p> : null}
+    </section>
+
+    <section className="oc-connections-card" aria-label="Discord bot">
+      <h3>Discord bot</h3>
+      <p className="oc-page-note">Chat with Ramo in Discord DMs or by mentioning the bot in a server channel. Only people on your allowlist are answered — everyone else is ignored. The bot account is created by you, free, at discord.dev.</p>
+      <div className="oc-settings-row">
+        <span className="oc-settings-row-label">Status</span>
+        <span className="oc-settings-row-control"><span className="oc-settings-row-value">{discordLive === null ? 'Checking…' : !discordLive.gateway ? 'Gateway off — starting the bot launches it too.' : !discordLive.configured ? 'No token saved yet' : discordLive.connected ? 'Connected' : discordLive.running ? 'Running, connecting…' : 'Token saved — bot is off'}</span></span>
+      </div>
+      <label className="oc-page-field">Bot token<input type="password" autoComplete="new-password" spellCheck={false} aria-label="Discord bot token" placeholder={status?.discord.hasToken ? `Saved · ${status.discord.tokenMasked} — paste to replace` : 'Paste the token from the Discord Developer Portal'} value={dToken} onChange={(event) => setDToken(event.target.value)} /></label>
+      <label className="oc-page-field">Application ID<input spellCheck={false} aria-label="Discord application ID" placeholder="Numbers from the General Information page" value={dAppId} onChange={(event) => setDAppId(event.target.value)} /></label>
+      <label className="oc-page-field">Who may talk to the bot (one user ID per line)<textarea className="oc-connections-textarea" aria-label="Discord allowlist" rows={3} spellCheck={false} placeholder={'Paste your Discord user ID here'} value={dAllowlist} onChange={(event) => setDAllowlist(event.target.value)} /></label>
+      <div className="oc-connections-actions">
+        <button type="button" className="oc-shell-button" disabled={busy === 'discord-save'} onClick={saveDiscord}>Save Discord settings</button>
+        <button type="button" className="oc-shell-button-quiet" disabled={busy === 'discord-test'} onClick={testDiscord}>Test connection</button>
+        <button type="button" className="oc-shell-button-quiet" disabled={!status?.discord.hasToken || busy === 'discord-clear'} onClick={clearDiscordToken}>Remove token</button>
+        {inviteUrl() && <>
+          <button type="button" className="oc-shell-button-quiet" onClick={() => void copy(inviteUrl(), 'Discord invite link', setDiscordNote)}>Copy invite link</button>
+          <button type="button" className="oc-shell-button-quiet" onClick={() => open(inviteUrl())}>Open invite link</button>
+        </>}
+        {discordLive?.running
+          ? <button type="button" className="oc-shell-button" disabled={busy === 'discord-stop'} onClick={() => toggleDiscord(false)}>Stop bot</button>
+          : <button type="button" className="oc-shell-button" disabled={busy === 'discord-start'} onClick={() => toggleDiscord(true)}>Start bot</button>}
+      </div>
+      <details className="oc-connections-guide">
+        <summary>Step-by-step: Discord bot setup (no terminal needed)</summary>
+        <ol>
+          <li>Open discord.dev → <strong>Applications</strong> → <strong>New Application</strong>, give it a name (for example “Ramo”).</li>
+          <li>On the <strong>General Information</strong> page, copy the <strong>Application ID</strong> and paste it above.</li>
+          <li>Open the <strong>Bot</strong> page → <strong>Reset Token</strong> → copy the token → paste it above. Keep it secret; anyone with it controls your bot.</li>
+          <li>Still on the Bot page, turn on <strong>Message Content Intent</strong> (Ramo needs it to read message text). Save.</li>
+          <li>Find your own user ID: in Discord open <strong>Settings → Advanced → Developer Mode</strong>, then right-click your name → <strong>Copy User ID</strong>. Paste it in the allowlist above.</li>
+          <li>Choose <strong>Save</strong>, then <strong>Test connection</strong>. When it passes, use <strong>Copy invite link</strong> and open it in your browser to add the bot to your server (you must manage that server).</li>
+          <li><strong>Start bot</strong>, then send the bot a direct message in Discord. Only allowlisted people get answers.</li>
+        </ol>
+      </details>
+      {discordNote ? <p className="oc-page-note" role="status">{discordNote}</p> : null}
+    </section>
+
+    <section className="oc-connections-card" aria-label="Email">
+      <h3>Email</h3>
+      <p className="oc-page-note">Let Ramo read and send mail for an account you choose. Gmail works out of the box with an App Password; other providers use the presets below or your own server names.</p>
+      <div className="oc-settings-row">
+        <span className="oc-settings-row-label">Status</span>
+        <span className="oc-settings-row-control"><span className="oc-settings-row-value">{status ? status.email.configured ? `Connected account: ${status.email.account} · ${status.email.imap.host} / ${status.email.smtp.host}` : 'Not set up yet' : 'Checking…'}</span></span>
+      </div>
+      <label className="oc-page-field">Provider
+        <select aria-label="Email provider preset" value={ePreset} onChange={(event) => pickPreset(event.target.value)}>
+          {Object.entries(EMAIL_PRESETS).map(([id, preset]) => <option key={id} value={id}>{preset.label}</option>)}
+        </select>
+      </label>
+      <div className="oc-connections-grid">
+        <label className="oc-page-field">Email address<input type="email" autoComplete="email" spellCheck={false} aria-label="Email address" placeholder="you@example.com" value={eAccount} onChange={(event) => setEAccount(event.target.value)} /></label>
+        <label className="oc-page-field">App password<input type="password" autoComplete="new-password" spellCheck={false} aria-label="Email app password" placeholder={status?.email.hasPassword ? `Saved · ${status.email.passwordMasked} — paste to replace` : 'App password (see guide below)'} value={ePassword} onChange={(event) => setEPassword(event.target.value)} /></label>
+        <label className="oc-page-field">Receiving mail (IMAP) server<input spellCheck={false} aria-label="IMAP server" value={imapHost} onChange={(event) => setImapHost(event.target.value)} /></label>
+        <label className="oc-page-field">Receiving port<input inputMode="numeric" aria-label="IMAP port" value={imapPort} onChange={(event) => setImapPort(event.target.value)} /></label>
+        <label className="oc-page-field">Sending mail (SMTP) server<input spellCheck={false} aria-label="SMTP server" value={smtpHost} onChange={(event) => setSmtpHost(event.target.value)} /></label>
+        <label className="oc-page-field">Sending port<input inputMode="numeric" aria-label="SMTP port" value={smtpPort} onChange={(event) => setSmtpPort(event.target.value)} /></label>
+      </div>
+      <div className="oc-connections-checks">
+        <label><input type="checkbox" checked={imapSecure} onChange={(event) => setImapSecure(event.target.checked)} /> Receiving uses an encrypted connection (SSL/TLS)</label>
+        <label><input type="checkbox" checked={smtpSecure} onChange={(event) => setSmtpSecure(event.target.checked)} /> Sending uses an encrypted connection from the first second (SSL/TLS; leave off for the usual STARTTLS port 587)</label>
+      </div>
+      <div className="oc-connections-actions">
+        <button type="button" className="oc-shell-button" disabled={busy === 'email-save'} onClick={saveEmail}>Save email settings</button>
+        <button type="button" className="oc-shell-button-quiet" disabled={busy === 'email-test'} onClick={testEmail}>Test connection</button>
+        <button type="button" className="oc-shell-button-quiet" disabled={!status?.email.hasPassword || busy === 'email-clear'} onClick={clearEmailPassword}>Remove password</button>
+      </div>
+      <details className="oc-connections-guide">
+        <summary>Step-by-step: email setup (no terminal needed)</summary>
+        <ol>
+          <li>Choose your provider preset above (or Custom and type your mail servers — your provider’s help pages list them).</li>
+          <li>Enter the full email address.</li>
+          <li>Create an <strong>app password</strong> for that account (most providers require this instead of your normal password): for Google, turn on 2-Step Verification, then visit App passwords and create one named “Ramo”.<button type="button" className="oc-shell-button-quiet" onClick={() => open('https://support.google.com/accounts/answer/185833')}>Google’s app-password guide</button></li>
+          <li>Paste the app password above (spaces are okay — they are removed automatically), choose <strong>Save</strong>, then <strong>Test connection</strong>.</li>
+          <li>If the test fails, re-check the address, that you pasted the newest app password, and the server/port for your provider. Ramo never shows the saved password back.</li>
+        </ol>
+      </details>
+      {emailNote ? <p className="oc-page-note" role="status">{emailNote}</p> : null}
+    </section>
+  </div>;
+}

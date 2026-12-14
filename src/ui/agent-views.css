@@ -1,0 +1,19 @@
+.agent-screen,.ramo-jobs{color:inherit;overflow:auto;min-height:0;max-height:100%;padding:12px;overflow-wrap:anywhere}
+.agent-screen{flex:1;display:flex;flex-direction:column;gap:10px}
+.agent-screen form,.agent-screen header{display:flex;gap:6px;align-items:center}
+.agent-screen input{min-width:0;flex:1}
+.agent-screen > *{flex-shrink:0}
+.agent-frame{overflow:auto;max-width:100%;max-height:70dvh}
+.agent-frame img{display:block;width:100%;height:auto}
+.agent-frame.enlarged img{width:max(100%,960px);max-width:none}
+.agent-zoom{align-self:flex-start}
+.agent-screen button,.agent-screen input,.ramo-jobs button{font:inherit;color:inherit;background:#8882;border:1px solid #8885;border-radius:6px;padding:8px;cursor:pointer}
+.ramo-jobs article{border-bottom:1px solid #8885;padding:12px 0;line-height:1.6}
+.ramo-jobs button{text-transform:capitalize;margin:6px 6px 0 0}
+.ramo-jobs time,.ramo-jobs summary{opacity:.8;font-size:12px}
+.ramo-jobs summary{cursor:pointer}
+
+.agent-screen :is(header, form) { min-width: 0; }
+.agent-screen header span { min-width: 0; }
+.agent-screen button:disabled { opacity: .56; cursor: default; }
+.agent-browser-input { position: sticky; bottom: -12px; padding: 8px 0; background: var(--oc-bg); }

@@ -15,14 +15,16 @@
  */
 
 import { readFileSync, statSync, writeFileSync, unlinkSync, existsSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { runKernelContinue, runCapabilityCall, type RespondFn } from "./loop.js";
+import { annotate, loadGlossary, type GlossaryEntry } from "../../core/word-notes.js";
 import {
 	compactionPolicy,
 	estimateMessagesTokens,
 	estimateTokens,
 	findCutPoint,
 	shouldCompact,
+	compactionContextMessage,
 	SUMMARIZATION_PROMPT,
 	UPDATE_SUMMARIZATION_PROMPT,
 	type CompactionSettings,
@@ -59,6 +61,7 @@ export const READ_ONLY_CAPABILITIES = new Set(["read", "ls", "find", "grep"]);
 export type HostEvent =
 	| { type: "message_update"; assistantMessageEvent: ResponseEvent }
 	| { type: "message_end"; message: TranscriptMessage }
+	| { type: "receipt"; message: AssistantMessage }
 	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: JsonObject }
 	| {
 			type: "tool_execution_update";
@@ -100,6 +103,8 @@ export interface UndoFile {
 	path: string;
 	before: string | null;
 	after: string | null;
+	/** Set when the pre-edit file was too large to snapshot: undo must refuse, never delete. */
+	undoBlocked?: string;
 }
 export interface UndoEntry {
 	id: string;
@@ -142,6 +147,8 @@ export interface RepairConfig {
 export interface HostOptions {
 	/** The working directory of the session. */
 	cwd: string;
+	/** The worker's data dir, where the word-notes glossary lives. */
+	dataDir: string;
 	/** Whether this is the assistant surface or a project surface. */
 	mode: "assistant" | "project";
 	/** The access the session has. */
@@ -241,6 +248,28 @@ The first line is the title. Start it with "line:" or "pie:" instead of "bar:" t
  */
 /** The shared Agent Hub thread. Injected only when the session opts in via
  * the bridge marker. Ramo sees the channel as shared; Muse does not. */
+const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/**
+ * Compact runtime block appended at the very end of the system prompt.
+ * Current local DATE + day of week only (no per-second timestamp, prefix stays
+ * valid all day); plus OS + shell. Working directory named in buildSystemPrompt.
+ */
+function runtimeBlock(cwd: string): string {
+	const now = new Date();
+	const pad = (n: number): string => String(n).padStart(2, "0");
+	const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+	const day = DAY_NAMES[now.getDay()] ?? "";
+	const platform = process.platform;
+	let os: string;
+	if (platform === "win32") os = "Windows";
+	else if (platform === "darwin") os = "macOS";
+	else os = "Linux";
+	// Ramo runs PowerShell commands on Windows; otherwise a POSIX shell.
+	const shell = platform === "win32" ? "PowerShell" : "sh";
+	return [`Date: ${day}, ${date}`, `OS: ${os} (shell: ${shell})`, `Working directory: ${cwd}`].join("\n");
+}
+
 const AGENT_BRIDGE_PARTICIPANTS = `## Shared thread
 
 This conversation is the shared Agent Hub bridge. It is visible to every sender on this channel:
@@ -254,6 +283,7 @@ Messages arrive tagged by their sender. Always reply to the sender who asked. Th
 export class KernelHost {
 	readonly store: SessionStore;
 	readonly cwd: string;
+	readonly dataDir: string;
 	readonly mode: "assistant" | "project";
 	private options: HostOptions;
 	private permission: PermissionMode;
@@ -268,7 +298,13 @@ export class KernelHost {
 	private busy = false;
 	private aborted = false;
 	private abortController: AbortController | undefined;
+	/** Abort handle for a manual compaction (no prompt turn is running then). */
+	private compactController: AbortController | undefined;
+	/** Auto-compaction backoff: after a failure, wait before retrying. */
+	private lastCompactionFailureAt = 0;
 	private steering: string[] = [];
+	/** One model-facing context nudge per turn, not one per request. */
+	private trimNudged = false;
 	private followUps: string[] = [];
 	/** Drained steering/follow-up text that must still reach the next model call. */
 	private injected: TranscriptMessage[] = [];
@@ -277,7 +313,7 @@ export class KernelHost {
 	/** Lazy-discovery names already served a schema as a tool result this session. */
 	private discoveryServed = new Set<string>();
 	private changes = new Map<string, HostFileChange>();
-	private pendingBefore = new Map<string, { path: string; before: string | null }>();
+	private pendingBefore = new Map<string, { path: string; before: string | null; undoBlocked?: string }>();
 	private turnUndo: UndoFile[] = [];
 	private turnUndoStart: string | null = null;
 	private turnLabel = "";
@@ -293,6 +329,7 @@ export class KernelHost {
 		this.options = options;
 		this.store = options.store;
 		this.cwd = options.cwd;
+		this.dataDir = options.dataDir;
 		this.mode = options.mode;
 		this.permission = options.permission;
 		this.capabilities = options.capabilities;
@@ -406,9 +443,20 @@ export class KernelHost {
 	 * The transcript is rebuilt from the chosen branch, so the model sees the
 	 * turns that lead to that point and nothing after it.
 	 */
+	/** Remove one user turn (and its replies/tools) from the current branch, keeping later turns. */
+	deleteTurn(entryId: string): boolean {
+		if (this.busy) throw new Error("Stop the active task before deleting a turn");
+		const removed = this.store.removeTurn(entryId);
+		if (removed) this.load();
+		return removed;
+	}
+
 	navigateTo(entryId: string): void {
 		if (this.busy) throw new Error("Stop the active task before changing the session tree");
-		this.store.setLeaf(entryId);
+		// "" means rewind to the root (before every entry) — used when the
+		// first turn of a session is dropped (e.g. Discord message delete).
+		if (!entryId) this.store.resetLeaf();
+		else this.store.setLeaf(entryId);
 		this.load();
 	}
 
@@ -426,6 +474,12 @@ export class KernelHost {
 			.map((entry) => entry.message);
 		this.transcript = messages;
 		this.compactionCount = branch.filter((entry) => entry.type === "compaction").length;
+		// A branch change invalidates run-scoped state: pending injections
+		// belong to the old branch, and the per-file change list would
+		// otherwise keep describing turns that are no longer visible.
+		this.injected = [];
+		this.changes.clear();
+		this.pendingBefore.clear();
 	}
 
 	/**
@@ -446,7 +500,7 @@ export class KernelHost {
 			.slice(this.firstKeptIndex(compaction.firstKeptEntryId));
 		return [
 			{ role: "system", content: this.systemPrompt, timestamp: Date.now() },
-			{ role: "user", content: compaction.summary, timestamp: Date.now() },
+			compactionContextMessage(compaction.summary),
 			...kept,
 			...injected,
 		];
@@ -463,6 +517,106 @@ export class KernelHost {
 		}
 		// The kept entry itself is the first kept message.
 		return Math.max(0, index - 1);
+	}
+
+	// ------------------------------------------------------------------
+	// Word-note annotation (spec v0.1 §3–§4).
+	//
+	// Runs on the message list just before it is sent to the model. Only text
+	// the model authors or receives (user/system/assistant text) is annotated;
+	// verbatim capability results, thinking blocks and tool-call arguments are
+	// left untouched, so file reads and tool arguments stay verbatim.
+	// ------------------------------------------------------------------
+
+	/** Capability results returned verbatim must never be annotated (spec §3.4). */
+	private isExcludedMessage(message: TranscriptMessage): boolean {
+		if (message.role !== "toolResult") return false;
+		const excluded = new Set(["read", "ls", "find", "grep", "browser_read", "browser_snapshot", "memory_note_read"]);
+		return excluded.has(message.toolName);
+	}
+
+	/** Collect every annotatable text block of a message, in order, with its
+	 * current text and a callback that writes annotated text back. Blocks from
+	 * excluded messages are still collected (so word positions line up) but
+	 * flagged so the rule skips them. */
+	private collectTextBlocks(message: TranscriptMessage): { setText: (text: string) => void; excluded: boolean; text: string }[] {
+		const out: { setText: (text: string) => void; excluded: boolean; text: string }[] = [];
+		const excluded = this.isExcludedMessage(message);
+		const add = (text: string | undefined, setText: (t: string) => void) => {
+			if (text === undefined) return;
+			out.push({ setText, excluded, text });
+		};
+		if (message.role === "system") {
+			add(message.content, (t) => { (message as any).content = t; });
+		} else if (message.role === "user") {
+			const content = message.content;
+			if (typeof content === "string") {
+				add(content, (t) => { (message as any).content = t; });
+			} else {
+				for (const b of content) {
+					if (b.type === "text") add(b.text, (t) => { b.text = t; });
+				}
+			}
+		} else if (message.role === "assistant") {
+			for (const b of message.content) {
+				if (b.type === "text") add(b.text, (t) => { b.text = t; });
+				// thinking blocks and tool-call arguments are never annotated.
+			}
+		} else if (message.role === "toolResult") {
+			for (const b of message.content) {
+				if (b.type === "text") add(b.text, (t) => { b.text = t; });
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * Annotate glossary words on CLONES of the messages, for the wire only.
+	 *
+	 * The transcript/store objects must never be rewritten: annotation wraps
+	 * a word as `word (note)`, and the next per-request transform would match
+	 * the same word again and append another `(note)`, corrupting the
+	 * persisted transcript one layer per model request.
+	 */
+	private annotateMessages(messages: TranscriptMessage[]): TranscriptMessage[] {
+		return this.annotateMessagesCloned(messages).messages;
+	}
+
+	/** As annotateMessages, plus the original→clone map the context merge needs. */
+	private annotateMessagesCloned(messages: TranscriptMessage[]): { messages: TranscriptMessage[]; clones: Map<TranscriptMessage, TranscriptMessage> } {
+		const cloneByOriginal = new Map<TranscriptMessage, TranscriptMessage>();
+		const clones = messages.map((message) => {
+			const clone: TranscriptMessage = { ...message } as TranscriptMessage;
+			const content = (message as { content?: unknown }).content;
+			if (Array.isArray(content)) {
+				(clone as any).content = content.map((block) => (
+					block && typeof block === "object" ? { ...block } : block
+				));
+			}
+			cloneByOriginal.set(message, clone);
+			return clone;
+		});
+		const glossary = this.loadGlossarySnapshot();
+		const prepared: { setText: (text: string) => void; excluded: boolean; text: string }[] = [];
+		clones.forEach((message) => {
+			for (const entry of this.collectTextBlocks(message)) prepared.push(entry);
+		});
+		const blocks = prepared.map((c) => ({ type: "text" as const, text: c.text, excluded: c.excluded }));
+		// annotate() takes a prepared-block index for "latest message".
+		const latestIndex = prepared.length - 1;
+		const result = annotate(blocks, glossary, latestIndex);
+		prepared.forEach((c, i) => c.setText(result.blocks[i].text));
+		return { messages: clones, clones: cloneByOriginal };
+	}
+
+	/** Load the glossary snapshot. A missing or corrupt file yields an empty
+	 * glossary (never a failed session). */
+	private loadGlossarySnapshot(): GlossaryEntry[] {
+		try {
+			return loadGlossary(this.dataDir);
+		} catch {
+			return [];
+		}
 	}
 
 	/** The number of messages the model sees. */
@@ -511,7 +665,19 @@ export class KernelHost {
 		}
 		let trailing = 0;
 		for (let index = usageIndex + 1; index < messages.length; index++) trailing += estimateTokens(messages[index]);
-		return usageTokens + trailing;
+		// The anchor can describe an older prefix: a mid-conversation system or
+		// tool-set change is not represented in it (the pi #10307 trap). Basalt
+		// admits strictly, so it never reports less than a full estimate of the
+		// transcript. Other engines keep their previous anchored estimate.
+		if (!this.isBasaltModel()) return usageTokens + trailing;
+		const full = estimateMessagesTokens(messages);
+		return Math.max(usageTokens + trailing, full);
+	}
+
+	/** Whether the active profile is Qwen4 on the Basalt engine (strict admission). */
+	private isBasaltModel(): boolean {
+		const profile = this.model.profile;
+		return /basalt/i.test(`${profile.id} ${profile.model}`);
 	}
 
 	/** Whether a compaction was recorded after the message reported this usage. */
@@ -526,6 +692,32 @@ export class KernelHost {
 		}
 		if (messageIndex === -1) return false;
 		return lastCompactionIndex > messageIndex;
+	}
+
+	/**
+	 * Index in a model-context message list from which delta-anchor usage counts
+	 * are still valid. A compaction replaces the older turns with a summary, so
+	 * every recorded message before the newest compaction entry describes a
+	 * context that no longer exists: the returned boundary sits just past the
+	 * last such message (0 when there is no compaction). Messages not yet in the
+	 * store (created during the current run) are fresh and stay valid anchors.
+	 */
+	private anchorBoundaryIndex(messages: TranscriptMessage[]): number {
+		const branch = this.store.branchEntries();
+		let lastCompactionIndex = -1;
+		const entryIndexByMessage = new Map<TranscriptMessage, number>();
+		for (let index = 0; index < branch.length; index++) {
+			const entry = branch[index];
+			if (entry.type === "compaction") lastCompactionIndex = index;
+			if (entry.type === "message") entryIndexByMessage.set(entry.message, index);
+		}
+		if (lastCompactionIndex === -1) return 0;
+		let boundary = 0;
+		for (let index = 0; index < messages.length; index++) {
+			const entryIndex = entryIndexByMessage.get(messages[index]);
+			if (entryIndex !== undefined && entryIndex < lastCompactionIndex) boundary = index + 1;
+		}
+		return boundary;
 	}
 
 	/** The state the interface reads. */
@@ -626,6 +818,7 @@ export class KernelHost {
 				throw new Error("Undo refused: a recorded path is outside the project folder.");
 			}
 			if (this.isSecretLike(target)) throw new Error("Undo refused: a recorded path looks like a credential file.");
+			if (file.undoBlocked) throw new Error(`Undo refused: ${file.path} was too large to snapshot before the edit, so it cannot be restored safely. The edited file was left untouched.`);
 		}
 		const restored: string[] = [];
 		for (const file of files) {
@@ -663,15 +856,19 @@ export class KernelHost {
 	 * While a turn is running the text becomes a steering instruction or a
 	 * follow-up, depending on the queue the caller chose.
 	 */
-	async prompt(text: string, images?: { data: string; mimeType: string }[]): Promise<void> {
+	async prompt(text: string, images?: { data: string; mimeType: string }[], videos?: { data: string; mimeType: string; name?: string }[], instructions?: string): Promise<void> {
 		if (this.busy) throw new Error("A task is already running in this session");
 		this.busy = true;
 		this.aborted = false;
 		this.persistedMessages = 0;
 		this.injected = [];
+		this.trimNudged = false;
 		this.turnUndo = [];
 		this.turnUndoStart = this.store.branchEntries().at(-1)?.id ?? null;
 		this.turnLabel = text.trim().slice(0, 160);
+		// Caller-supplied instructions ride as an injected system message:
+		// the model sees them, but they never appear as a user bubble.
+		if (instructions) this.injected.push({ role: "system", content: instructions, timestamp: Date.now() });
 		this.abortController = new AbortController();
 		const signal = this.abortController.signal;
 		// Memory changes between turns, so the system prompt is rebuilt at the
@@ -682,19 +879,32 @@ export class KernelHost {
 			const content: UserBlock[] = [];
 			if (text) content.push({ type: "text", text });
 			for (const image of images ?? []) content.push({ type: "image", data: image.data, mimeType: image.mimeType });
+			for (const video of videos ?? []) content.push({ type: "video", data: video.data, mimeType: video.mimeType, ...(video.name ? { name: video.name } : {}) });
 			const message: TranscriptMessage = {
 				role: "user",
 				content: content.length === 0 ? "" : content,
 				timestamp: Date.now(),
 			};
-			this.transcript.push(message);
+			// Persist before publishing to the visible transcript: if the
+			// flush throws, no ghost message is left in memory only.
 			this.store.appendMessage(message);
+			this.transcript.push(message);
 			await this.runTurns(signal);
 		} finally {
-			this.commitUndo();
+			// A failing undo commit (e.g. a transient Windows sharing
+			// violation) must never strand the session busy: settle state
+			// first, then notify, each step guarded.
+			try { this.commitUndo(); } catch { /* settle below still runs */ }
+			// Queues belong to this run: anything still queued on an error,
+			// abort or guarded stop expires here instead of firing stale
+			// inside the next prompt.
+			this.steering = [];
+			this.followUps = [];
 			this.busy = false;
 			this.abortController = undefined;
-			await this.options.onEvent({ type: "agent_settled", aborted: this.aborted });
+			try {
+				await this.options.onEvent({ type: "agent_settled", aborted: this.aborted });
+			} catch { /* the session is already settled */ }
 		}
 	}
 
@@ -744,6 +954,7 @@ export class KernelHost {
 		this.steering = [];
 		this.followUps = [];
 		this.abortController?.abort();
+		this.compactController?.abort();
 	}
 
 	/**
@@ -757,8 +968,10 @@ export class KernelHost {
 		const context = this.modelContext();
 		const before = estimateMessagesTokens(context);
 		await this.options.onEvent({ type: "auto_compaction_start" });
+		const controller = new AbortController();
+		this.compactController = controller;
 		try {
-			const summary = await this.summarize(context, instructions);
+			const summary = await this.summarize(context, instructions, controller.signal);
 			this.recordCompaction(context, summary, before);
 			await this.options.onEvent({ type: "auto_compaction_end" });
 		} catch (error) {
@@ -768,6 +981,8 @@ export class KernelHost {
 				aborted: this.aborted,
 			});
 			throw error;
+		} finally {
+			if (this.compactController === controller) this.compactController = undefined;
 		}
 	}
 
@@ -781,7 +996,7 @@ export class KernelHost {
 			firstKeptEntryId: firstKept,
 			tokensBefore,
 			estimatedTokensAfter: estimateMessagesTokens([
-				{ role: "user", content: summary, timestamp: Date.now() },
+				compactionContextMessage(summary),
 				...kept,
 			]),
 		});
@@ -801,17 +1016,55 @@ export class KernelHost {
 	}
 
 	/** Ask the model for a summary of the conversation. */
-	private async summarize(context: TranscriptMessage[], instructions?: string): Promise<string> {
+	private async summarize(context: TranscriptMessage[], instructions?: string, signal?: AbortSignal): Promise<string> {
 		const prompt = instructions
 			? `${SUMMARIZATION_PROMPT}\n\nAdditional instructions from the user:\n${instructions}`
 			: SUMMARIZATION_PROMPT;
+		// Bound the summariser input: compaction runs precisely when the
+		// context is near/over the window, so sending it whole can overflow
+		// the summary call itself. Cap each text block, then drop the oldest
+		// messages until the estimate fits a fraction of the window.
+		const windowTokens = this.model.profile.context || 65536;
+		const budget = Math.max(4096, Math.floor(windowTokens * 0.4));
+		const capText = (value: string): string => value.length > 4000 ? `${value.slice(0, 4000)}… [truncated for compaction]` : value;
+		let body = context
+			.filter((message) => message.role !== "system")
+			.map((message): TranscriptMessage => {
+				const clone: TranscriptMessage = { ...message } as TranscriptMessage;
+				const content = (message as { content?: unknown }).content;
+				if (typeof content === "string") (clone as any).content = capText(content);
+				else if (Array.isArray(content)) {
+					(clone as any).content = content.map((block) => (
+						block && typeof block === "object" && (block as { type?: string }).type === "text"
+							? { ...block, text: capText(String((block as { text?: unknown }).text ?? "")) }
+							: block
+					));
+				}
+				return clone;
+			});
+		while (body.length > 1 && estimateMessagesTokens(body) > budget) body.shift();
 		const messages: TranscriptMessage[] = [
 			{ role: "system", content: prompt, timestamp: Date.now() },
-			...context.filter((message) => message.role !== "system"),
+			...body,
 		];
-		const response = this.model.respond(messages, this.loopConfig(false), this.abortController?.signal);
-		const message = await response.result();
-		const text = this.textOf(message);
+		// Summaries run thinking-off: with the session thinking level inherited,
+		// a thinking model can spend the whole call reasoning and return no
+		// summary text at all ("The model returned an empty summary"), which
+		// silently defeats compaction exactly when the context is huge.
+		const summaryConfig = this.loopConfig(false);
+		summaryConfig.thinkingLevel = "off";
+		let text = "";
+		for (let attempt = 0; attempt < 2 && !text; attempt++) {
+			const attemptMessages = attempt === 0
+				? messages
+				: [...messages, { role: "system" as const, content: "Output only the summary text itself, starting with '## Goal'. No reasoning preamble, no tool calls.", timestamp: Date.now() }];
+			const response = this.model.respond(attemptMessages, summaryConfig, signal ?? this.abortController?.signal);
+			const message = await response.result();
+			text = this.textOf(message);
+			// Some engines put a thinking-off model's whole output into the
+			// reasoning channel and stop; the retry's explicit instruction
+			// is the recovery path for that shape.
+		}
 		if (!text) throw new Error("The model returned an empty summary");
 		return text;
 	}
@@ -840,10 +1093,43 @@ export class KernelHost {
 		return message.content;
 	}
 
+		/** The active model's display name for SOUL.md's {{MODEL}} placeholder. */
+	private soulModelName(): string {
+		const profile = this.model.profile as unknown as Record<string, unknown>;
+		const haystack = `${profile.id || ''} ${profile.model || ''} ${profile.title || ''} ${profile.label || ''}`.toLowerCase();
+		if (/unbound|inkling/.test(haystack)) return 'Inkling 2 Mini Unbound';
+		if (/heretic[\s-]?9b|qwen3\.5[\s-]*9b/.test(haystack)) return 'Qwen3.5 Heretic 9B';
+		if (/heretic[\s-]?4b|qwen3\.5[\s-]*4b/.test(haystack)) return 'Qwen3.5 Heretic 4B';
+		if (/basalt/.test(haystack)) return 'Qwen 4 35B (Basalt)';
+		if (/qwen[\s-]?4\b/.test(haystack)) return 'Qwen 4 35B';
+		if (/qwen[\s-]?3\.6|qwen36/.test(haystack)) return 'Qwen 3.6 35B';
+		return String(profile.title || profile.label || profile.model || profile.id || 'a local model').replace(/\s*\(PolyStrata\)/i, '').replace(/UD-IQ2_M|IQ2_M/gi, '').replace(/\s+/g, ' ').trim() || 'a local model';
+	}
+
+	/** SOUL.md from the project root (next to the app), with {{MODEL}} filled from the active profile. */
+	private soulPrompt(): string {
+		try {
+			const candidates = [
+				process.env.RAMO_SOUL_FILE,
+				join(dirname(process.argv[1] || ''), '..', 'SOUL.md'),
+				join(process.cwd(), 'SOUL.md'),
+			].filter((value): value is string => !!value);
+			for (const file of candidates) {
+				try {
+					const text = readFileSync(file, 'utf-8').trim();
+					if (text) return text.replace(/\{\{MODEL\}\}/g, this.soulModelName());
+				} catch { /* try the next candidate */ }
+			}
+		} catch { /* no SOUL.md is not an error */ }
+		return '';
+	}
+
 	/** The system prompt of the session. */
 	private buildSystemPrompt(): string {
 		const parts: string[] = [];
 		parts.push(UNIFIED_PROMPT);
+		const soul = this.soulPrompt();
+		if (soul) parts.push(soul);
 		parts.push(this.workingDirectory());
 		// Lazy discovery layer 1: names and one-line purposes, with the
 		// `tool_info <name>` instruction next to the index (spec §2.2, §2.4).
@@ -865,6 +1151,10 @@ export class KernelHost {
 		}
 		const skills = formatSkillsForPrompt(this.skills);
 		if (skills) parts.push(skills);
+		// Compact runtime block, appended LAST (no reordering; nothing above moved).
+		// Current local DATE only (no per-second timestamp, so the prefix stays
+		// valid all day); plus OS + shell; working directory already named above.
+		parts.push(runtimeBlock(this.cwd));
 		return parts.join("\n\n");
 	}
 
@@ -903,17 +1193,8 @@ export class KernelHost {
 
 	/** The configuration of the turn loop. */
 	private loopConfig(withTools = true): LoopConfig {
-		return {
-			model: this.model.profile.id,
-			thinkingLevel: this.thinkingLevel,
-			purpose: withTools ? "turn" : "summary",
-			convertToLlm: (messages) => toWireMessages(messages),
-			// Lazy discovery (spec §2). A real function-calling model can only
-			// emit calls to functions it was given, so EVERY tool stays in the
-			// request. The seven core tools plus tool_info carry full schemas;
-			// the rest carry a one-line purpose and a permissive empty schema.
-			// The first call to one of those loads the full schema for a retry.
-			capabilities: () => (withTools ? this.capabilities : []).map((capability) => {
+		const toolDeclarations = (): { name: string; description: string; parameters: JsonObject }[] =>
+			(withTools ? this.capabilities : []).map((capability) => {
 				const declaration = {
 					name: capability.name,
 					description: capability.description,
@@ -921,7 +1202,24 @@ export class KernelHost {
 				};
 				if (CORE_TOOL_NAMES.has(capability.name) || capability.name === TOOL_INFO_NAME) return declaration;
 				return minimalDeclaration(declaration);
-			}),
+			});
+		/** Tool-schema JSON as sent to the gateway; counted in the whole-request estimate. */
+		const toolSchemas = (): { type: "function"; function: { name: string; description: string; parameters: JsonObject } }[] =>
+			toolDeclarations().map((declaration) => ({ type: "function" as const, function: declaration }));
+		return {
+			model: this.model.profile.id,
+			thinkingLevel: this.thinkingLevel,
+			purpose: withTools ? "turn" : "summary",
+			// Repair runs own their draft→check→patch rhythm; a steer ack
+			// there would consume the draft answer and break the loop.
+			receipts: withTools && !this.repair,
+			convertToLlm: (messages) => toWireMessages(messages, this.model.profile.context || 65536, toolSchemas(), this.anchorBoundaryIndex(messages)),
+			// Lazy discovery (spec §2). A real function-calling model can only
+			// emit calls to functions it was given, so EVERY tool stays in the
+			// request. The seven core tools plus tool_info carry full schemas;
+			// the rest carry a one-line purpose and a permissive empty schema.
+			// The first call to one of those loads the full schema for a retry.
+			capabilities: () => toolDeclarations(),
 			discovery: withTools
 				? {
 						declarations: () => this.capabilities.map((capability) => ({
@@ -938,7 +1236,13 @@ export class KernelHost {
 				: undefined,
 			getSteeringMessages: async () => {
 				const queued = this.steering.splice(0, this.steering.length);
-				const messages = queued.map((text) => ({ role: "user" as const, content: text, timestamp: Date.now() }));
+				// Labelled steering, never plain user speech (the compaction-bug
+				// trap): the owner’s mid-turn messages apply to the running task.
+				const messages = queued.map((text) => ({
+					role: "system" as const,
+					content: `[Steering message from the owner, sent while you are working. Apply it to the current task; it does not replace the original request.]\n${text}`,
+					timestamp: Date.now(),
+				}));
 				this.injected.push(...messages);
 				return messages;
 			},
@@ -1007,11 +1311,65 @@ export class KernelHost {
 					messages: this.modelContext(),
 					capabilities: withTools ? this.capabilities : [],
 				};
+				// Semi-compaction, model-directed: once the context is getting
+				// heavy (well before the 70% masking threshold), say so once and
+				// let the model choose which tool results to drop or keep with
+				// trim_context. The decision is a tool call, so the wire layer
+				// applies it on every later request without extra state.
+				const window = this.model.profile.context || 65536;
+				const tokens = this.estimateContextTokens(context.messages) ?? 0;
+				const percent = Math.round((tokens / window) * 100);
+				if (withTools && !this.trimNudged && tokens > window * 0.6) {
+					this.trimNudged = true;
+					context.messages = [...context.messages, {
+						role: "system",
+						internal: true,
+						content: `Context is ${percent}% full (${tokens.toLocaleString()} of ${window.toLocaleString()} tokens). If some earlier tool results are no longer needed, call trim_context with drop:[ids] (or keep:[ids] for results you still need). Otherwise continue normally.`,
+						timestamp: Date.now(),
+					}];
+				}
 				return this.repairEscalated && this.repair?.escalationThinking
 					? { context, thinkingLevel: this.repair.escalationThinking as ThinkingLevel }
 					: { context };
 			},
-			transformContext: async () => this.modelContext(),
+			transformContext: async (messages) => {
+				// Base messages are annotation CLONES (see annotateMessages):
+				// match loop messages to them through the original→clone map,
+				// or identity checks miss everything and ephemeral
+				// instructions land at position 0 instead of their natural
+				// place after the triggering message.
+				const annotated = this.annotateMessagesCloned(this.modelContext());
+				const base = annotated.messages;
+				// Loop-added ephemeral instructions (steer snapshots/acks) live
+				// only in the loop's context copy; keep any the transcript
+				// rebuild does not already carry, inserted at their natural
+				// position (never after a tool result).
+				const known = annotated.clones;
+				const result = [...base];
+				// Only steer-ack instructions pass through; other loop-added
+				// messages (capability declarations) are regenerated against
+				// the rebuilt transcript each turn, as before.
+				const isEphemeralInstruction = (m: TranscriptMessage) =>
+					typeof m.content === "string" && (
+						(m.role === "system" && m.content.includes("the owner just sent steering message(s)"))
+						// Loop-guard forced-answer instruction (role user): it is
+						// queued in pendingMessages for exactly one request and
+						// must not be dropped by this rebuild.
+						|| (m.role === "user" && (
+							m.content.includes("Do not use any more tools. Answer the user in plain text")
+							|| m.content.includes("Stop calling tools now. Answer the user in plain text")
+						))
+					);
+				let anchor = -1;
+				for (const m of messages || []) {
+					const clone = known.get(m);
+					if (clone) { anchor = result.indexOf(clone); continue; }
+					if (!isEphemeralInstruction(m)) continue;
+					anchor += 1;
+					result.splice(anchor, 0, m);
+				}
+				return result;
+			},
 		};
 	}
 
@@ -1030,6 +1388,9 @@ export class KernelHost {
 					break;
 				case "message_end":
 					await this.options.onEvent({ type: "message_end", message: event.message });
+					break;
+				case "receipt":
+					await this.options.onEvent({ type: "receipt", message: event.message });
 					break;
 				case "capability_start":
 					await this.options.onEvent({
@@ -1073,9 +1434,14 @@ export class KernelHost {
 	 */
 	private async persistTurn(messages: TranscriptMessage[]): Promise<void> {
 		for (const message of messages.slice(this.persistedMessages)) {
-			if (message.role === "assistant" || message.role === "toolResult") {
+			const isSteering = message.role === "system" && typeof message.content === "string" && message.content.startsWith("[Steering message");
+			if (message.role === "assistant" || message.role === "toolResult" || message.role === "user" || isSteering) {
 				this.store.appendMessage(message);
 				this.transcript.push(message);
+				// A queued steering/follow-up message has now joined the
+				// transcript; drop its in-memory injection copy so the model
+				// does not see it twice (modelContext appends `injected`).
+				if (message.role === "user" || isSteering) this.injected = this.injected.filter((queued) => queued !== message);
 			}
 		}
 		this.persistedMessages = messages.length;
@@ -1141,7 +1507,12 @@ export class KernelHost {
 		const root = resolve(this.cwd);
 		if (target !== root && !target.startsWith(root.endsWith(sep) ? root : root + sep)) return;
 		if (this.isSecretLike(target)) return;
-		this.pendingBefore.set(callId, { path: target, before: existsSync(target) ? this.readForUndo(target) : null });
+		const exists = existsSync(target);
+		let undoBlocked: string | undefined;
+		if (exists) {
+			try { if (statSync(target).size > 1024 * 1024) undoBlocked = "too-large"; } catch { /* readForUndo guards below */ }
+		}
+		this.pendingBefore.set(callId, { path: target, before: exists ? this.readForUndo(target) : null, ...(undoBlocked ? { undoBlocked } : {}) });
 	}
 
 	/** Pair the before bytes with the resulting bytes for this user turn. */
@@ -1152,7 +1523,13 @@ export class KernelHost {
 		const target = resolve(this.cwd, pending.path);
 		const after = existsSync(target) ? this.readForUndo(target) : null;
 		if (after === pending.before) return;
-		this.turnUndo.push({ path: pending.path, before: pending.before, after });
+		this.turnUndo.push({ path: pending.path, before: pending.before, after, ...(pending.undoBlocked ? { undoBlocked: pending.undoBlocked } : {}) });
+		// The change list for the UI takes its before/after from this paired
+		// snapshot — reading the file here (after execution) would record
+		// before ≡ after.
+		if (!this.changes.has(target)) {
+			this.recordChange({ path: target, before: pending.before, after });
+		}
 	}
 
 	/** Persist this turn's undo point in the session tree. */
@@ -1179,25 +1556,32 @@ export class KernelHost {
 		if (typeof target !== "string") return;
 		const path = resolve(this.cwd, target);
 		if (this.changes.has(path)) return;
-		let before: string | null = null;
+		// Fallback for writes captureBefore did not snapshot: the before
+		// image is unknown (null), never silently equal to the after image.
+		let after: string | null = null;
 		try {
-			before = statSync(path).size <= 1024 * 1024 ? readFileSync(path, "utf-8") : "[File over 1 MiB; diff omitted]";
+			after = statSync(path).size <= 1024 * 1024 ? readFileSync(path, "utf-8") : "[File over 1 MiB; diff omitted]";
 		} catch {
-			before = null;
+			after = null;
 		}
-		this.recordChange({ path, before, after: before });
+		this.recordChange({ path, before: null, after });
 	}
 
 	/** Compact after a turn when the context grew past the threshold. */
 	private async compactAfterTurn(): Promise<void> {
+		// Back off after a failure instead of re-attempting (and re-failing)
+		// the summary call after every subsequent turn.
+		if (this.lastCompactionFailureAt && Date.now() - this.lastCompactionFailureAt < 10 * 60_000) return;
 		await this.options.onEvent({ type: "auto_compaction_start" });
 		try {
 			const context = this.modelContext();
 			const before = estimateMessagesTokens(context);
 			const summary = await this.summarize(context);
+			this.lastCompactionFailureAt = 0;
 			this.recordCompaction(context, summary, before);
 			await this.options.onEvent({ type: "auto_compaction_end" });
 		} catch (error) {
+			this.lastCompactionFailureAt = Date.now();
 			await this.options.onEvent({
 				type: "auto_compaction_end",
 				errorMessage: error instanceof Error ? error.message : String(error),

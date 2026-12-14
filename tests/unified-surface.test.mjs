@@ -163,12 +163,12 @@ test('an isolated Chat still writes nothing to the global memory store', async (
 	});
 	assert.ok(extractorCalls >= 1, 'the shared conversation does retain what the user said');
 
-	// A separate conversation is isolated: it has no memory capability, it
+	// An explicitly isolated conversation is tested here: it has no memory capability, it
 	// never asks the extractor, and the store stays as it was.
 	const isolated = fixture(t, async (_model, body, {onChunk}) => {
 		answer(onChunk, 'Noted.');
 	}, {port});
-	await isolated.service.request('open', {cwd: isolated.cwd, trusted: true, permission: 'ask', mode: 'assistant', model: 'fixture', key: 'chat_2'});
+	await isolated.service.request('open', {cwd: isolated.cwd, memoryIsolation:true, trusted: true, permission: 'ask', mode: 'assistant', model: 'fixture', key: 'chat_2'});
 	const resources = await isolated.service.request('resources');
 	assert.deepEqual(resources.activeTools.filter((name) => name.startsWith('memory_')), [], 'an isolated conversation has no memory capability');
 	const before = extractorCalls;
