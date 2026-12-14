@@ -16,13 +16,11 @@ async function start(root){
  migrate(root);
  const token=crypto.randomUUID(),{createRamoWeb,tailscaleAddress}=require('../web/server.cjs');
  let gateway=null,installGateway=null,closing=false,phoneError=null,installError=null;
- // Env wins; otherwise the saved phone port (Settings → Connections → Phone).
- // With no saved section this stays 8787, exactly as before.
- let savedPhonePort=8787;
- try{savedPhonePort=require('./gateway-control.cjs').webPhoneConfig({configPath:path.join(path.dirname(root),'api-providers.json')}).port||8787}catch{}
- const phonePort=Number(process.env.RAMO_WEB_PORT)||savedPhonePort||8787;
+ // Read the saved port at each enable so Turn off → Turn on applies it.
+ const configPath=path.join(path.dirname(root),'api-providers.json');
+ const phonePort=()=>Number(process.env.RAMO_WEB_PORT)||require('./gateway-control.cjs').webPhoneConfig({configPath}).port||8787;
  const installPort=Number(process.env.RAMO_PHONE_LOOPBACK_PORT)||8789;
- const phoneStatus=()=>({running:!!gateway,port:phonePort,...gateway?.address(),error:phoneError,
+ const phoneStatus=()=>({running:!!gateway,port:phonePort(),...gateway?.address(),error:phoneError,
   installPort:installGateway?.address()?.port||null,installError});
  const listen=(server,port,host)=>new Promise((resolve,reject)=>{
   server.once('error',reject);server.listen(port,host,()=>{server.removeListener('error',reject);resolve(server.address().port)});
@@ -43,7 +41,7 @@ async function start(root){
   if(enabled&&!gateway){
    const host=tailscaleAddress();if(!/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(host))throw Error('Tailscale IPv4 required');
    const g=createPhoneGateway();
-   await listen(g,phonePort,host);gateway=g;
+   await listen(g,phonePort(),host);gateway=g;
   }
   if(enabled&&!installGateway){
    const local=createPhoneGateway();

@@ -12,7 +12,7 @@ import '../../ui/design/tokens.css';
 import './web.css';
 import { MemoryPage, SessionsPage, ResourcesSettings, SystemSettings, DiscordSettings, ConnectionsSettings, TextWorkspace, requestJson } from './pages';
 
-type Model = { id: string; label: string; model: string; detail: string; port: number; context: number; online: boolean; ready: boolean; starting?: boolean; startupMessage?: string; endpoint: string; temperature?: number };
+type Model = { id: string; label: string; model: string; detail: string; port?: number; kind?: string; context: number; online: boolean; ready: boolean; starting?: boolean; startupMessage?: string; endpoint: string; temperature?: number };
 type Chat = { memoryIsolation?:boolean; scopeReview?:boolean; revision?:number; id: string; title: string; model: string; thinking: string; permission: string; updated: number; pinned?: boolean; archived?: boolean; cwd?: string; mode?: 'assistant' | 'project'; contextWindow?: number; temperature?: number };
 type ToolCall = { id?: string; name: string; arguments?: unknown };
 type LiveTool = { id: string; name: string; status: string; result?: string };
@@ -26,17 +26,26 @@ type Boot = { models: Model[]; chats: Chat[]; activeId: string; messages: Messag
 type ImageAttachment = { data: string; mimeType: string; name: string };
 type DocumentAttachment = { data: string; mimeType: string; name: string; preparing?: boolean };
 type Page = 'chat' | 'browser' | 'memory' | 'sessions' | 'feed' | 'settings' | 'chat-settings';
-const phoneInstallUrl = 'https://omcslaptop.tail450ce.ts.net:8446/';
-
+class ApiResponseError extends Error {}
+type PhoneSessionState = { authorized: boolean; required: boolean };
+const readPhoneSession = async (): Promise<PhoneSessionState> => {
+  const response = await fetch('/api/phone/session', { cache: 'no-store' });
+  if (!response.ok) throw new Error('Could not check the connection to your PC.');
+  return response.json();
+};
+const checkPhoneSession = () => window.dispatchEvent(new Event('ramo-check-phone-session'));
 const post = async (url: string, body: unknown = {}) => {
   const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || 'Ramo could not complete that request.');
+  if (!response.ok) {
+    if (response.status === 401 && url !== '/api/phone/session') checkPhoneSession();
+    throw new ApiResponseError(data.error || 'Ramo could not complete that request.');
+  }
   return data;
 };
 const errorText = (reason: unknown): string => reason instanceof Error ? reason.message : String(reason);
 const shortModel = (model?: Model) => model?.label || 'Local model';
-const modelState = (model: Model) => model.starting ? 'Starting' : model.ready ? 'Ready' : 'Offline';
+const modelState = (model: Model) => model.kind === 'api' ? 'Cloud' : model.starting ? 'Starting' : model.ready ? 'Ready' : 'Offline';
 const timeLabel = (stamp: number) => new Date(stamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 
 function usePerChat<T>(id:string,empty:T){
@@ -349,6 +358,7 @@ function App() {
   const [chatSearchIds, setChatSearchIds] = useState<Set<string> | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [error, setError] = useState('');
+  const [retries, setRetry] = usePerChat<(() => Promise<void>) | null>(activeId, null);
   const [loading, setLoading] = useState(true);
   const [images, setImages] = usePerChat<ImageAttachment[]>(activeId,[]);
   const [videos, setVideos] = usePerChat<ImageAttachment[]>(activeId,[]);
@@ -467,7 +477,7 @@ function App() {
         setModels((old) => old.map((item) => item.id === event.model ? { ...item, starting: ['starting', 'loading'].includes(event.status), ready: event.status === 'ready' ? true : item.ready, startupMessage: event.message } : item));
         if (['starting', 'loading'].includes(event.status)) setActivity(event.message || 'Starting Unbound v3…');
       }
-      if (event.type === 'agent_start') { setLiveChatId(event.chatId || ''); setBusy(true); setLiveSince(Date.now()); setLiveText(''); setLiveThinking(''); setLiveTools([]); setLiveSegments([]); setChanges([]); setActivity('Thinking locally…'); }
+      if (event.type === 'agent_start') { setLiveChatId(event.chatId || ''); setBusy(true); setLiveSince(Date.now()); setLiveText(''); setLiveThinking(''); setLiveTools([]); setLiveSegments([]); setChanges([]); setActivity('Working on your response…'); }
       if (event.chatId && activeIdRef.current && event.chatId !== activeIdRef.current && ['message_update', 'tool_execution_start', 'tool_execution_update', 'tool_execution_end', 'work_progress'].includes(event.type)) return;
       if (event.type === 'message_update') {
         const delta = event.assistantMessageEvent;
@@ -503,7 +513,7 @@ function App() {
       }
       if (event.type === 'worker_exit') { setBusy(false); setQueuedSends([]); setError('The local Ramo worker disconnected. Restart the web server.'); }
     };
-    events.onerror = () => setActivity('Reconnecting to local Ramo…');
+    events.onerror = () => {setActivity('Reconnecting to Ramo…');checkPhoneSession()};
     return () => events.close();
   }, []);
   useEffect(() => {
@@ -650,7 +660,7 @@ function App() {
     const destinationChat = active;
     const rawDraft = draft;
     const text = rawDraft.trim(); if ((!text && !images.length && !videos.length && !documentFile) || preparing) return;
-    if(!destinationChat||pendingNew.current)return;
+    if(!destinationChat||pendingNew.current||retries)return;
     const queued=busy&&liveChatId===destinationChat.id;
     if(queued&&queue==='steer'&&(images.length||videos.length||documentFile))return setError('Steering accepts text only.');
     let materializedId = '';
@@ -673,21 +683,66 @@ function App() {
     const optimistic: Message = { role: 'user', text: text || (documentFile ? `Read ${documentFile.name}` : videos.length ? 'Describe the attached video.' : 'Describe the attached image.'), at: Date.now(), images:sentImages, attachments: sentDocument ? [{ name: sentDocument.name, originalCharacters: 0, truncated: false, convertedBy: '', ocrUsed: false }] : sentVideos.map((video) => ({ name: video.name, originalCharacters: 0, truncated: false, convertedBy: '', ocrUsed: false })) };
     if (!queued) setMessages((old) => [...old, optimistic]);
     setDocumentFile(null);setImages([]);setVideos([])
-    if (!queued) { setBusy(true); setLiveText(''); setLiveThinking(''); setLiveTools([]); setLiveSegments([]); setLiveSegments([]); setLiveChatId(materializedId || destinationChat.id || ''); }
-    setActivity(queued ? 'Queuing follow-up…' : 'Connecting to the local model…'); setError('');
-    try {
-      const data = await post('/api/chat', { chatId:destination,taskId:taskId.current,requestId,expectedRevision:destinationChat.revision||0,text, images: sentImages.map(({ data, mimeType }) => ({ data, mimeType })), videos: sentVideos.map(({ data, mimeType, name }) => ({ data, mimeType, name })), document: sentDocument, queue: queued ? queue : undefined });
-      finishDraft(true);
-      if(activeIdRef.current!==destination)return;
-      if (data.messages) {setMessages(data.messages);if(data.context)setContext(data.context);setCompactionCount(data.compaction?.count||0)}
-      else if(queued)setQueuedSends(old=>[...old,{mode:queue,text}]);
-      setChats(old=>old.map(c=>c.id===data.chat.id?data.chat:c));
-    } catch(reason){
-      finishDraft(false);setDocumentFile(old=>old||sentDocument,destination);setImages(old=>old.length?old:sentImages,destination);setVideos(old=>old.length?old:sentVideos,destination)
+    if (!queued) { setBusy(true); setLiveText(''); setLiveThinking(''); setLiveTools([]); setLiveSegments([]); setLiveChatId(destination); }
+    setActivity(queued ? 'Queuing follow-up…' : 'Connecting to the selected model…'); setError('');
+    if (queued) setQueuedSends(old=>[...old,{mode:queue,text}]);
+    // Keep the same payload and request ID until acceptance is known. A
+    // response can be lost after the gateway has already started the turn.
+    const payload = { chatId:destination,taskId:taskId.current,requestId,expectedRevision:destinationChat.revision||0,text, images: sentImages.map(({ data, mimeType }) => ({ data, mimeType })), videos: sentVideos.map(({ data, mimeType, name }) => ({ data, mimeType, name })), document: sentDocument, queue: queued ? queue : undefined };
+    const reconcile = async () => {
+      if (payload.queue === 'steer') return null; // a steer is not a separate turn
+      const response = await fetch('/api/chat/delivery?' + new URLSearchParams({ chatId:destination, requestId }), {cache:'no-store'});
+      if (!response.ok) throw new Error('Could not check whether the message arrived.');
+      return (await response.json()).task as {id:string;status:string;reason?:string} | null;
+    };
+    const recovered = async (task: {id:string;status:string;reason?:string}) => {
+      finishDraft(true);setRetry(null,destination);
+      if (activeIdRef.current!==destination)return;
+      const inProgress = ['queued','preparing','running','cancelling'].includes(task.status);
+      taskId.current = inProgress ? task.id : '';
+      setBusy(inProgress);
+      setLiveChatId(inProgress ? destination : '');
+      setActivity(inProgress ? 'Message received' : '');
+      setError(['failed','interrupted','cancelled'].includes(task.status) ? (task.reason || 'The turn did not finish. Check the conversation before sending again.') : '');
+      if (!inProgress) await refreshFromServer();
+    };
+    const definitiveFailure = (reason:unknown) => {
+      setRetry(null,destination);
+      if (queued && activeIdRef.current===destination) setQueuedSends(items=>items.filter(item=>item.text!==text || item.mode!==queue));
+      finishDraft(false);setDocumentFile(old=>old||sentDocument,destination);setImages(old=>old.length?old:sentImages,destination);setVideos(old=>old.length?old:sentVideos,destination);
       if(activeIdRef.current===destination){setError(errorText(reason));setMessages(old=>old.filter(m=>m!==optimistic))}
-    } finally {
-      if(activeIdRef.current===destination&&!queued&&!taskId.current){setBusy(false);setLiveText('');setLiveThinking('');setLiveTools([]);setLiveSegments([]);setActivity('')}
-    }
+    };
+    let sending = false;
+    const deliver = async (retry = false) => {
+      if (sending) return;
+      sending = true;
+      try {
+        if (retry) { const prior = await reconcile(); if (prior) { await recovered(prior); return; } }
+        const data = await post('/api/chat', payload);
+        finishDraft(true);setRetry(null,destination);
+        if(activeIdRef.current!==destination)return;
+        if (data.messages) {setMessages(data.messages);if(data.context)setContext(data.context);setCompactionCount(data.compaction?.count||0)}
+        setChats(old=>old.map(c=>c.id===data.chat.id?data.chat:c));
+        setError('');
+      } catch(reason) {
+        if (reason instanceof ApiResponseError) definitiveFailure(reason);
+        else {
+          const prior = await reconcile().catch(() => null);
+          if (prior) await recovered(prior);
+          else if (payload.queue === 'steer') {
+            finishDraft(true); // no automatic replay for an unacknowledged steer
+            if(activeIdRef.current===destination)setError('Connection lost while steering. Check the running response before sending that instruction again.');
+          } else {
+            setRetry(() => () => deliver(true),destination);
+            if(activeIdRef.current===destination)setError('Connection lost. Check delivery before sending again.');
+          }
+        }
+      } finally {
+        sending = false;
+        if(activeIdRef.current===destination&&!queued&&!taskId.current){setBusy(false);setLiveText('');setLiveThinking('');setLiveTools([]);setLiveSegments([]);setActivity('')}
+      }
+    };
+    await deliver();
   };
   const abort=async()=>{try{await post('/api/abort',{taskId:taskId.current});setActivity('Stopping…')}catch(reason){setError(errorText(reason))}};
   const attach = async (files: FileList | null) => {
@@ -713,6 +768,8 @@ function App() {
       }
       const nonImages = selected.filter((file) => !file.type.startsWith('image/'));
       if (nonImages.length > 1) throw new Error('Attach one document at a time.');
+      if (nonImages.length && nonImages.length !== selected.length) throw new Error('Choose a document or photos, not both. No files were attached.');
+      if (!nonImages.length && images.length + selected.length > 4) throw new Error('Attach at most four photos. No photos were added.');
       if (nonImages.length && images.length) throw new Error('Remove the images before attaching a document.');
       if (nonImages.length && documentFile) throw new Error('Remove the current document first.');
       const imageFiles = nonImages.length ? [] : selected.slice(0, 4 - images.length);
@@ -768,7 +825,6 @@ function App() {
             </div>}
           </div>)}
       </div>
-      {location.protocol === 'http:' && <a className="web-install-link" href={phoneInstallUrl}>Open installable Ramo ↗</a>}
       <div className="web-drawer-bottom">
         <button className="web-drawer-gear" aria-label="Settings" onClick={() => { setPage('settings'); setDrawer(false); }}><Icon name="settings" /></button>
         <label className="web-drawer-search"><Icon name="search" /><input value={chatQuery} onChange={(event) => setChatQuery(event.target.value)} placeholder="Search" aria-label="Search chats" spellCheck={false} /></label>
@@ -811,6 +867,7 @@ function App() {
         {error && <div className="web-notice" role="alert">{error}<button onClick={() => setError('')} aria-label="Dismiss">×</button></div>}
       </main>
       <footer className="web-composer-wrap">
+        {retries && <button className="web-action-link" onClick={() => void retries()}>Check delivery and retry</button>}
         {queuedSends.length > 0 && <div className="web-queued-list" aria-label="Queued messages">
           <span className="web-queued-head">{queuedSends.length} queued</span>
           {queuedSends.map((item, index) => <span key={`${index}-${item.text.slice(0, 16)}`} className={`web-queued-item ${item.mode}`} title={item.text}>{item.mode === 'steer' ? 'Steer' : 'Queue'} · {item.text}</span>)}
@@ -824,7 +881,7 @@ function App() {
           <button className="web-tool-button" aria-label="Attach files" disabled={busy || preparing} onClick={() => fileRef.current?.click()}><Icon name="plus" /></button>
           <textarea ref={inputRef} rows={1} value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Ask Ramo…" aria-label="Ask Ramo" enterKeyHint="send" onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } }} />
           {busy && (!liveChatId || liveChatId === active?.id) && <button className="web-send stop" aria-label="Stop response" onClick={abort}><Icon name="stop" /></button>}
-          <button className="web-send" aria-label={busy ? 'Send follow-up' : 'Send'} disabled={!draft.trim() && !images.length && !videos.length && !documentFile} onClick={() => send()}><Icon name="up" /></button>
+          <button className="web-send" aria-label={busy ? 'Send follow-up' : 'Send'} disabled={!!retries || preparing || (!draft.trim() && !images.length && !videos.length && !documentFile)} onClick={() => send()}><Icon name="up" /></button>
         </div>
         {busy && <div className="web-composer-tools"><select className="web-queue" aria-label="Follow-up mode" value={queue} onChange={event=>setQueue(event.target.value as 'follow'|'steer')}><option value="follow">Queue</option><option value="steer">Steer</option></select></div>}
         {model?.starting && <p className="web-composer-caption" role="status">Loading the model…</p>}
@@ -867,7 +924,7 @@ function App() {
       <details className="web-setting-section"><summary>Documents</summary><TextWorkspace /></details>
       <section><div className="web-settings-kicker">APPEARANCE</div><h2>Theme</h2><div className="web-segmented"><button aria-pressed={theme === 'graphite'} onClick={() => setTheme('graphite')}>Graphite</button><button aria-pressed={theme === 'paper'} onClick={() => setTheme('paper')}>Paper</button></div></section>
       <details className="web-setting-section"><summary>Install on your phone</summary>
-        {location.protocol === 'http:' && <p><a className="web-install-link" href={phoneInstallUrl}>Open installable Ramo</a> over HTTPS first.</p>}
+        {location.protocol === 'http:' && <p>This connection may only support a home-screen shortcut. Use your own HTTPS address if you have configured one, then open this page again.</p>}
         <p>On Android, open Brave’s menu, tap Add to Home screen, then choose Install when available. If Brave only offers Create shortcut, use Chrome’s Install app option for a standalone window.</p>
         <p>On iPhone, use Safari’s Share menu and tap Add to Home Screen.</p>
       </details>
@@ -881,7 +938,51 @@ function App() {
   </div>;
 }
 
-createRoot(document.getElementById('root')!).render(<RamoDialogProvider><App /></RamoDialogProvider>);
+function PhoneSession() {
+  const [authorized, setAuthorized] = useState<boolean | null>(null);
+  const [code, setCode] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const sequence = useRef(0);
+  const check = useCallback(async () => {
+    const revision = ++sequence.current;
+    try {
+      const state = await readPhoneSession();
+      if (revision === sequence.current) { setAuthorized(state.authorized);setNotice(''); }
+    } catch (reason) { if (revision === sequence.current) setNotice(errorText(reason)); }
+  }, []);
+  useEffect(() => {
+    void check();
+    const refresh = () => { void check(); };
+    window.addEventListener('ramo-check-phone-session', refresh);
+    return () => window.removeEventListener('ramo-check-phone-session', refresh);
+  }, [check]);
+  const login = async (event: React.FormEvent) => {
+    event.preventDefault();setBusy(true);setNotice('');
+    try { const state = await post('/api/phone/session', {code});sequence.current++;setCode('');setAuthorized(state.authorized); }
+    catch (reason) { setNotice(errorText(reason)); }
+    finally { setBusy(false); }
+  };
+  // Keep the mounted chat and its pending deliveries intact when a sign-in
+  // expires. Hide it while prompting again instead of throwing away drafts.
+  const [opened, setOpened] = useState(false);
+  useEffect(() => { if (authorized) setOpened(true); }, [authorized]);
+  return <>
+    {opened && <div hidden={!authorized}><App /></div>}
+    {!authorized && <main className="web-settings">
+      <h1>Connect to Ramo</h1>
+      {authorized === false ? <form onSubmit={login}>
+        <p>Enter the phone access code you set in Ramo on your PC under Settings → Connections.</p>
+        <label className="web-field">Phone access code <input type="password" autoComplete="current-password" value={code} onChange={event=>setCode(event.target.value)} /></label>
+        <button className="web-action-link" type="submit" disabled={busy || !code.trim()}>{busy ? 'Connecting…' : 'Connect'}</button>
+      </form> : <p>Checking connection to your PC…</p>}
+      {notice && <p role="alert">{notice}</p>}
+      {notice && authorized === null && <button className="web-action-link" onClick={() => void check()}>Try again</button>}
+    </main>}
+  </>;
+}
+
+createRoot(document.getElementById('root')!).render(<RamoDialogProvider><PhoneSession /></RamoDialogProvider>);
 if (window.isSecureContext && 'serviceWorker' in navigator) {
   void navigator.serviceWorker.register('/sw.js').catch(()=>{});
 }

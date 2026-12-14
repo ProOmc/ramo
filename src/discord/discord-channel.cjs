@@ -27,6 +27,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const {readSettings} = require('../runtime/settings-store.cjs');
 const { allAttachmentsOf, isImageAttachment, isAudioAttachment } = require('./discord-media.cjs');
 
 const DISCORD_LIMIT = 2000;
@@ -42,7 +43,7 @@ function loadDiscordConfig(options = {}) {
   const configPath = options.configPath || '';
   if (configPath) {
     try {
-      const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      const data = readSettings(configPath, {secretCodec: options.secretCodec});
       const section = data && typeof data === 'object' ? data.discord : null;
       if (section && typeof section === 'object') {
         appId = String(section.appId || '').trim();

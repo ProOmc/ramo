@@ -80,6 +80,15 @@ contextBridge.exposeInMainWorld('ramoDesktop', Object.freeze({
     downloadOllama:()=>ipcRenderer.invoke('ramo:setup:ollama-download'),
     browseOllamaModels:()=>ipcRenderer.invoke('ramo:setup:ollama-library'),
     startOllama:()=>ipcRenderer.invoke('ramo:setup:ollama-start'),
+    pullStarter:port=>ipcRenderer.invoke('ramo:setup:pull-starter',port),
+    cancelPull:()=>ipcRenderer.invoke('ramo:setup:cancel-pull'),
+    testLocal:(port,model)=>ipcRenderer.invoke('ramo:setup:test-local',port,model),
+    onPullProgress:callback=>{
+      if(typeof callback!=='function')return ()=>{};
+      const handler=(_event,packet)=>callback(packet);
+      ipcRenderer.on('ramo:setup:pull-progress',handler);
+      return ()=>ipcRenderer.removeListener('ramo:setup:pull-progress',handler);
+    },
   }),
   apiProviders:Object.freeze({
     list:()=>ipcRenderer.invoke('ramo:api-providers:list'),

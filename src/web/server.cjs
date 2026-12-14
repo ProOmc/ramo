@@ -16,6 +16,8 @@ const { validateImages, validateVideos, VIDEO_MAX_BYTES, VIDEO_MAX_COUNT, hasIma
 let MODELS = null;
 let PRIVATE_TIERS = null;
 try { ({ MODELS, PRIVATE_TIERS } = require('../runtime/self-eval-pc-models.cjs')); } catch { /* public build: no private bench profiles */ }
+const { createPhoneSessions, equal, samePhoneOrigin } = require('../runtime/phone-session.cjs');
+const { readModelCatalogue } = require('../runtime/model-catalogue.cjs');
 const sampling = require('../runtime/sampling.cjs');
 const { createModelLock } = require('../runtime/model-lock.cjs');
 const { readFeed } = require('../runtime/feed-read.cjs');
@@ -205,6 +207,7 @@ function modelRows() {
 }
 
 function probe(model) {
+  if (model.kind === 'api') return Promise.resolve({ online: true, ready: true, context: model.context });
   return new Promise((resolve) => {
     const req = http.get({ host: '127.0.0.1', port: model.port, path: model.kind === 'ollama' ? '/api/tags' : '/v1/models', timeout: 1800, agent: false }, (res) => {
       let raw = '';
@@ -407,11 +410,17 @@ function json(res, status, value) {
 
 function createRamoWeb(options = {}) {
   const clients = new Set();
+  const dataDir = options.dataDir || DATA_DIR;
   const {createTasks}=require('../runtime/task-manager.cjs');
   const tasks=createTasks(options.dataDir||DATA_DIR,event=>{for(const res of clients)res.write('data: '+JSON.stringify(event)+'\n\n')});
   const hostTools=()=>[...webTools.declarations,...sessionTools.declarations.filter(t=>!webTools.declarations.some(w=>w.name===t.name))];
   const aliases={qwen4basalt:'qwen4-basalt',qwen4:'qwen4-35b-a3b',unbound:'inkling-unbound-v3-polystrata',qwen36:'qwen36-35b'};
-  function resolveId(id){return aliases[id]||models.find(m=>m.model.replace(/:latest$/,'')===String(id).replace(/^ollama:/,'').replace(/:latest$/,''))?.id||id}
+  function resolveId(id){
+    if (models.some(row => row.id === id)) return id;
+    const alias = aliases[id];
+    if (models.some(row => row.id === alias)) return alias;
+    return models.find(row => row.model.replace(/:latest$/, '') === String(id).replace(/^ollama:/, '').replace(/:latest$/, ''))?.id || id;
+  }
   function assertIdle(){if(tasks.active||opening||generating)throw Error('Wait for the current operation to finish.')}
   let sample=null;
   function cachedGpu(){
@@ -419,13 +428,29 @@ function createRamoWeb(options = {}) {
    return sample.value;
   }
   const browserSessions = new Map();
-  const models = modelRows().filter(m=>m.port!==11439);
+  const models = [];
+  const configPath = path.join(path.dirname(dataDir), 'api-providers.json');
+  const privateTiers = {fast:'fast','inkling-unbound-v3-polystrata':'smart','qwen4-35b-a3b':'superSmart'};
+  const presets = options.modelPresets || (MODELS ? modelRows().filter(m=>m.port!==11439).map(m=>({...m,tier:privateTiers[m.id]})) : []);
+  const refreshCatalogue = () => {
+    const rows = readModelCatalogue(configPath, presets);
+    const existing = new Map(models.map(row => [row.id + ':' + row.port, row]));
+    models.splice(0, models.length, ...rows.map(row => {
+      const current = existing.get(row.id + ':' + row.port);
+      return current ? Object.assign(current, row) : row;
+    }));
+    return models;
+  };
+  const defaultModelId = () => {
+    const available = refreshCatalogue();
+    return available.find(row => row.tiers.includes('fast'))?.id || available[0]?.id || '';
+  };
+  refreshCatalogue();
   const pendingApprovals = new Map();
   let opening = null;
   let unboundStartup = { status: 'idle', message: '' };
   let activeSessionId = null;
   let thinkingDefault = 'on';
-  const dataDir = options.dataDir || DATA_DIR;
   fs.mkdirSync(path.join(dataDir, 'assistant'), { recursive: true });
   const unboundLauncher = createUnboundLauncher({
     logFile: path.join(dataDir, 'unbound-startup.log'),
@@ -538,9 +563,8 @@ function createRamoWeb(options = {}) {
       return await localChat(`http://127.0.0.1:${model.port}/v1/chat/completions`, payload, options);
       } finally { modelLock.release(); }
     };
-  const apiModels=[];
   const service = options.service || new WorkService({
-    appDir: process.env.RAMO_APP_DIR || path.join(ROOT, 'app'), dataDir, models: async () => [...models,...apiModels],
+    appDir: process.env.RAMO_APP_DIR || path.join(ROOT, 'app'), dataDir, models: async () => refreshCatalogue(),
     hostTool: (name, args) => {
       if (sessionTools.declarations.some(d => d.name === name)) return sessionTools.execute(name, args, activeSessionId);
       return webTools.execute(name, args,tasks.active);
@@ -566,24 +590,38 @@ function createRamoWeb(options = {}) {
     runningSignal=new AbortController();
     try{return await fn(task)}finally{runningSignal=null;generating=null;liveSegments=[]}
   });
-  // Optional bearer-token gate for the API/WS surface. Unset by default
-  // (the gateway binds Tailscale-only and this is the owner’s private host);
-  // set RAMO_WEB_TOKEN to require `Authorization: Bearer <token>` (or
-  // ?token= for the WebSocket upgrade) on every /api/ route. Static
-  // assets stay open so the client shell can load and prompt for it.
-  const integrationsPath = () => path.join(path.dirname(dataDir), 'api-providers.json');
-  // Env wins; otherwise the token saved in Settings → Connections → Phone.
-  // With neither set there is no token gate, exactly as before.
+  // The desktop service keeps its own bearer token. On the phone endpoint,
+  // authenticate explicit login via a short-lived, revocable browser cookie.
+  // Never accept credentials in URLs (they can leak into browser histories).
+  const integrationsPath = () => configPath;
+  const phoneSessions = createPhoneSessions();
   const webToken = () => {
     const fromEnv = String(process.env.RAMO_WEB_TOKEN || '').trim();
-    if (fromEnv) return fromEnv;
-    try { return String(integrations.readConfig(integrationsPath()).webPhone?.token || '').trim(); } catch { return ''; }
+    return fromEnv || String(integrations.readConfig(integrationsPath()).webPhone?.token || '').trim();
   };
-  const isAuthorized = (req, url) => {
+  const isAuthorized = req => {
     const expected = req.phone ? webToken() : options.token || webToken();
     if (!expected) return true;
-    if (String(req.headers?.authorization || '') === `Bearer ${expected}`) return true;
-    return String(url.searchParams.get('token') || '') === expected;
+    if (equal(String(req.headers?.authorization || ''), `Bearer ${expected}`)) return true;
+    return !!req.phone && phoneSessions.allows(expected, req.headers?.cookie);
+  };
+  const phoneSessionRequest = async (req, res) => {
+    if (!req.phone) return json(res, 200, { authorized: isAuthorized(req), required: false });
+    const expected = webToken();
+    if (req.method === 'GET') return json(res, 200, { authorized: isAuthorized(req), required: !!expected });
+    if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
+    if (!samePhoneOrigin(req)) return json(res, 403, { error: 'Open Ramo directly to sign in.' });
+    const body = await readJson(req, 8192);
+    const secure = !!req.socket.encrypted || (req.socket.remoteAddress === '127.0.0.1' && String(req.headers.origin || '').startsWith('https://'));
+    if (body.signOut === true) {
+      res.setHeader('Set-Cookie', phoneSessions.clear(secure));
+      return json(res, 200, { authorized: false, required: !!expected });
+    }
+    if (!expected) return json(res, 200, { authorized: true, required: false });
+    if (phoneSessions.rateLimited()) return json(res, 429, { error: 'Too many attempts. Wait a minute and try again.' });
+    if (!phoneSessions.accepts(expected, String(body.code || '').trim())) return json(res, 401, { error: 'That code doesn’t match. Check Settings → Connections on your PC.' });
+    res.setHeader('Set-Cookie', phoneSessions.cookie(expected, secure));
+    return json(res, 200, { authorized: true, required: true });
   };
   const liveStringify = (value) => { try { return typeof value === 'string' ? value : JSON.stringify(value || '').slice(0, 2000); } catch { return ''; } };
   const liveAppendText = (kind, text) => {
@@ -670,7 +708,7 @@ function createRamoWeb(options = {}) {
   const deliverPrompt=async ({ automation, text, sessionId, parent, requestId }) => withTurnLock(async () => {
       const home = path.join(dataDir, 'assistant');
       fs.mkdirSync(home, { recursive: true });
-      const model = modelFor({model:automation.model||models[0].id});
+      const model = modelFor({model:automation.model||defaultModelId()});
       const promptText = automation.discord ? `${text}\n\n(Note: your reply will be delivered to the owner on Discord by the harness — do not try to post it yourself.)` : text;
       const opened = await service.request('open', { key: `automation-${automation.id}`, cwd: home, mode: 'assistant', trusted: true, model: model.id, sessionId: sessionId || undefined, permission: 'full', memoryIsolation: false,hostTools:hostTools() });
       activeSessionId=opened.sessionId;
@@ -702,7 +740,7 @@ function createRamoWeb(options = {}) {
       }
       if (generating?.chatId === `automation-${automation.id}`) generating = null;
       return { state,sessionId: state?.sessionId || opened.sessionId };
-    },{source:'automation',parent,requestId,chatId:'automation-'+automation.id,text,model:automation.model||models[0].id,payload:{text,automation,sessionId}});
+    },{source:'automation',parent,requestId,chatId:'automation-'+automation.id,text,model:automation.model||defaultModelId(),payload:{text,automation,sessionId}});
   const feedRoot = path.join(dataDir, 'feed');
   const readFeedMemory = () => {
     const folder = path.join(dataDir, 'memory');
@@ -884,13 +922,16 @@ function createRamoWeb(options = {}) {
   // card, and Discord is used away from home. Desktop/web default stays
   // Unbound; /model can still switch any Discord session.
   const DISCORD_DEFAULT_MODEL_ID = 'qwen4-basalt';
-  const discordDefaultModel = models.find((model) => model.id === DISCORD_DEFAULT_MODEL_ID) || models[0];
+  const discordDefaultModel = () => {
+    const fallbackId = defaultModelId();
+    return models.find(model => model.id === DISCORD_DEFAULT_MODEL_ID) || models.find(model => model.id === fallbackId);
+  };
   async function discordFindOrCreateChat(request) {
     const chats = await getChatList();
     let chat = chats.find((item) => item.id === discordMap[request.channelKey]);
     if (!chat) {
       const now = Date.now();
-      chat = { id: 'pending', title: `Discord · ${request.isDM ? request.username : (request.channelName || 'channel')}`, model: discordDefaultModel.id, thinking: 'on', permission: 'full', sessionId: null, created: now, updated: now };
+      chat = { id: 'pending', title: `Discord · ${request.isDM ? request.username : (request.channelName || 'channel')}`, model: discordDefaultModel()?.id || '', thinking: 'on', permission: 'full', sessionId: null, created: now, updated: now };
       const opened = await openActive(chat, { sharedMemory: true });
       chat.id = opened.sessionId;
       chat.sessionId = opened.sessionId;
@@ -911,8 +952,8 @@ function createRamoWeb(options = {}) {
   const discordChannel = createDiscordChannel({
     config: discordConfig,
     exchangesFile: path.join(dataDir, 'discord-exchanges.json'),
-    models: models.map((model) => ({ id: model.id, label: model.label })),
-    presenceText: discordDefaultModel?.label || '',
+    get models() { return refreshCatalogue().map(({id,label}) => ({id,label})); },
+    get presenceText() { return discordDefaultModel()?.label || ''; },
     logger: (...args) => console.error('[discord]', ...args),
     chat: async (request) => withTurnLock(async () => {
       const { channelKey, username, text, isDM, guildName, channelName, timestamp } = request;
@@ -1150,7 +1191,7 @@ function createRamoWeb(options = {}) {
       return withTurnLock(async()=>{
       if (name === 'new') {
         const now = Date.now();
-        const chat = { id: 'pending', title: `Discord · ${isDM ? username : (channelName || 'channel')}`, model: discordDefaultModel.id, thinking: 'on', permission: 'full', sessionId: null, created: now, updated: now };
+        const chat = { id: 'pending', title: `Discord · ${isDM ? username : (channelName || 'channel')}`, model: discordDefaultModel()?.id || '', thinking: 'on', permission: 'full', sessionId: null, created: now, updated: now };
         const opened = await openActive(chat, { sharedMemory: true });
         chat.id = opened.sessionId;
         chat.sessionId = opened.sessionId;
@@ -1166,7 +1207,7 @@ function createRamoWeb(options = {}) {
         return { text: 'Restored the reverted turn.' };
       }
       if (name === 'model') {
-        const model = models.find((item) => item.id === args.profile);
+        const model = refreshCatalogue().find((item) => item.id === args.profile);
         if (!model) return { text: 'That model profile is not available.' };
         chat.model = model.id;chat.revision=(chat.revision||0)+1;
         chat.updated = Date.now();
@@ -1331,7 +1372,7 @@ function createRamoWeb(options = {}) {
   // Presence follows work from ANY frontend: dnd while any source generates,
   // online when idle, offline when the bot is stopped (client destroyed).
   const presenceSources = new Set();
-  const discordPresenceLabel = () => discordDefaultModel?.label || 'Ramo';
+  const discordPresenceLabel = () => discordDefaultModel()?.label || 'Ramo';
   const refreshDiscordPresence = () => {
     if (!discordRunning) return;
     const working = presenceSources.size > 0;
@@ -1553,7 +1594,13 @@ function createRamoWeb(options = {}) {
     }
   }
 
-  const modelFor = (chat) => models.find((model) => model.id === resolveId(chat.model)) || (()=>{throw Error('Unavailable model: '+chat.model)})();
+  const modelFor = chat => {
+    const id = chat.model ? resolveIdAfterRefresh(chat.model) : defaultModelId();
+    const selected = models.find(model => model.id === id);
+    if (!selected) throw Error(chat.model ? 'This model is unavailable. Choose another in Chat settings.' : 'Set up a model in Ramo on your PC first.');
+    return selected;
+  };
+  function resolveIdAfterRefresh(id) { refreshCatalogue(); return resolveId(id); }
 
   // The browser window and the desktop window are the same agent: the chat
   // list unions the kernel sessions on disk with the shared registry the
@@ -1583,6 +1630,7 @@ function createRamoWeb(options = {}) {
   }
 
   async function getChatList() {
+    const fallbackModel = defaultModelId();
     const rawSessions = await service.request('sessions', { all: true });
     // Sessions crossing the worker JSON boundary arrive with ISO-string
     // dates; revive them so downstream .getTime() calls cannot throw
@@ -1614,7 +1662,7 @@ function createRamoWeb(options = {}) {
       const base = meta || {
         id: session.id,
         title: session.firstMessage ? session.firstMessage.slice(0, 72) : 'New conversation',
-        model: MODEL_IDS[0],
+        model: fallbackModel,
         thinking: 'on',
         permission: 'full',
         sessionId: session.id,
@@ -1650,7 +1698,7 @@ function createRamoWeb(options = {}) {
       chats.push({
         id: entry.id,
         title: entry.title || 'New conversation',
-        model:resolveId(entry.model||MODEL_IDS[0]),memoryIsolation:!!entry.memoryIsolation,temperature:entry.temperature,contextWindow:entry.contextWindow,revision:entry.revision||0,draft:entry.draft,
+        model:resolveId(entry.model||fallbackModel),memoryIsolation:!!entry.memoryIsolation,temperature:entry.temperature,contextWindow:entry.contextWindow,revision:entry.revision||0,draft:entry.draft,
         thinking: entry.thinking || 'on',
         permission: entry.permission || 'full',
         pinned: !!entry.pinned,
@@ -1668,7 +1716,7 @@ function createRamoWeb(options = {}) {
     // desktop `main` chat (id included) is the same main conversation.
     if (chats.length === 0) {
       const now = Date.now();
-      chats.push({ id: 'main', title: 'Saved conversation', model: MODEL_IDS[0], thinking: 'on', permission: 'full', sessionId: null, created: now, updated: now, isMain: true });
+      chats.push({ id: 'main', title: 'Saved conversation', model: fallbackModel, thinking: 'on', permission: 'full', sessionId: null, created: now, updated: now, isMain: true });
     } else {
       const oldest = chats.reduce((a, b) => a.created < b.created ? a : b);
       for (const chat of chats) chat.isMain = chat.id === 'main' || (chat.sessionId != null && chat.sessionId === oldest.sessionId);
@@ -1715,8 +1763,9 @@ function createRamoWeb(options = {}) {
     try { return await operation; } finally { if (opening === operation) opening = null; }
   }
   async function refreshModelStatus() {
-    const status = await Promise.all(models.map(probe));
-    models.forEach((model, index) => {
+    const snapshot = [...refreshCatalogue()];
+    const status = await Promise.all(snapshot.map(probe));
+    snapshot.forEach((model, index) => {
       Object.assign(model, status[index]);
       if (model.id === 'inkling-unbound-v3-polystrata') {
         model.starting = ['starting', 'loading'].includes(unboundStartup.status);
@@ -1877,10 +1926,7 @@ function createRamoWeb(options = {}) {
       if(params.rows?.length)require('../runtime/task-manager.cjs').atomic(file,rows);
       return rows;
     }
-    if(method==='models'){
-      apiModels.splice(0,apiModels.length,...(params.api||[]));
-      return [...models.map(m=>({...m,tier:({fast:'fast','inkling-unbound-v3-polystrata':'smart','qwen4-35b-a3b':'superSmart'})[m.id]})),...apiModels];
-    }
+    if(method==='models')return refreshCatalogue();
     if(method==='state'&&(!owner||owner.key!==params.chatId||owner.sessionId!==activeSessionId))return null;
     if(method==='changes'&&(!owner||owner.sessionId!==activeSessionId))return [];
     if(method==='abort'||(method==='prompt'&&params.queue==='steer')){
@@ -1893,12 +1939,13 @@ function createRamoWeb(options = {}) {
     if(method==='uiResponse')return service.request(method,params);
     if(method==='open'||method==='prompt'){
       if(!owner?.key)throw Error('Choose a chat before sending');
+      refreshCatalogue();
       const model=resolveId(owner.model);
       const open=async()=>{
         const row=readRegistry(dataDir).find(r=>r.id===owner.key);
         if(row?.deleted)throw Error('Conversation was deleted');
         if(row&&owner.revision!==undefined&&(row.revision||0)!==owner.revision)throw Error('This chat changed. Reload and review its settings.');
-        if(![...models,...apiModels].some(m=>m.id===model))throw Error('Model unavailable: '+model);
+        if(!refreshCatalogue().some(m=>m.id===model))throw Error('Model unavailable: '+model);
         if(row?.sessionId&&owner.sessionId&&owner.sessionId!==row.sessionId)throw Error('Chat session changed. Reload before sending.');
         const state=await service.request('open',{...owner,sessionId:owner.sessionId||row?.sessionId,contextWindow:owner.research?owner.contextWindow:row?.contextWindow||owner.contextWindow,generation:{...owner.generation,...(Number.isFinite(row?.temperature)?{temperature:row.temperature}:{})},model,hostTools:hostTools(),memoryIsolation:row?.memoryIsolation??owner.memoryIsolation??false});
         activeSessionId=state.sessionId;
@@ -1938,7 +1985,7 @@ function createRamoWeb(options = {}) {
     }
     if(route==='/api/core')return json(res,200,await coreStatus());
     if(route==='/api/tasks')return json(res,200,tasks.list().filter(t=>t.source!=='control'));
-    if(route==='/api/models')return json(res,200,models);
+    if(route==='/api/models')return json(res,200,refreshCatalogue());
     if(route==='/api/chats')return json(res,200,await getChatList());
     const action=route.match(/^\/api\/tasks\/([^/]+)\/(stop|dismiss|resume|prioritize)$/);
     if(action&&req.method==='POST')return json(res,200,action[2]==='stop'?await stopTask(action[1]):action[2]==='resume'?await resumeTask(action[1]):tasks.control(action[1],action[2]));
@@ -2138,8 +2185,11 @@ function createRamoWeb(options = {}) {
       } catch {}
       const chats = await getChatList();
       const previous = getActiveChat(chats);
+      refreshCatalogue();
+      const selectedModel = models.find(m=>m.id===body.model || (!body.model && m.id===previous.model))?.id || (!body.model ? defaultModelId() : '');
+      if(!selectedModel) throw Error(body.model ? 'Choose an available model in Chat settings.' : 'Set up a model in Ramo on your PC first.');
       const now = Date.now();
-      const chat = { id: 'pending', title: 'New conversation', model: models.some((m) => m.id === body.model) ? body.model : previous.model, thinking: 'on', permission: 'full', sessionId: null, created: now, updated: now, isMain: !chats.some((item) => item.sessionId) };
+      const chat = { id: 'pending', title: 'New conversation', model: selectedModel, thinking: 'on', permission: 'full', sessionId: null, created: now, updated: now, isMain: !chats.some((item) => item.sessionId) };
       // Open and persist a fresh session immediately. A transient id with no
       // session makes the next prompt fall back to the newest existing chat.
       if(body.model&&!models.some(m=>m.id===body.model))throw Error('Unknown model');
@@ -2251,7 +2301,7 @@ function createRamoWeb(options = {}) {
       if(tasks.list().some(t=>t.chatId===chat.id&&['running','preparing','queued'].includes(t.status)))throw Error('Finish this chat’s tasks before changing settings.');
       chat.revision=(chat.revision||0)+1;
       if(body.memoryIsolation!==undefined){chat.memoryIsolation=!!body.memoryIsolation;chat.scopeReview=false}
-      if (body.model !== undefined) { if (!models.some((model) => model.id === body.model)) throw new Error("Choose one of Ramo's pinned local models."); chat.model = body.model; }
+      if (body.model !== undefined) { if (!refreshCatalogue().some((model) => model.id === body.model)) throw new Error('Choose a model configured in Ramo on your PC.'); chat.model = body.model; }
       if (body.thinking !== undefined) { if (!['off', 'on'].includes(body.thinking)) throw new Error('Invalid thinking setting.'); chat.thinking = body.thinking; }
       if (body.permission !== undefined && body.permission !== 'full') throw new Error('Ramo Web uses full local access without approval prompts.');
       if (body.title !== undefined) chat.title = String(body.title).trim().slice(0, 72) || 'New conversation';
@@ -2272,6 +2322,13 @@ function createRamoWeb(options = {}) {
       if (chat.sessionId && (body.permission || body.thinking)) await service.request('settings', { permission: chat.permission, thinking: chat.thinking, mode: chat.mode || 'assistant' });
       const state = (body.cwd !== undefined || body.mode !== undefined || body.contextWindow !== undefined || body.temperature !== undefined) ? await openActive(chat) : null;
       return json(res, 200, { chat: { ...chat, sessionId: undefined }, state, messages: state ? visibleMessages(state) : undefined });
+    }
+    if (req.method === 'GET' && route === '/api/chat/delivery') {
+      const id = url.searchParams.get('requestId');
+      const chatId = url.searchParams.get('chatId');
+      if (!id || !chatId) return json(res, 400, { error: 'A chat and message ID are required.' });
+      const task = tasks.list().find(t => t.source === 'web' && t.chatId === chatId && t.requestId === id);
+      return json(res, 200, { task: task ? { id: task.id, status: task.status, reason: task.reason } : null });
     }
     if (req.method === 'POST' && url.pathname === '/api/chat') {
       // Raised limit: attached videos travel as base64 (~34 MB chars per 25 MB file).
@@ -2331,7 +2388,9 @@ function createRamoWeb(options = {}) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://ramo.local');
     try {
-      if (url.pathname.startsWith('/api/') && !isAuthorized(req, url)) return json(res, 401, { error: 'Unauthorized' });
+      if (url.pathname === '/api/phone/session') return await phoneSessionRequest(req, res);
+      if (req.phone && !['GET', 'HEAD'].includes(req.method) && !samePhoneOrigin(req)) return json(res, 403, { error: 'Open Ramo directly to make changes.' });
+      if (url.pathname.startsWith('/api/') && !isAuthorized(req)) return json(res, 401, { error: 'Unauthorized' });
       if (url.pathname.startsWith('/api/')) return await api(req, res, url);
       if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'Method not allowed' });
       if (url.pathname === '/update-screenshots' || url.pathname === '/update-screenshots/') {
@@ -2397,7 +2456,9 @@ function createRamoWeb(options = {}) {
 
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url || '/', 'http://ramo.local');
-    if (!isAuthorized(req, url)) {
+    let authorized = false;
+    try { authorized = (!req.phone || samePhoneOrigin(req)) && isAuthorized(req); } catch { /* invalid config: fail closed */ }
+    if (!authorized) {
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { refreshApiRegistry } from '../lib/models';
 import { ConnectionsSettings } from '../pages/ConnectionsSettings';
 import appMode from '../../config/app-mode.json';
@@ -14,6 +14,10 @@ interface SetupBridge {
   downloadOllama: () => Promise<void>;
   browseOllamaModels: () => Promise<void>;
   startOllama: () => Promise<OllamaInventory>;
+  pullStarter: (port: number) => Promise<string>;
+  cancelPull: () => Promise<void>;
+  testLocal: (port: number, model: string) => Promise<void>;
+  onPullProgress: (callback: (progress: { phase: 'preparing' | 'downloading' | 'done'; percent: number | null }) => void) => () => void;
 }
 
 const SEARCH_KEYS = [
@@ -168,9 +172,213 @@ export function SetupScreen({ onComplete, embedded = false }: { onComplete?: () 
   </section>;
 }
 
+const CATALOG_ENDPOINTS: Record<string, string> = {
+  openai: 'https://api.openai.com/v1',
+  openrouter: 'https://openrouter.ai/api/v1',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai',
+  nvidia: 'https://integrate.api.nvidia.com/v1',
+};
+const quickError = (error: unknown) => (error instanceof Error ? error.message : String(error))
+  .replace(/^Error invoking remote method '[^']*':\s*(?:[A-Za-z]*Error:\s*)?/, '');
+
+function QuickStart({ onComplete }: { onComplete: () => void }) {
+  const [mode, setMode] = useState<'local' | 'cloud'>('local');
+  const [advanced, setAdvanced] = useState(false);
+  const [port, setPort] = useState(11434);
+  const [inventory, setInventory] = useState<OllamaInventory | null>(null);
+  const [localModel, setLocalModel] = useState('');
+  const [profiles, setProfiles] = useState<ApiProfile[]>([]);
+  const [profileId, setProfileId] = useState('');
+  const [cloud, setCloud] = useState({ provider: 'openai', apiKey: '', model: '' });
+  const [catalogue, setCatalogue] = useState<Array<{ id: string; label?: string }>>([]);
+  const [filter, setFilter] = useState('');
+  const [busy, setBusy] = useState('');
+  const running = useRef(false);
+  const [notice, setNotice] = useState('Checking for Ollama…');
+  const [error, setError] = useState('');
+  const [downloadPercent, setDownloadPercent] = useState<number | null>(null);
+  const api = window.ramoDesktop.apiProviders;
+
+  const checkOllama = useCallback(async (selectedPort: number, preferred?: string) => {
+    if (!Number.isInteger(selectedPort) || selectedPort < 1 || selectedPort > 65535) throw new Error('Enter a valid Ollama port.');
+    const found = await window.ramoDesktop.ollamaModels(selectedPort) as OllamaInventory;
+    setInventory(found);
+    return setLocalModel((current) => {
+      const selected = preferred || current;
+      return found.models.some((row) => row.name === selected) ? selected : (defaults(found.models).fast || '');
+    });
+  }, []);
+
+  const run = useCallback(async (name: string, message: string, action: () => Promise<void>) => {
+    if (running.current) return;
+    running.current = true;
+    setBusy(name);
+    setNotice(message);
+    setError('');
+    try { await action(); }
+    catch (error) { setError(quickError(error)); }
+    finally { setNotice(''); setBusy(''); running.current = false; }
+  }, []);
+
+  useEffect(() => {
+    void run('check', 'Checking for Ollama…', async () => {
+      const saved = await setupBridge().get();
+      setPort(saved.ollamaPort);
+      const found = await api.list() as ApiProfile[];
+      setProfiles(found);
+      if (found.length && saved.tiers.fast?.startsWith('api:')) {
+        setMode('cloud');
+        setProfileId(saved.tiers.fast.slice(4));
+      }
+      await checkOllama(saved.ollamaPort, saved.tiers.fast);
+    });
+  }, [api, checkOllama, run]);
+
+  const complete = async (model: string) => {
+    await setupBridge().save({ complete: true, ollamaPort: port, tiers: { fast: model, smart: model, superSmart: model } });
+    const rawModel = model.startsWith('api:') ? model.slice(4) : model;
+    window.RamoState?.set?.('Assistant Model', rawModel);
+    window.RamoState?.set?.('Research Report Model', rawModel);
+    await refreshApiRegistry(true).catch(() => undefined);
+    onComplete();
+  };
+  const download = () => void run('download', 'Starting the download…', async () => {
+    setDownloadPercent(null);
+    const off = setupBridge().onPullProgress((progress) => {
+      setDownloadPercent(progress.percent);
+      setNotice(progress.phase === 'downloading' ? 'Downloading a model file…' : 'Preparing the model…');
+    });
+    try {
+      const name = await setupBridge().pullStarter(port);
+      await checkOllama(port, name);
+    } finally {
+      off();
+      setDownloadPercent(null);
+    }
+  });
+  const tryLocal = () => void run('test', 'Waiting for a test reply. The first reply can take a minute…', async () => {
+    await setupBridge().testLocal(port, localModel);
+    await complete(localModel);
+  });
+
+  const updateCloud = (value: Partial<typeof cloud>) => {
+    setCloud((current) => ({ ...current, ...value }));
+    if ('provider' in value || 'apiKey' in value) {
+      setCatalogue([]);
+      setFilter('');
+    }
+  };
+  const loadModels = () => void run('models', 'Loading the provider’s model list…', async () => {
+    const result = await api.models({ endpoint: CATALOG_ENDPOINTS[cloud.provider], apiKey: cloud.apiKey.trim() });
+    setCatalogue(Array.isArray(result?.models) ? result.models : []);
+    setFilter('');
+  });
+  const tryCloud = () => void run('test', 'Waiting for a test reply from the provider…', async () => {
+    let id = profileId;
+    let added = false;
+    const provider = profiles.find((profile) => profile.id === id)?.provider || cloud.provider;
+    if (!id) {
+      const before = new Set((await api.list() as ApiProfile[]).map((profile) => profile.id));
+      const rows = await api.save({ ...cloud, name: cloud.model.trim().slice(0, 80), auth: 'bearer' }) as ApiProfile[];
+      const saved = rows.find((row) => !before.has(row.id) && row.provider === cloud.provider && row.providerModel === cloud.model.trim());
+      if (!saved) throw new Error('Could not find the saved model. Check Advanced setup.');
+      id = saved.id;
+      added = true;
+    }
+    try {
+      const requestId = crypto.randomUUID();
+      let answered = false;
+      const off = api.onChunk((packet: { requestId: string; event?: { choices?: Array<{ delta?: { content?: string } }> } }) => {
+        if (packet.requestId === requestId && packet.event?.choices?.some((choice) => choice.delta?.content?.trim())) {
+          answered = true;
+        }
+      });
+      const timeout = window.setTimeout(() => api.abort(requestId), 90_000);
+      try {
+        await api.chat(id, requestId, {
+          messages: [{ role: 'user', content: 'Reply with a short hello.' }],
+          ...(provider === 'openai' ? { max_completion_tokens: 128 } : { max_tokens: 96 }),
+        });
+        if (!answered) throw new Error('No text came back. Choose a chat model and try again.');
+      } finally {
+        window.clearTimeout(timeout);
+        off();
+      }
+    } catch (error) {
+      // Do not leave an unverified profile or its pasted credential behind.
+      if (added) await api.remove(id).catch(() => undefined);
+      throw error;
+    }
+    await complete('api:' + id);
+  });
+
+  if (advanced) return <>
+    <div className="oc-setup-screen"><button type="button" className="oc-shell-button-quiet" onClick={() => setAdvanced(false)}>Back to quick setup</button></div>
+    <SetupScreen onComplete={onComplete} />
+  </>;
+  const localReady = !!inventory?.online && inventory.port === port && inventory.models.some((model) => model.name === localModel);
+  const visibleModels = catalogue.filter((model) => (model.id + ' ' + (model.label || '')).toLowerCase().includes(filter.trim().toLowerCase()));
+  return <section className="oc-setup-screen" aria-label="Ramo quick setup" aria-busy={!!busy}>
+    <div className="oc-setup-heading"><div><h1>Welcome to Ramo</h1><p>Connect one model to start chatting. You can add others later.</p></div></div>
+    <div className="oc-page-row" role="group" aria-label="Where Ramo runs">
+      <button type="button" aria-pressed={mode === 'local'} className={'oc-shell-button' + (mode === 'local' ? ' primary' : '')} disabled={!!busy} onClick={() => { setMode('local'); setError(''); }}>Use this PC</button>
+      <button type="button" aria-pressed={mode === 'cloud'} className={'oc-shell-button' + (mode === 'cloud' ? ' primary' : '')} disabled={!!busy} onClick={() => { setMode('cloud'); setError(''); }}>Use a cloud provider</button>
+    </div>
+    {mode === 'local' ? <section className="oc-setup-section">
+      <h2>Chat using Ollama</h2><p>Your chats run on this PC. You don’t need a cloud account.</p>
+      {!inventory?.online && <>
+        <p>{inventory?.installed ? 'Ollama is installed but hasn’t started.' : 'Install Ollama for Windows first, then come back here.'}</p>
+        <div className="oc-page-row">
+          {!inventory?.installed && <button type="button" className="oc-shell-button primary" disabled={!!busy} onClick={() => void run('install', '', () => setupBridge().downloadOllama())}>Get Ollama</button>}
+          {inventory?.installed && port === 11434 && <button type="button" className="oc-shell-button primary" disabled={!!busy} onClick={() => void run('start', 'Starting Ollama…', async () => { await setupBridge().startOllama(); await checkOllama(port); })}>Start Ollama</button>}
+          <button type="button" className="oc-shell-button" disabled={!!busy} onClick={() => void run('check', 'Checking again…', () => checkOllama(port))}>Check again</button>
+        </div>
+      </>}
+      {inventory?.online && !inventory.models.length && <>
+        <p>No models are installed yet. The starter model is a 1.4 GB download. It’s for trying Ramo; you can use a stronger model later.</p>
+        <div className="oc-page-row">
+          <button type="button" className="oc-shell-button primary" disabled={!!busy} onClick={download}>Download starter model</button>
+          {busy === 'download' && <button type="button" className="oc-shell-button-quiet" onClick={() => void setupBridge().cancelPull()}>Cancel download</button>}
+          <button type="button" className="oc-shell-button-quiet" disabled={!!busy} onClick={() => void run('check', 'Checking again…', () => checkOllama(port))}>Check again</button>
+        </div>
+        {busy === 'download' && <progress aria-label="Current model file download progress" max={100} value={downloadPercent ?? undefined} />}
+      </>}
+      {inventory?.online && inventory.models.length > 0 && <label className="oc-page-field">Installed model
+        <select value={localModel} disabled={!!busy} onChange={(event) => setLocalModel(event.target.value)}>{inventory.models.map((model) => <option value={model.name} key={model.name}>{model.name}</option>)}</select>
+      </label>}
+      <details className="oc-setup-guide">
+        <summary>Different Ollama port?</summary>
+        <label className="oc-page-field">Port<input type="number" min={1} max={65535} value={port} disabled={!!busy} onChange={(event) => setPort(Number(event.target.value))} /></label>
+        <button type="button" className="oc-shell-button" disabled={!!busy} onClick={() => void run('check', 'Checking this port…', () => checkOllama(port))}>Check this port</button>
+      </details>
+    </section> : <section className="oc-setup-section">
+      <h2>Connect your provider</h2><p>Use an API key from your provider account. A chat subscription alone may not include API use.</p>
+      {profiles.length > 0 && <label className="oc-page-field">Cloud profile<select disabled={!!busy} value={profileId} onChange={(event) => setProfileId(event.target.value)}><option value="">Add a new model</option>{profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name || profile.label || profile.providerModel}</option>)}</select></label>}
+      {!profileId && <div className="oc-setup-key-list">
+        <label className="oc-page-field">Provider<select disabled={!!busy} value={cloud.provider} onChange={(event) => updateCloud({ provider: event.target.value, apiKey: '', model: '' })}>{PROVIDERS.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select></label>
+        <label className="oc-page-field">API key<input type="password" autoComplete="new-password" spellCheck={false} disabled={!!busy} value={cloud.apiKey} onChange={(event) => updateCloud({ apiKey: event.target.value })} /></label>
+        {CATALOG_ENDPOINTS[cloud.provider] && <button type="button" className="oc-shell-button" disabled={!!busy || !cloud.apiKey.trim()} onClick={loadModels}>Show available models</button>}
+        {catalogue.length > 0 && <>
+          <label className="oc-page-field">Search model names<input disabled={!!busy} value={filter} onChange={(event) => setFilter(event.target.value)} /></label>
+          <label className="oc-page-field">Choose a model<select disabled={!!busy} value={visibleModels.some((row) => row.id === cloud.model) ? cloud.model : ''} onChange={(event) => updateCloud({ model: event.target.value })}><option value="">{visibleModels.length ? 'Choose one' : 'No matches'}</option>{visibleModels.map((model) => <option key={model.id} value={model.id}>{model.label ? model.label + ' (' + model.id + ')' : model.id}</option>)}</select></label>
+        </>}
+        <details className="oc-setup-guide" open={!CATALOG_ENDPOINTS[cloud.provider] || undefined}><summary>Enter a model ID instead</summary><label className="oc-page-field">Model ID<input disabled={!!busy} placeholder="Copy the ID from your provider" value={cloud.model} onChange={(event) => updateCloud({ model: event.target.value })} /></label></details>
+      </div>}
+      <p>Testing sends one short message to your provider and may use a small amount of API credit.</p>
+    </section>}
+    <div className="oc-setup-footer">
+      <button type="button" className="oc-shell-button-quiet" disabled={!!busy} onClick={() => setAdvanced(true)}>Advanced setup</button>
+      <button type="button" className="oc-shell-button primary" disabled={!!busy || (mode === 'local' ? !localReady : (!profileId && (!cloud.apiKey.trim() || !cloud.model.trim())))} onClick={mode === 'local' ? tryLocal : tryCloud}>Test and open chat</button>
+    </div>
+    <p role="status">{notice}</p>
+    {error && <p role="alert">Couldn’t complete that step. {error}</p>}
+    <p className="oc-setup-guide">Phone, Discord, email, and model tiers can wait. Find them in Settings after setup.</p>
+  </section>;
+}
+
 export function SetupGate() {
   const [state, setState] = useState<'loading' | 'required' | 'done'>('loading');
   useEffect(() => { if (appMode.mode !== 'personal') void setupBridge().get().then((setup) => setState(setup.complete ? 'done' : 'required')).catch(() => setState('required')); }, []);
   if (appMode.mode === 'personal' || state === 'done') return null;
-  return <div className="oc-setup-backdrop">{state === 'required' ? <SetupScreen onComplete={() => setState('done')} /> : <div className="oc-setup-loading" role="status">Checking Ramo setup…</div>}</div>;
+  return <div className="oc-setup-backdrop">{state === 'required' ? <QuickStart onComplete={() => setState('done')} /> : <div className="oc-setup-loading" role="status">Checking Ramo setup…</div>}</div>;
 }

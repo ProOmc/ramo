@@ -1,3 +1,4 @@
+import { modelPresets } from './fixtures/model-presets.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -86,7 +87,7 @@ async function withGateway(lifecycles, run) {
   process.env.RAMO_DISCORD_ALLOWLIST = 'user-1';
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ramo-discord-default-'));
   const service = new FakeService();
-  const { server, discordChannel } = createRamoWeb({ dataDir, service, ...lifecycles });
+  const { server, discordChannel } = createRamoWeb({ modelPresets, dataDir, service, ...lifecycles });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
     await run({ service, discordChannel, dataDir });

@@ -680,6 +680,44 @@ ipcMain.handle('ramo:setup:ollama-library',event=>{
   return shell.openExternal('https://ollama.com/library');
 });
 
+let starterDownload = null;
+ipcMain.handle('ramo:setup:pull-starter', async (event, port) => {
+  if (!isProjectSender(event)) throw Error('Not authorized');
+  if (starterDownload) throw Error('A starter model download is already running.');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Enter a valid Ollama port.');
+  const controller = new AbortController();
+  starterDownload = { controller, sender: event.sender };
+  try {
+    if (!(await manager.listOllamaModels(port)).online) throw Error('Start Ollama before downloading a model.');
+    const { pullStarterModel, STARTER_MODEL } = require('./quick-start.cjs');
+    await pullStarterModel(port, {
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30 * 60 * 1000)]),
+      onProgress: (progress) => {
+        if (!event.sender.isDestroyed()) event.sender.send('ramo:setup:pull-progress', progress);
+      },
+    });
+    return STARTER_MODEL;
+  } catch (error) {
+    if (controller.signal.aborted) throw Error('Download cancelled. You can download again.');
+    throw error;
+  } finally {
+    starterDownload = null;
+  }
+});
+ipcMain.handle('ramo:setup:cancel-pull', (event) => {
+  if (!isProjectSender(event)) throw Error('Not authorized');
+  if (starterDownload?.sender === event.sender) starterDownload.controller.abort();
+});
+ipcMain.handle('ramo:setup:test-local', async (event, port, model) => {
+  if (!isProjectSender(event)) throw Error('Not authorized');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Enter a valid Ollama port.');
+  const inventory = await manager.listOllamaModels(port);
+  if (!inventory.online || !inventory.models.some((row) => row.name === model)) {
+    throw Error('Ollama is not running or this model is not installed. Check again, then try the test.');
+  }
+  await require('./quick-start.cjs').testLocalModel(port, model);
+});
+
 ipcMain.handle('ramo:setup:ollama-start',async event=>{
   if(!isProjectSender(event))throw Error('Not authorized');
   await manager.start('ollama');
@@ -734,10 +772,7 @@ ipcMain.handle('ramo:api-providers:known-clear',async(event,provider)=>{
   return apiProviders.knownStatus();
 });
 
-// Settings → Connections: Discord / Email / Phone sections of the same
-// local config file. Saves re-read the file fresh and touch only the named
-// section; the provider cache is reloaded around the write so neither side
-// can clobber the other. Status never carries secret values.
+// Connection and provider writes share one fresh, serialized settings transaction.
 ipcMain.handle('ramo:integrations:status',event=>{
   if(!isProjectSender(event))throw Error('Not authorized');
   if(!apiProviders)throw Error('Settings storage is not ready.');
@@ -747,10 +782,7 @@ ipcMain.handle('ramo:integrations:status',event=>{
 ipcMain.handle('ramo:integrations:save',async(event,patch)=>{
   if(!isProjectSender(event))throw Error('Not authorized');
   if(!apiProviders)throw Error('Settings storage is not ready.');
-  apiProviders.reload();
-  const status=integrations.saveIntegrations(apiProviders.filePath,patch||{});
-  apiProviders.reload();
-  return status;
+  return integrations.saveIntegrations(apiProviders.filePath,patch||{});
 });
 
 ipcMain.handle('ramo:integrations:test-discord',async event=>{

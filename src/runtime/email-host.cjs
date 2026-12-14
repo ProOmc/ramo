@@ -17,6 +17,7 @@
  */
 
 const fs = require('node:fs');
+const {readSettings} = require('./settings-store.cjs');
 const net = require('node:net');
 const tls = require('node:tls');
 const crypto = require('node:crypto');
@@ -112,23 +113,13 @@ function parseEmailConfig(data, configPath) {
   };
 }
 
-function loadEmailConfig(configPath) {
-  if (!configPath) throw notConfiguredError(configPath);
-  let raw;
-  try {
-    raw = fs.readFileSync(configPath, 'utf8');
-  } catch (error) {
-    if (error && error.code === 'ENOENT') throw notConfiguredError(configPath);
-    throw invalidConfigError(configPath, 'the config file could not be read');
+function loadEmailConfig(configPath, options) {
+  if (!configPath || !fs.existsSync(configPath)) throw notConfiguredError(configPath);
+  try { return parseEmailConfig(readSettings(configPath, options), configPath); }
+  catch (error) {
+    if (error?.code === 'RAMO_SETTINGS_JSON') throw invalidConfigError(configPath, 'the file is not valid JSON');
+    throw error;
   }
-  let data;
-  try {
-    data = JSON.parse(raw);
-  } catch {
-    throw invalidConfigError(configPath, 'the file is not valid JSON');
-  }
-  if (!data || typeof data !== 'object') throw invalidConfigError(configPath, 'the file must contain a JSON object');
-  return parseEmailConfig(data, configPath);
 }
 
 /** Status for humans/tools: never throws for config problems, never leaks the password. */

@@ -1,3 +1,4 @@
+import { modelPresets } from './fixtures/model-presets.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -138,7 +139,7 @@ test('web chat list unions desktop registry chats and hides tombstoned ones', as
   upsertEntries(dataDir, [{ id: 'chat_desktop1', title: 'From the desktop', model: 'qwen4-35b-a3b', thinking: 'on', created: Date.now() - 1000, updated: Date.now() - 1000, source: 'desktop' }]);
 
   const service = new ScratchService();
-  const { server } = createRamoWeb({ dataDir, service });
+  const { server } = createRamoWeb({ modelPresets, dataDir, service });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const post = async (route, body = {}) => {

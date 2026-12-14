@@ -1,3 +1,4 @@
+import { modelPresets } from './fixtures/model-presets.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -258,7 +259,7 @@ test('Ramo Web persists new chats independently and deletes the selected session
   }
 
   const service = new ScratchService();
-  const { server } = createRamoWeb({ dataDir, service });
+  const { server } = createRamoWeb({ modelPresets, dataDir, service });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const post = async (route, body = {}) => {

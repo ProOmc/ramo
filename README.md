@@ -4,14 +4,10 @@ Ramo is a Windows desktop assistant for chat, research, documents, and working w
 
 ## Install and run (Windows x64)
 
-1. Download the Windows ZIP from [Releases](https://github.com/ProOmc/ramo/releases) and extract it.
-2. Open **Ramo → Ramo.exe**.
-3. Setup opens if anything still needs your attention.
-4. For Ollama, choose **Start Ollama** or **Download Ollama**. If your API uses another loopback port, edit it and choose **Refresh detection**. Models can be installed from [Ollama's library](https://ollama.com/library):
-   ```powershell
-   ollama pull <model-id>
-   ```
-5. Assign Fast, Smart, and Super Smart, then choose **Finish setup**. Cloud API models are available in all three tiers.
+1. In [Releases](https://github.com/ProOmc/ramo/releases), choose the Windows x64 ZIP under **Assets**, not either source-code download.
+2. Right-click the ZIP, choose **Extract All**, and open **Ramo → Ramo.exe**.
+3. Choose **Use this PC** or **Use a cloud provider**. Ramo can download a starter Ollama model, use a model you already installed, or list models available through a supported provider.
+4. Choose **Test and open chat**. You only need one model to get started. See the [first-run guide](docs/FIRST_RUN.md) for step-by-step instructions.
 
 Keep the extracted folder together so `Ramo.exe` can find its DLLs, `resources`, and `locales`.
 
@@ -20,20 +16,20 @@ Keep the extracted folder together so `Ramo.exe` can find its DLLs, `resources`,
 - **AnySearch** is the primary web-search provider. It works with an optional API key; anonymous access depends on AnySearch's availability and limits.
 - **Tavily** can be configured as a backup when AnySearch is unavailable.
 - Cloud-model key slots support **OpenAI, OpenRouter, Anthropic, Google Gemini, and NVIDIA**. Add a model in Setup with its exact provider model ID, or choose one from the provider's catalogue.
-- Search keys stay in local app storage, and cloud keys use the native encrypted provider store. Fields are masked and keys are excluded from chats and exports.
+- Search keys stay in local app storage, and cloud keys and saved connection credentials are protected by your Windows account. Fields are masked and keys are excluded from chats and exports.
 - Search requests go directly to the selected provider.
 
 Return to **Settings → Setup** to change models, tiers, endpoints, or keys. Setup can be completed with local models, cloud models, or a mixture of both.
 
 ## Connections: phone, Discord, and email (no terminal needed)
 
-**Settings → Connections** (also section 4 of first-run Setup) configures the optional extras in plain language, each with a built-in step-by-step guide, masked secret fields, and a **Test connection** button:
+**Settings → Connections** configures the optional extras in plain language, each with a built-in step-by-step guide, masked secret fields, and a **Test connection** button:
 
-- **Phone access (Tailscale):** install Tailscale on this PC and your phone with the same account, turn phone access on, and open the shown private address on your phone. Ramo listens only on your Tailscale address — never on Wi-Fi LAN or the public internet. An optional access token and port can be set here.
+- **Phone access (Tailscale):** install Tailscale on this PC and your phone with the same account, turn phone access on, and open the shown private address on your phone. Ramo listens only on your Tailscale address — never on Wi-Fi LAN or the public internet. You can also set a private access code, then enter it on the phone sign-in screen, and change the default port.
 - **Discord bot:** create a free bot at the Discord Developer Portal, enable Message Content Intent, paste the token and Application ID, allow your own user ID, then test and start it. An invite-link builder adds the bot to your server. Only allowlisted users are answered.
-- **Email:** Gmail (App Password), Outlook/Microsoft 365, iCloud, Yahoo, or custom IMAP/SMTP servers, with sign-in tested before you rely on it.
+- **Email:** connect a supported Gmail, iCloud, Yahoo, or custom IMAP/SMTP account using an app password. Accounts that require OAuth, including typical Outlook.com accounts, are not supported by this password-based connection.
 
-Secret fields are write-only: Ramo shows only a masked hint of what is saved, leaves the saved value untouched when a field is blank, and never puts keys in chats or exports. The same **Connections** page is available from the phone web client (**Settings → Connections**).
+Saved Discord, email, and phone secrets are encrypted for the current Windows account. After updating, Ramo migrates credentials saved by earlier versions when it first reads the settings. Backups made before that update may still contain the old plaintext values. Secret fields are write-only: Ramo shows only a masked hint of what is saved, leaves the saved value untouched when a field is blank, and never puts keys in chats or exports. The same **Connections** page is available from the phone web client (**Settings → Connections**).
 
 ## Documents, voice, and speech
 
