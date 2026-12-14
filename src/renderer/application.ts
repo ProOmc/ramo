@@ -158,7 +158,7 @@ export class RamoApplication{
    'Tasks (state, not proof of completion):\n'+JSON.stringify(this.host.harness.tasks()),
    'Available reusable user instructions:\n'+JSON.stringify(this.host.harness.skills())].filter(Boolean).join('\n\n');
  }
- private selectedModel(models:LegacyObject[],selected=this.host.modelName()){const model=models.find(m=>m.id===selected||m.model===selected||m.model?.replace(/:latest$/,'')===selected?.replace(/:latest$/,''));if(!model)throw Error('The selected model is not an available local profile. Choose Fast, Smart, or an installed local model.');return model.id;}
+ private selectedModel(models:LegacyObject[],selected=this.host.modelName()){const model=models.find(m=>m.id===selected||m.model===selected||m.model?.replace(/:latest$/,'')===selected?.replace(/:latest$/,''));if(!model)throw Error('The selected model is not available. Open Chat settings to choose another model.');return model.id;}
  async prompt(host:LegacyObject,text:string,options:{research?:boolean;attachment?:LegacyObject|null;model?:string}={}){
   await this.initialize(host);
   host.engine.retainer.interrupt();host.engine.consolidator.interrupt();

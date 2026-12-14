@@ -17,7 +17,8 @@ let MODELS = null;
 let PRIVATE_TIERS = null;
 try { ({ MODELS, PRIVATE_TIERS } = require('../runtime/self-eval-pc-models.cjs')); } catch { /* public build: no private bench profiles */ }
 const { createPhoneSessions, equal, samePhoneOrigin } = require('../runtime/phone-session.cjs');
-const { readModelCatalogue } = require('../runtime/model-catalogue.cjs');
+const { configuredModels, readModelSettings } = require('../runtime/model-catalogue.cjs');
+const { createInventoryCache } = require('../runtime/ollama-inventory.cjs');
 const sampling = require('../runtime/sampling.cjs');
 const { createModelLock } = require('../runtime/model-lock.cjs');
 const { readFeed } = require('../runtime/feed-read.cjs');
@@ -432,14 +433,21 @@ function createRamoWeb(options = {}) {
   const configPath = path.join(path.dirname(dataDir), 'api-providers.json');
   const privateTiers = {fast:'fast','inkling-unbound-v3-polystrata':'smart','qwen4-35b-a3b':'superSmart'};
   const presets = options.modelPresets || (MODELS ? modelRows().filter(m=>m.port!==11439).map(m=>({...m,tier:privateTiers[m.id]})) : []);
-  const refreshCatalogue = () => {
-    const rows = readModelCatalogue(configPath, presets);
+  const inventory = createInventoryCache();
+  const refreshCatalogue = (settings = readModelSettings(configPath)) => {
+    const rows = configuredModels({...settings, presets, inventory:inventory.current(settings.ollamaPort)});
     const existing = new Map(models.map(row => [row.id + ':' + row.port, row]));
     models.splice(0, models.length, ...rows.map(row => {
       const current = existing.get(row.id + ':' + row.port);
       return current ? Object.assign(current, row) : row;
     }));
     return models;
+  };
+  const refreshCatalogueOnline = async (force=false) => {
+    const settings = readModelSettings(configPath);
+    // The untouched personal preset build should not wait on an unused port.
+    if (!presets.length || Object.keys(settings.tierModels).length) await inventory.load(settings.ollamaPort, force);
+    return refreshCatalogue();
   };
   const defaultModelId = () => {
     const available = refreshCatalogue();
@@ -468,7 +476,7 @@ function createRamoWeb(options = {}) {
   const webBrowserHost = createWebBrowserHost({profileDir:path.join(dataDir,'agent-browser'),useBrave});
   const polyLifecycle = options.polyLifecycle || createPolystrataLifecycle({ logFileFor: (profile) => path.join(dataDir, `polystrata-${profile.id}.log`) });
   const basaltLifecycle = options.basaltLifecycle || createBasaltLifecycle({ logFileFor: () => path.join(dataDir, 'basalt-qwen4.log') });
-  const vramIdle = createVramIdleClearer({ dataDir, ollamaPort: 11434 });
+  const vramIdle = createVramIdleClearer({ dataDir, ollamaPort: () => readModelSettings(configPath).ollamaPort });
   vramIdle.start();
   const purgeIdleEmpties = () => {
     try { purgeEmptySessions(dataDir, { keepSessionIds: new Set(activeSessionId ? [activeSessionId] : []) }); } catch {}
@@ -1630,6 +1638,7 @@ function createRamoWeb(options = {}) {
   }
 
   async function getChatList() {
+    await refreshCatalogueOnline();
     const fallbackModel = defaultModelId();
     const rawSessions = await service.request('sessions', { all: true });
     // Sessions crossing the worker JSON boundary arrive with ISO-string
@@ -1763,8 +1772,8 @@ function createRamoWeb(options = {}) {
     try { return await operation; } finally { if (opening === operation) opening = null; }
   }
   async function refreshModelStatus() {
-    const snapshot = [...refreshCatalogue()];
-    const status = await Promise.all(snapshot.map(probe));
+    const snapshot = [...await refreshCatalogueOnline()];
+    const status = await Promise.all(snapshot.map(row => row.id.startsWith('ollama:') ? {online:row.online,ready:row.ready} : probe(row)));
     snapshot.forEach((model, index) => {
       Object.assign(model, status[index]);
       if (model.id === 'inkling-unbound-v3-polystrata') {
@@ -1926,7 +1935,7 @@ function createRamoWeb(options = {}) {
       if(params.rows?.length)require('../runtime/task-manager.cjs').atomic(file,rows);
       return rows;
     }
-    if(method==='models')return refreshCatalogue();
+    if(method==='models')return refreshCatalogueOnline(params.refresh===true);
     if(method==='state'&&(!owner||owner.key!==params.chatId||owner.sessionId!==activeSessionId))return null;
     if(method==='changes'&&(!owner||owner.sessionId!==activeSessionId))return [];
     if(method==='abort'||(method==='prompt'&&params.queue==='steer')){
@@ -1939,7 +1948,7 @@ function createRamoWeb(options = {}) {
     if(method==='uiResponse')return service.request(method,params);
     if(method==='open'||method==='prompt'){
       if(!owner?.key)throw Error('Choose a chat before sending');
-      refreshCatalogue();
+      await refreshCatalogueOnline();
       const model=resolveId(owner.model);
       const open=async()=>{
         const row=readRegistry(dataDir).find(r=>r.id===owner.key);
@@ -1985,7 +1994,7 @@ function createRamoWeb(options = {}) {
     }
     if(route==='/api/core')return json(res,200,await coreStatus());
     if(route==='/api/tasks')return json(res,200,tasks.list().filter(t=>t.source!=='control'));
-    if(route==='/api/models')return json(res,200,refreshCatalogue());
+    if(route==='/api/models')return json(res,200,await refreshCatalogueOnline());
     if(route==='/api/chats')return json(res,200,await getChatList());
     const action=route.match(/^\/api\/tasks\/([^/]+)\/(stop|dismiss|resume|prioritize)$/);
     if(action&&req.method==='POST')return json(res,200,action[2]==='stop'?await stopTask(action[1]):action[2]==='resume'?await resumeTask(action[1]):tasks.control(action[1],action[2]));

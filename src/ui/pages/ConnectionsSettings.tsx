@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { readableError } from '../lib/local-errors';
 
 // Settings → Connections: Discord, Email and Phone (Tailscale) setup.
 // Everything is configured here in plain language — no file editing and no
@@ -36,7 +37,7 @@ const EMAIL_PRESETS: Record<string, { label: string; imap: ServerCfg; smtp: Serv
 };
 
 const bridge = (): DesktopBridge | undefined => (window as unknown as { ramoDesktop?: DesktopBridge }).ramoDesktop;
-const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const errorText = readableError;
 
 async function copyText(text: string, label: string, setNote: (value: string) => void) {
   try {
@@ -47,7 +48,7 @@ async function copyText(text: string, label: string, setNote: (value: string) =>
   }
 }
 
-export function ConnectionsSettings() {
+export function ConnectionsSettings({ only }: { only?: 'discord' } = {}) {
   const [status, setStatus] = useState<IntegrationsStatus | null>(null);
   const [tailscale, setTailscale] = useState<TailscaleStatus | null>(null);
   const [discordLive, setDiscordLive] = useState<DiscordLiveStatus | null>(null);
@@ -258,7 +259,7 @@ export function ConnectionsSettings() {
   const phoneUrl = phoneAddress;
 
   return <div className="oc-connections">
-    <section className="oc-connections-card" aria-label="Phone access through Tailscale">
+    {only !== 'discord' && <section className="oc-connections-card" aria-label="Phone access through Tailscale">
       <h3>Phone access (Tailscale)</h3>
       <p className="oc-page-note">Use Ramo from your phone through your private Tailscale network. Ramo never listens on your home Wi-Fi or the public internet — only on this computer’s Tailscale address.</p>
       <div className="oc-settings-row">
@@ -292,23 +293,30 @@ export function ConnectionsSettings() {
       <details className="oc-connections-guide">
         <summary>Step-by-step: phone setup (no terminal needed)</summary>
         <ol>
-          <li>Install Tailscale on this computer (button above), then sign in with your account when it opens.</li>
+          <li>{tailscale?.installed
+            ? 'Open Tailscale on this computer and make sure you’re signed in.'
+            : 'Install Tailscale on this computer and sign in when it opens.'}</li>
           <li>Install Tailscale on your phone (App Store / Google Play) and sign in with the <strong>same</strong> account.</li>
-          <li>Choose <strong>Refresh</strong> above until this computer shows “Signed in”, then <strong>Turn on</strong> phone access.</li>
+          <li>Choose <strong>Refresh</strong> if this computer isn’t shown as signed in yet. Once it says “Signed in”, choose <strong>Turn on</strong> phone access.</li>
           <li>Copy the phone address and open it in your phone’s browser. If you saved an access code, enter it on the phone when asked. Keep the address and code separate.</li>
           <li>Keep Ramo running on this computer while you use it from the phone. Turn phone access off any time above.</li>
         </ol>
       </details>
       {phoneNote ? <p className="oc-page-note" role="status">{phoneNote}</p> : null}
-    </section>
+    </section>}
 
     <section className="oc-connections-card" aria-label="Discord bot">
       <h3>Discord bot</h3>
-      <p className="oc-page-note">Chat with Ramo in Discord DMs or by mentioning the bot in a server channel. Only people on your allowlist are answered — everyone else is ignored. The bot account is created by you, free, at discord.dev.</p>
+      <p className="oc-page-note">Chat with Ramo in a Discord direct message or by mentioning the bot in a server. Ramo responds only to the Discord users you allow below.</p>
       <div className="oc-settings-row">
         <span className="oc-settings-row-label">Status</span>
-        <span className="oc-settings-row-control"><span className="oc-settings-row-value">{discordLive === null ? 'Checking…' : !discordLive.gateway ? 'Gateway off — starting the bot launches it too.' : !discordLive.configured ? 'No token saved yet' : discordLive.connected ? 'Connected' : discordLive.running ? 'Running, connecting…' : 'Token saved — bot is off'}</span></span>
+        <span className="oc-settings-row-control"><span className="oc-settings-row-value">{discordLive?.connected ? 'Connected' : discordLive?.running ? 'Connecting…' : status === null ? 'Checking…' : !status.discord.hasToken ? 'Not set up yet' : 'Bot is off'}</span>
+          <button type="button" className="oc-shell-button-quiet" disabled={!!busy} onClick={() => void run('discord-status', async () => {
+            const live = await bridge()?.discord?.status?.();
+            if (live) setDiscordLive(live as DiscordLiveStatus);
+          })}>Refresh status</button></span>
       </div>
+      <button type="button" className="oc-shell-button-quiet" onClick={() => open('https://discord.com/developers/applications', setDiscordNote)}>Open Discord Developer Portal</button>
       <label className="oc-page-field">Bot token<input type="password" autoComplete="new-password" spellCheck={false} aria-label="Discord bot token" placeholder={status?.discord.hasToken ? `Saved · ${status.discord.tokenMasked} — paste to replace` : 'Paste the token from the Discord Developer Portal'} value={dToken} onChange={(event) => setDToken(event.target.value)} /></label>
       <label className="oc-page-field">Application ID<input spellCheck={false} aria-label="Discord application ID" placeholder="Numbers from the General Information page" value={dAppId} onChange={(event) => setDAppId(event.target.value)} /></label>
       <label className="oc-page-field">Who may talk to the bot (one user ID per line)<textarea className="oc-connections-textarea" aria-label="Discord allowlist" rows={3} spellCheck={false} placeholder={'Paste your Discord user ID here'} value={dAllowlist} onChange={(event) => setDAllowlist(event.target.value)} /></label>
@@ -316,10 +324,7 @@ export function ConnectionsSettings() {
         <button type="button" className="oc-shell-button" disabled={busy === 'discord-save'} onClick={saveDiscord}>Save Discord settings</button>
         <button type="button" className="oc-shell-button-quiet" disabled={!!busy || discordDirty || !status?.discord.hasToken} onClick={testDiscord}>Test saved token</button>
         <button type="button" className="oc-shell-button-quiet" disabled={!status?.discord.hasToken || busy === 'discord-clear'} onClick={clearDiscordToken}>Remove token</button>
-        {inviteUrl() && <>
-          <button type="button" className="oc-shell-button-quiet" onClick={() => void copy(inviteUrl(), 'Discord invite link', setDiscordNote)}>Copy invite link</button>
-          <button type="button" className="oc-shell-button-quiet" onClick={() => open(inviteUrl(), setDiscordNote)}>Open invite link</button>
-        </>}
+        <button type="button" className="oc-shell-button-quiet" disabled={!inviteUrl()} onClick={() => open(inviteUrl(), setDiscordNote)}>Open invite link</button>
         {discordLive?.running
           ? <button type="button" className="oc-shell-button" disabled={busy === 'discord-stop'} onClick={() => toggleDiscord(false)}>Stop bot</button>
           : <button type="button" className="oc-shell-button" disabled={!!busy || discordDirty || !status?.discord.hasToken || !normalizedAllowlist.length} onClick={() => toggleDiscord(true)}>Start bot</button>}
@@ -327,12 +332,12 @@ export function ConnectionsSettings() {
       <details className="oc-connections-guide">
         <summary>Step-by-step: Discord bot setup (no terminal needed)</summary>
         <ol>
-          <li>Open discord.dev → <strong>Applications</strong> → <strong>New Application</strong>, give it a name (for example “Ramo”).</li>
+          <li>Choose <strong>Open Discord Developer Portal</strong>, then <strong>New Application</strong>. Give it a name, such as “Ramo”.</li>
           <li>On the <strong>General Information</strong> page, copy the <strong>Application ID</strong> and paste it above.</li>
           <li>Open the <strong>Bot</strong> page → <strong>Reset Token</strong> → copy the token → paste it above. Keep it secret; anyone with it controls your bot.</li>
           <li>Still on the Bot page, turn on <strong>Message Content Intent</strong> (Ramo needs it to read message text). Save.</li>
           <li>Find your own user ID: in Discord open <strong>Settings → Advanced → Developer Mode</strong>, then right-click your name → <strong>Copy User ID</strong>. Paste it in the allowlist above.</li>
-          <li>Choose <strong>Save</strong>, then <strong>Test saved token</strong>. When it passes, choose <strong>Open invite link</strong> to add the bot to a server you manage.</li>
+          <li>Choose <strong>Save Discord settings</strong>, then <strong>Test saved token</strong>. When it passes, choose <strong>Open invite link</strong> to add the bot to a server you manage. The button needs an Application ID.</li>
           <li><strong>Start bot</strong>, then send the bot a direct message in Discord. Only allowlisted people get answers.</li>
         </ol>
       </details>
@@ -340,7 +345,7 @@ export function ConnectionsSettings() {
       {discordNote ? <p className="oc-page-note" role="status">{discordNote}</p> : null}
     </section>
 
-    <section className="oc-connections-card" aria-label="Email">
+    {only !== 'discord' && <section className="oc-connections-card" aria-label="Email">
       <h3>Email</h3>
       <p className="oc-page-note">Let Ramo read and send mail for an account you choose. Gmail works out of the box with an App Password; other providers use the presets below or your own server names.</p>
       <div className="oc-settings-row">
@@ -366,7 +371,7 @@ export function ConnectionsSettings() {
       </div>
       <div className="oc-connections-checks">
         <label><input type="checkbox" checked={imapSecure} onChange={(event) => setImapSecure(event.target.checked)} /> Receiving uses an encrypted connection (SSL/TLS)</label>
-        <label><input type="checkbox" checked={smtpSecure} onChange={(event) => setSmtpSecure(event.target.checked)} /> Sending uses an encrypted connection from the first second (SSL/TLS; leave off for the usual STARTTLS port 587)</label>
+        <label><input type="checkbox" checked={smtpSecure} onChange={(event) => setSmtpSecure(event.target.checked)} /> Start sending-mail encryption immediately. Follow your provider’s instructions; port 465 usually needs this on, port 587 usually needs it off.</label>
       </div>
       </details>
       <div className="oc-connections-actions">
@@ -386,6 +391,6 @@ export function ConnectionsSettings() {
       </details>
       {emailDirty && <p className="oc-page-note">Save your changes before testing sign-in.</p>}
       {emailNote ? <p className="oc-page-note" role="status">{emailNote}</p> : null}
-    </section>
+    </section>}
   </div>;
 }

@@ -52,6 +52,9 @@ function Shell() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const box = useMemo(() => contentBox(dims.w), [dims.w]);
 
+  // Do not dismiss the static first-paint state until the app has rendered.
+  useLayoutEffect(() => { document.getElementById('ramo-startup')?.remove(); }, []);
+
   // Publish the geometry pins the pane/composer/core read, exactly once per change.
   useLayoutEffect(() => {
     const root = document.getElementById('ramo-stage-overlay-v180');

@@ -6,7 +6,7 @@ import { useContextUsage } from '../lib/context';
 import {
   MAX_FILES, prepare, source, type RamoImage,
 } from '../lib/image-core';
-import { availableModelChoices, pickDefaultModelChoice, refreshApiRegistry, type ModelChoice } from '../lib/models';
+import { availableModelChoices, matchesModelChoice, pickDefaultModelChoice, refreshApiRegistry, type ModelChoice } from '../lib/models';
 import { useChatDraft } from '../lib/useChatDraft';
 import { useDialogFocus } from '../lib/useDialogFocus';
 import { WorkspacePicker } from './WorkspacePicker';
@@ -34,6 +34,8 @@ export function Composer() {
     if (!draftChat) { draftModel.current = undefined; setDraftCwd(''); isolate(false); }
   }, [draftChat]);
   const targetId = draftChat ? '__draft' : String(activeChatId);
+  const activeTarget = useRef(targetId);
+  activeTarget.current=targetId;
   const { draft: value, setDraft: setValue, beginSend } = useChatDraft(targetId);
   // What a message sent while Ramo works does: wait for the turn (queue) or
   // join it now (steer).
@@ -46,6 +48,10 @@ export function Composer() {
   const [imageError, setImageError] = useState('');
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelQuery, setModelQuery] = useState('');
+  const [modelRecovery, setModelRecovery] = useState('');
+  const [modelLoading, setModelLoading] = useState(false);
+  const modelCheckPending = useRef(false);
+  useEffect(() => { setModelQuery('');setModelRecovery('');setModelMenuOpen(false); }, [targetId]);
   const [apiDialogOpen, setApiDialogOpen] = useState(false);
   const [registryVersion, setRegistryVersion] = useState(0);
   type PaletteItem = { name: string; description: string; argumentHint?: string; kind: 'prompt' | 'skill' };
@@ -98,7 +104,7 @@ export function Composer() {
           if (pick) (window.RamoState as unknown as { set?: (k: string, v: string) => void } | undefined)?.set?.('Assistant Model', pick.name);
         }
       } catch { /* non-fatal: the picker still works with its defaults */ }
-    });
+    }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -233,7 +239,7 @@ export function Composer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [busy, images, processing]);
 
-  const onSubmit = (event?: FormEvent) => {
+  const onSubmit = async (event?: FormEvent) => {
     event?.preventDefault?.();
     const text = value.trim();
     setSttNote(null);
@@ -266,17 +272,22 @@ export function Composer() {
     }
     if (!text && images.length === 0 && !api?.pendingDocument) return;
     const currentModel = (draftChat ? draftModel.current : undefined) ?? api?.modelName?.() ?? String(window.RamoState?.get?.('Assistant Model') ?? '');
-    if (/bonsai/i.test(currentModel)) {
-      showToast('Bonsai2 is the Pet model, not a main chat model. Choose a chat model in Chat settings.');
-      setModelMenuOpen(true);
-      return;
-    }
-    const registryRows = (globalThis as unknown as { __ramoModelRegistry?: Array<{ model?: string; id?: string }> }).__ramoModelRegistry ?? [];
-    const modelKnown = !!currentModel && (registryRows.some((p) => p?.model === currentModel || p?.id === currentModel) || availableModelChoices().some((choice) => choice.name === currentModel));
-    if (!modelKnown) {
-      showToast(currentModel ? `The selected model (“${currentModel}”) is not available. Choose a model in Chat settings.` : 'Choose a model in Chat settings first.');
-      setModelMenuOpen(true);
-      return;
+    if (modelCheckPending.current) return;
+    let choicesNow = availableModelChoices();
+    if (!choicesNow.some(choice=>matchesModelChoice(choice,currentModel))) {
+      modelCheckPending.current=true;setModelLoading(true);
+      try { await refreshApiRegistry(true);choicesNow=availableModelChoices();setRegistryVersion(v=>v+1); }
+      catch { /* Keep the draft and any last-known list. */ }
+      finally { modelCheckPending.current=false;setModelLoading(false); }
+      if (activeTarget.current!==targetId) return;
+      if (!choicesNow.some(choice=>matchesModelChoice(choice,currentModel))) {
+        setModelQuery('');
+        setModelRecovery(currentModel
+          ? `“${currentModel}” is unavailable. Pick another model below, then send again. Your message is still here.`
+          : 'Choose a model below, then send again. Your message is still here.');
+        setModelMenuOpen(true);
+        return;
+      }
     }
     // Attachments belong to THIS message: clear them as it is sent so they can
     // never ride along on the next one, and restore them only if sending failed.
@@ -332,7 +343,12 @@ export function Composer() {
           if(chat&&!chat.pendingDocument){chat.pendingDocument=sentDocument;store.save()}
         }
         submitPendingUser('');
-        showToast(error instanceof Error ? error.message : String(error));
+        const note=error instanceof Error ? error.message : String(error);
+        if (activeTarget.current===destination && /selected model is not available|choose an available ramo model|model unavailable:/i.test(note)) {
+          setModelQuery('');setModelMenuOpen(true);
+          setModelRecovery('That model is unavailable. Choose another below. Your message is still here.');
+          void refreshApiRegistry(true).then(() => setRegistryVersion(v=>v+1)).catch(() => {});
+        } else showToast(note);
       })
       .finally(() => bumpChat());
   };
@@ -497,7 +513,7 @@ export function Composer() {
   const registry = (globalThis as unknown as { __ramoModelRegistry?: Array<{ model?: string; id?: string; label?: string; kind?: string; ready?: boolean }> }).__ramoModelRegistry ?? [];
   const registryMatch = registry.find((entry) => entry?.model === model || entry?.id === model);
   const choices = useMemo(() => availableModelChoices(), [registryVersion]);
-  const activeChoice = choices.find((choice) => choice.name === model || choice.id === model);
+  const activeChoice = choices.find(choice => matchesModelChoice(choice,model));
   const modelLabel = activeChoice?.label ?? registryMatch?.label ?? activeChoice?.label ?? (model ? String(model).split('/').pop() : 'Model');
   const thinking = !!api?.liveThinking;
   const ready = value.trim().length > 0 || images.length > 0 || busy;
@@ -532,13 +548,16 @@ export function Composer() {
 
   const toggleModelMenu = () => {
     setPaletteOpen(false);
-    setModelMenuOpen((open) => {
-      if (open) setModelQuery('');
-      return !open;
-    });
+    setModelQuery('');
+    setModelRecovery('');
+    if (modelMenuOpen) { setModelMenuOpen(false); return; }
+    setModelMenuOpen(true);setModelLoading(true);
+    void refreshApiRegistry(true).then(() => setRegistryVersion(v=>v+1))
+      .catch(() => setModelRecovery('Could not refresh the model list. Reopen Chat settings to try again.'))
+      .finally(() => setModelLoading(false));
   };
   const pickModel = (choice: ModelChoice) => {
-    setModelMenuOpen(false);
+    setModelRecovery('');setModelMenuOpen(false);
     setModelQuery('');
     const apiAny = assistantApi() as unknown as { setVariable?: (name: string, value: string) => void };
     apiAny.setVariable?.('Assistant Model', choice.name);
@@ -614,11 +633,12 @@ export function Composer() {
           || String(choice.details ?? '').toLowerCase().includes(q));
         const local = filtered.filter((choice) => choice.group !== 'api');
         const apiGroup = filtered.filter((choice) => choice.group === 'api');
+        const suggested = modelRecovery ? pickDefaultModelChoice(filtered.filter(choice=>choice.kind!=='api')) : undefined;
         const renderRow = (choice: ModelChoice) => (
-          <div key={choice.name} className={`oc-model-row${(choice.name === model || choice.id === model) ? ' active' : ''}`}>
-            <button type="button" className="oc-model-pick" aria-pressed={choice.name === model || choice.id === model} onClick={() => pickModel(choice)}>
+          <div key={choice.name} className={`oc-model-row${matchesModelChoice(choice,model) ? ' active' : ''}`}>
+            <button type="button" className="oc-model-pick" aria-pressed={matchesModelChoice(choice,model)} onClick={() => pickModel(choice)}>
               <strong>{choice.label}</strong>
-              <span>{choice.details || choice.name}</span>
+              <span>{suggested === choice ? 'Suggested · ' : ''}{choice.details || choice.name}</span>
             </button>
             <button type="button" className="oc-model-gear" aria-label={`Model settings — ${choice.label}`} title="Model settings" onClick={openModelSettings} dangerouslySetInnerHTML={{ __html: ICON_GEAR }} />
           </div>
@@ -640,7 +660,10 @@ export function Composer() {
             {local.map(renderRow)}
             {apiGroup.length > 0 && <div className="oc-model-group">API</div>}
             {apiGroup.map(renderRow)}
-            {filtered.length === 0 && <p className="oc-model-empty">No matching models</p>}
+            {modelRecovery && <p className="oc-model-empty" role="status">{modelRecovery}</p>}
+            {modelLoading && <p className="oc-model-empty" role="status">Checking models…</p>}
+            {!modelLoading && filtered.length === 0 && <p className="oc-model-empty">{choices.length ? 'No models match that search.' : 'No models found. Open Settings → Setup to connect Ollama or add a cloud model.'}</p>}
+            {!modelLoading && choices.length === 0 && <button type="button" className="oc-model-row" onClick={() => { setModelMenuOpen(false);localStorage.setItem('ramo-settings-section-v1','setup');setPage('system'); }}>Open Setup</button>}
             <button type="button" className="oc-model-row oc-model-add" onClick={openApiStudio}>
               <strong>Add an API model…</strong>
               <span>A model from a provider you have a key for</span>
@@ -683,7 +706,7 @@ export function Composer() {
         {sttActive ? <button type="button" className="oc-stt-stop" onClick={() => void stopStt()}>Stop</button> : null}
       </div>
       {apiDialogOpen && createPortal(
-        <ApiModelDialog onClose={() => { setApiDialogOpen(false); void refreshApiRegistry(true).then(() => setRegistryVersion((v) => v + 1)); }} />,
+        <ApiModelDialog onClose={() => { setApiDialogOpen(false); void refreshApiRegistry(true).then(() => setRegistryVersion((v) => v + 1)).catch(() => {}); }} />,
         document.body,
       )}
     </div>

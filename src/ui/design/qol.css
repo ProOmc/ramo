@@ -70,7 +70,7 @@
 .oc-dialog-footnote { margin: 14px 0 0; color: var(--oc-muted); font: 400 11.5px/1.5 "Segoe UI", system-ui, sans-serif; }
 #ramo-stage-overlay-v180 > .oc-toast { display: flex; align-items: center; gap: 10px; left: var(--oc-content-x); right: auto; bottom: var(--oc-composer-space, 140px); transform: none; width: min(var(--oc-content-w), calc(100vw - var(--oc-content-x) - 16px)); box-sizing: border-box; max-width: none; padding: 8px 12px; border: 1px solid var(--oc-rule); border-left: 3px solid var(--oc-accent); border-radius: 7px; background: var(--oc-paper); box-shadow: none; }
 .oc-toast-mark { display: inline-flex; flex: none; color: var(--oc-accent); }
-.oc-toast-text { flex: 1 1 auto; min-width: 0; }
+.oc-toast-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 #ramo-stage-overlay-v180 > .oc-toast button { flex: none; border: 0; background: transparent; color: var(--oc-muted); cursor: pointer; }
 #ramo-stage-overlay-v180 > .oc-toast button:hover { color: var(--oc-text); }
 #ramo-stage-overlay-v180 > .oc-toast .oc-toast-action { color: var(--oc-accent); font: 600 12px/1 "Segoe UI", system-ui, sans-serif; text-decoration: underline; text-underline-offset: 3px; }

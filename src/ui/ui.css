@@ -121,7 +121,7 @@
 .oc-nav-item[aria-current='page'] { background: var(--oc-hover, #393e41); }
 .oc-scope-chip[aria-haspopup], button.oc-scope-chip { cursor: pointer; }
 #ramo-composer-v180 .oc-command-chip { border-color: rgba(232,201,138,.35); color: #e8c98a; }
-#ramo-composer-v180 .oc-palette-choices { right: auto; left: 8px; width: min(420px, calc(100vw - 40px)); }
+#ramo-composer-v180 .oc-palette-choices { right: auto; left: calc(var(--oc-content-x, 0px) + 8px); width: min(420px, calc(100vw - 40px)); }
 #ramo-composer-v180 .oc-palette-choices .oc-model-pick span { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .oc-composer-attachments { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
 .oc-toast { position: absolute; left: 50%; bottom: 164px; transform: translateX(-50%); z-index: 2147483300;

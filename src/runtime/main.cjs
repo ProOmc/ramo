@@ -177,18 +177,7 @@ function installWork({app,ipcMain,dialog,shell,manager,apiProviders,isProjectSen
  watchChats();
  try{approved=new Map(JSON.parse(fs.readFileSync(settingsFile,'utf8')).map(p=>[p.cwd,p]));}catch{}
  const save=()=>{fs.mkdirSync(dataDir,{recursive:true});const tmp=settingsFile+'.tmp';fs.writeFileSync(tmp,JSON.stringify([...approved.values()],null,2));fs.renameSync(tmp,settingsFile);};
- function pickOllamaDefaults(rows,assigned={}){
-  const models=(rows||[]).filter(row=>row&&String(row.name||'').trim()).map(row=>({name:String(row.name).trim(),parameters:String(row.parameters||''),size:Number(row.size)||0}));
-  const names=models.map(row=>row.name),available=name=>names.includes(name)?name:'';
-  const billions=row=>{const match=/(?:^|[^0-9])([0-9]+(?:\.[0-9]+)?)\s*b(?:[^a-z]|$)/i.exec(row.parameters||row.name);return match?Number(match[1]):null;};
-  const ranked=[...models].sort((a,b)=>(billions(a)??1e6)-(billions(b)??1e6)||a.size-b.size||a.name.localeCompare(b.name));
-  const unused=exclude=>ranked.find(row=>!exclude.includes(row.name))?.name||'';
-  const knownFast=available('heretic-4b-vision'),knownSmart=available('heretic-9b-vision');
-  const fast=available(assigned.fast)||knownFast||unused([])||'';
-  const smart=available(assigned.smart)||knownSmart||unused([fast])||fast;
-  const superSmart=available(assigned.superSmart)||[...ranked].reverse().find(row=>![fast,smart].includes(row.name))?.name||smart;
-  return {fast,smart,superSmart};
- }
+ const {pickOllamaDefaults}=require('./ollama-tier-defaults.cjs');
  async function models(){
   const setup=(()=>{try{return apiProviders?.setup?.()||{tiers:{},ollamaPort:11434};}catch{return {tiers:{},ollamaPort:11434};}})();
   const pinned=setup.tiers||{};

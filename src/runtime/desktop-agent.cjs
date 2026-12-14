@@ -66,7 +66,7 @@ function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindo
  handle('browser:tool',(tool,args)=>rpc('browser',{tool,args}));
  handle('browser:metrics',()=>({rendererPid:null,rendererWorkingSetMb:null}));
  for(const action of ['pane-open','pane-close','pane-bounds','state','take-control','resume'])handle('browser:'+action,()=>rpc('pane',{action}));
- const models=()=>rpc('models');
+ const models=(options={})=>rpc('models',options);
  const projects=path.join(root,'projects.json');
  const list=()=>{try{const stored=JSON.parse(fs.readFileSync(projects,'utf8'));return Array.isArray(stored)?stored:stored.projects||[]}catch{return []}};
  function prepareOwner(input){
@@ -78,7 +78,7 @@ function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindo
   return {...input,cwd,trusted:true,permission:project?.permission||shared?.permission||input.permission||'full'};
  }
  async function request(method,params={}){
-  if(method==='models')return models();
+  if(method==='models')return models(params);
   if(method==='memoryScope')return call('/api/settings',params);
   if(method==='coreStatus')return call('/api/core');
   if(method==='tasks')return call('/api/tasks');
