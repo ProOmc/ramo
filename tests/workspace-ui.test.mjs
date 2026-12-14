@@ -295,3 +295,33 @@ test('the answer of the turn in flight is not shown twice once the store holds i
 		'the answer was shown twice',
 	);
 });
+
+test('legacy model refresh preserves a non-tier pick, including while discovery is unavailable', () => {
+ const choices=new Map([['Assistant Model','qwen3.5:9b']]);
+ const sel={dataset:{},value:'qwen3.5:4b',options:[],replaceChildren(){this.options=[];},appendChild(group){group.appendChild=option=>this.options.push(option);}};
+ const previous={document:globalThis.document,registry:globalThis.__ramoModelRegistry,storage:globalThis.localStorage};
+ let settingsWrites=0;
+ globalThis.document={activeElement:null,createElement:()=>({})};
+ globalThis.localStorage={setItem(){settingsWrites++;}};
+ globalThis.__ramoModelRegistry=[
+   {id:'ollama:qwen3.5:4b',kind:'ollama',model:'qwen3.5:4b',tier:'fast'},
+   {id:'ollama:qwen3.5:9b',kind:'ollama',model:'qwen3.5:9b'},
+ ];
+ try{
+   const ui=Object.create(RamoWorkspaceUI.prototype);
+   Object.assign(ui,{workspacePane:{querySelector:cls=>cls==='.oc-chat-model'?sel:null},_applyInitialProfileThinking(){},_getNamed:(name,fallback)=>choices.get(name)??fallback,_findVarByName:name=>({set value(value){choices.set(name,value);}})});
+   ui._syncModelPickers(true);
+   assert.equal(sel.value,'qwen3.5:9b');
+   assert.ok(sel.options.some(row=>row.value==='qwen3.5:9b'&&!row.disabled));
+   assert.equal(choices.get('Assistant Model'),'qwen3.5:9b');
+   globalThis.__ramoModelRegistry.pop();
+   ui._syncModelPickers(true);
+   assert.equal(sel.value,'qwen3.5:9b');
+   assert.ok(sel.options.some(row=>row.value==='qwen3.5:9b'&&row.disabled));
+   assert.equal(settingsWrites,0);
+ }finally{
+   globalThis.document=previous.document;
+   globalThis.__ramoModelRegistry=previous.registry;
+   globalThis.localStorage=previous.storage;
+ }
+});

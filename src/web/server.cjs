@@ -1936,6 +1936,25 @@ function createRamoWeb(options = {}) {
       return rows;
     }
     if(method==='models')return refreshCatalogueOnline(params.refresh===true);
+    if(method==='selectModel'){
+      await refreshCatalogueOnline();
+      const id=typeof params.chatId==='string' ? params.chatId : '';
+      if(!id)throw Error('Choose a conversation before changing its model.');
+      const existing=readRegistry(dataDir).find(row=>row.id===id);
+      if(existing?.deleted)throw Error('That conversation was deleted.');
+      const revision=existing?.revision||0;
+      if(revision!==params.expectedRevision)throw Error('This chat changed on another device. Reopen it and choose the model again.');
+      const resolved=resolveId(params.model);
+      const model=models.find(row=>row.id===resolved);
+      if(!model)throw Error('That model is not available. Choose a model from the current list.');
+      if(existing?.model===resolved)return {model:resolved,name:model.model,revision,updated:existing.updated||0};
+      if(tasks.list().some(task=>task.chatId===id&&['queued','preparing','running','cancelling'].includes(task.status))){
+        throw Error('Wait for this conversation to finish before changing its model.');
+      }
+      const updated=Math.max(Date.now(),Number(existing?.updated||0)+1);
+      upsertEntries(dataDir,[{id,model:resolved,revision:revision+1,updated,source:'desktop'}]);
+      return {model:resolved,name:model.model,revision:revision+1,updated};
+    }
     if(method==='state'&&(!owner||owner.key!==params.chatId||owner.sessionId!==activeSessionId))return null;
     if(method==='changes'&&(!owner||owner.sessionId!==activeSessionId))return [];
     if(method==='abort'||(method==='prompt'&&params.queue==='steer')){

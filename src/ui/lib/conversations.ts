@@ -37,6 +37,16 @@ export function chatTitle(chat: ChatRecord): string {
   return chat.id === 'main' ? 'Saved conversation' : 'New conversation';
 }
 
+/**
+ * Chat records store a question and reply together as one turn.
+ * Count each visible side instead of displaying the raw turn count.
+ */
+export function chatMessageCount(messages: readonly ChatMessage[] = []): number {
+  return messages.reduce((count, message) => count
+    + Number(Boolean(String(message.user ?? '').trim() || message.attachments?.length))
+    + Number(Boolean(String(message.assistant ?? '').trim() || message.activity || message.files?.length)), 0);
+}
+
 /** The timestamp of one message (`at` is a number, or an ISO string in older stores). */
 export function messageStamp(message: ChatMessage): number {
   const at = message.at;

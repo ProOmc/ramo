@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { refreshApiRegistry } from '../lib/models';
 import { readableError, ollamaStartError } from '../lib/local-errors';
 import { ConnectionsSettings } from '../pages/ConnectionsSettings';
-import { pickOllamaDefaults } from '../../runtime/ollama-tier-defaults.cjs';
+import { isLikelyChatModel, pickOllamaDefaults } from '../../runtime/ollama-tier-defaults.cjs';
 import appMode from '../../config/app-mode.json';
 
-interface OllamaModel { name: string; parameters?: string; size?: number }
+interface OllamaModel { name: string; family?: string; parameters?: string; size?: number | null }
 interface OllamaInventory { online: boolean; installed?: boolean; port: number; models: OllamaModel[]; error?: string }
 interface SetupState { complete: boolean; ollamaPort: number; tiers: { fast?: string; smart?: string; superSmart?: string } }
 interface KeyStatus { provider: string; name: string; saved: boolean; masked: string | null }
@@ -126,7 +126,7 @@ export function SetupScreen({ onComplete, embedded = false }: { onComplete?: () 
       setSetup((current) => {
         const preferred = requestedPort === undefined ? saved.tiers : current.tiers;
         if (!found.online) return { ...saved, ollamaPort: selectedPort, tiers: preferred };
-        const valid = new Set([...found.models.map((row) => row.name), ...profiles.map((profile) => 'api:' + profile.id)]);
+        const valid = new Set([...found.models.filter(isLikelyChatModel).map((row) => row.name), ...profiles.map((profile) => 'api:' + profile.id)]);
         const auto = defaults(found.models);
         const tiers = { ...auto };
         for (const tier of ['fast', 'smart', 'superSmart'] as const) {
@@ -143,9 +143,9 @@ export function SetupScreen({ onComplete, embedded = false }: { onComplete?: () 
   useEffect(() => { void refresh(); }, [refresh]);
   const pinnedLocal = useMemo(() => (['fast', 'smart', 'superSmart'] as const)
     .map((tier) => String(setup.tiers[tier] || '').trim())
-    .filter((name) => name && !name.startsWith('api:')), [setup.tiers]);
+    .filter((name) => !name.startsWith('api:') && isLikelyChatModel({ name })), [setup.tiers]);
   const currentInventory = inventory.online && inventory.port === setup.ollamaPort;
-  const modelNames = useMemo(() => inventory.models.map((model) => model.name), [inventory.models]);
+  const modelNames = useMemo(() => inventory.models.filter(isLikelyChatModel).map((model) => model.name), [inventory.models]);
   const choices = currentInventory ? modelNames : pinnedLocal;
   const candidates = [...(currentInventory ? modelNames : []), ...apiProfiles.map((profile) => 'api:' + profile.id)];
   const canFinish = candidates.length > 0;
@@ -158,7 +158,7 @@ export function SetupScreen({ onComplete, embedded = false }: { onComplete?: () 
     finally { setStarting(false); }
   };
   const finish = async () => {
-    if (!canFinish) { setNotice('Connect Ollama with at least one installed model, or add a cloud model above.'); return; }
+    if (!canFinish) { setNotice('Connect Ollama with at least one chat model, or add a cloud chat model above.'); return; }
     const valid = new Set(candidates), auto = defaults(currentInventory ? inventory.models : []), tiers = { ...setup.tiers };
     for (const tier of ['fast', 'smart', 'superSmart'] as const) if (!valid.has(tiers[tier] || '')) tiers[tier] = auto[tier] || candidates[0] || '';
     try {
@@ -170,10 +170,10 @@ export function SetupScreen({ onComplete, embedded = false }: { onComplete?: () 
   };
   return <section className={embedded ? 'oc-setup-screen embedded' : 'oc-setup-screen'} aria-label="Ramo setup">
     <div className="oc-setup-heading"><div><h1>{embedded ? 'Setup' : 'Welcome to Ramo'}</h1><p>Local and cloud models, capability tiers and optional keys.</p></div><span className={canFinish ? 'oc-setup-state ready' : 'oc-setup-state'}>{canFinish ? 'Ready to finish' : 'Setup incomplete'}</span></div>
-    <section className="oc-setup-section"><h2>1. Ollama connection (optional with cloud models)</h2><p role="status">{starting ? 'Starting Ollama. Ramo will check for models automatically…' : loading ? 'Checking for Ollama…' : currentInventory ? `Ollama is ready. ${modelNames.length} installed model${modelNames.length === 1 ? '' : 's'} found.` : 'Ramo hasn’t connected to Ollama on this port. If Ollama is already running, check which port it uses.'}</p>
+    <section className="oc-setup-section"><h2>1. Ollama connection (optional with cloud models)</h2><p role="status">{starting ? 'Starting Ollama. Ramo will check for models automatically…' : loading ? 'Checking for Ollama…' : currentInventory ? `Ollama is ready. ${modelNames.length} chat model${modelNames.length === 1 ? '' : 's'} found.` : 'Ramo hasn’t connected to Ollama on this port. If Ollama is already running, check which port it uses.'}</p>
       <label className="oc-page-field">Ollama port (usually 11434)<input type="number" min={1} max={65535} aria-label="Ollama port" disabled={starting || loading} value={setup.ollamaPort} onChange={(event) => setSetup((old) => ({ ...old, ollamaPort: Number(event.target.value) }))} /></label>
       <div className="oc-page-row"><button type="button" className="oc-shell-button" disabled={starting || loading} onClick={() => void refresh(setup.ollamaPort)}>Check again</button>{!currentInventory && <button type="button" className="oc-shell-button primary" disabled={starting || loading} onClick={() => void startOllama()}>{starting ? 'Starting…' : 'Start Ollama'}</button>}{!currentInventory && <button type="button" className="oc-shell-button" disabled={starting || loading} onClick={() => void setupBridge().downloadOllama().catch((error) => setNotice(readableError(error)))}>Get Ollama</button>}<button type="button" className="oc-shell-button-quiet" onClick={() => void setupBridge().browseOllamaModels().catch((error) => setNotice(readableError(error)))}>Browse Ollama model library</button></div>
-      {currentInventory && !modelNames.length && <p className="oc-setup-guide">Ollama is running but has no models yet. Install a model in Ollama, then choose Check again. You can also add a cloud model below.</p>}
+      {currentInventory && !modelNames.length && <p className="oc-setup-guide">{inventory.models.length ? 'The installed models are for other tasks, such as search or transcription.' : 'Ollama has no models installed yet.'} Install a chat model in Ollama, then choose Check again. You can also add a cloud chat model below.</p>}
     </section>
     <section className="oc-setup-section"><h2>2. Add and assign models</h2><p>Choose which model Ramo uses for each tier. Automatic choices start with smaller models for Fast and larger models for Super Smart. These names describe the tier, not a measured quality score.</p>
       {(['fast', 'smart', 'superSmart'] as const).map((tier) => <label className="oc-page-field" key={tier}>{tier === 'superSmart' ? 'Super Smart' : tier[0].toUpperCase() + tier.slice(1)}<select aria-label={`${tier} model`} value={setup.tiers[tier] || ''} disabled={starting || loading || !canFinish} onChange={(event) => setSetup((old) => ({ ...old, tiers: { ...old.tiers, [tier]: event.target.value } }))}><option value="">{canFinish ? 'Choose automatically' : 'No available models'}</option>{choices.length > 0 && <optgroup label={currentInventory ? 'Ollama' : 'Saved local models (not connected)'}>{[...new Set(choices)].map((name) => <option key={name} value={name} disabled={!currentInventory}>{name}</option>)}</optgroup>}{apiProfiles.length > 0 && <optgroup label="Cloud API models">{apiProfiles.map((profile) => <option key={profile.id} value={'api:' + profile.id}>{profile.name || profile.label} · {profile.providerModel}</option>)}</optgroup>}</select></label>)}
@@ -211,15 +211,16 @@ function QuickStart({ onComplete }: { onComplete: () => void }) {
   const [downloadPercent, setDownloadPercent] = useState<number | null>(null);
   const api = window.ramoDesktop.apiProviders;
 
+  const applyOllamaInventory = useCallback((found: OllamaInventory, preferred?: string) => {
+    setInventory(found);
+    const chatModels = found.models.filter(isLikelyChatModel);
+    setLocalModel((current) => [preferred, current].find((name) => chatModels.some((row) => row.name === name)) || defaults(chatModels).fast || '');
+  }, []);
   const checkOllama = useCallback(async (selectedPort: number, preferred?: string) => {
     if (!Number.isInteger(selectedPort) || selectedPort < 1 || selectedPort > 65535) throw new Error('Enter a valid Ollama port.');
     const found = await window.ramoDesktop.ollamaModels(selectedPort) as OllamaInventory;
-    setInventory(found);
-    return setLocalModel((current) => {
-      const selected = preferred || current;
-      return found.models.some((row) => row.name === selected) ? selected : (defaults(found.models).fast || '');
-    });
-  }, []);
+    applyOllamaInventory(found, preferred);
+  }, [applyOllamaInventory]);
 
   const run = useCallback(async (name: string, message: string, action: () => Promise<void>) => {
     if (running.current) return;
@@ -329,7 +330,8 @@ function QuickStart({ onComplete }: { onComplete: () => void }) {
     <SetupScreen onComplete={onComplete} />
   </>;
   const ollamaPresent = inventory?.online || inventory?.installed;
-  const localReady = !!inventory?.online && inventory.port === port && inventory.models.some((model) => model.name === localModel);
+  const chatModels = (inventory?.models || []).filter(isLikelyChatModel);
+  const localReady = !!inventory?.online && inventory.port === port && chatModels.some((model) => model.name === localModel);
   const visibleModels = catalogue.filter((model) => (model.id + ' ' + (model.label || '')).toLowerCase().includes(filter.trim().toLowerCase()));
   return <section className="oc-setup-screen" aria-label="Ramo quick setup" aria-busy={!!busy}>
     <div className="oc-setup-heading"><div><h1>Welcome to Ramo</h1><p>Connect one model to start chatting. You can add others later.</p></div></div>
@@ -346,15 +348,14 @@ function QuickStart({ onComplete }: { onComplete: () => void }) {
           {ollamaPresent && <button type="button" className="oc-shell-button primary" disabled={!!busy} onClick={() => void run('start', 'Starting Ollama…', async () => {
             try {
               const found = await setupBridge().startOllama(port);
-              setInventory(found);
-              setLocalModel((current) => found.models.some((row) => row.name === current) ? current : (defaults(found.models).fast || ''));
+              applyOllamaInventory(found);
             } catch (error) { throw new Error(ollamaStartError(error, port)); }
           })}>{busy === 'start' ? 'Starting…' : 'Start Ollama'}</button>}
           <button type="button" className="oc-shell-button" disabled={!!busy} onClick={() => void run('check', 'Checking again…', () => checkOllama(port))}>Check again</button>
         </div>
       </>}
-      {inventory?.online && port === inventory.port && !inventory.models.length && <>
-        <p>No models are installed yet. The starter model is a 1.4 GB download. It’s for trying Ramo; you can use a stronger model later.</p>
+      {inventory?.online && port === inventory.port && !chatModels.length && <>
+        <p>{inventory.models.length ? 'Ollama has models for other tasks, but no chat model.' : 'No models are installed yet.'} Download the starter chat model (1.4 GB), or use a cloud provider.</p>
         <div className="oc-page-row">
           <button type="button" className="oc-shell-button primary" disabled={!!busy} onClick={download}>Download starter model</button>
           {busy === 'download' && <button type="button" className="oc-shell-button-quiet" onClick={() => void setupBridge().cancelPull()}>Cancel download</button>}
@@ -362,8 +363,8 @@ function QuickStart({ onComplete }: { onComplete: () => void }) {
         </div>
         {busy === 'download' && <progress aria-label="Current model file download progress" max={100} value={downloadPercent ?? undefined} />}
       </>}
-      {inventory?.online && port === inventory.port && inventory.models.length > 0 && <label className="oc-page-field">Installed model
-        <select value={localModel} disabled={!!busy} onChange={(event) => setLocalModel(event.target.value)}>{inventory.models.map((model) => <option value={model.name} key={model.name}>{model.name}</option>)}</select>
+      {inventory?.online && port === inventory.port && chatModels.length > 0 && <label className="oc-page-field">Installed chat model
+        <select value={localModel} disabled={!!busy} onChange={(event) => setLocalModel(event.target.value)}>{chatModels.map((model) => <option value={model.name} key={model.name}>{model.name}</option>)}</select>
       </label>}
       <details className="oc-setup-guide">
         <summary>Different Ollama port?</summary>

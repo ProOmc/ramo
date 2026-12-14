@@ -7,8 +7,26 @@ function parameterBillions(value) {
   return Number.isFinite(amount) && amount > 0 ? amount / (match[2].toLowerCase() === 'm' ? 1000 : 1) : null;
 }
 
+// Ollama's /api/tags includes model names and usually a primary family, but
+// not reliable task capabilities. Exclude known specialist families and
+// explicit embedding/reranking names; leave unknown/chat/vision/audio chat
+// models selectable. Do not search the namespace or quant/personality tag.
+const SPECIALISTS = [
+  /^(?:all[-_.]?minilm|minilm|bert|nomic[-_.]bert|bge|(?:multilingual[-_.])?e5|embeddinggemma|snowflake[-_.]arctic[-_.]embed2|jina[-_.](?:bert|clip|colbert)|clip)(?:$|[-_.:])/i,
+  /(?:^|[-_.])(?:embed(?:der|dings?)?|rerank(?:er)?)(?:$|[-_.:])/i,
+  /^(?:(?:glm|deepseek)[-_.]ocr|ocria|paddleocr|dots[-_.]ocr|lightonocr|ocr)(?:$|[-_.:])/i,
+  /^(?:(?:distil[-_.]|faster[-_.])?whisperx?|sensevoice(?:small)?|parakeet|moonshine|nemotron[-_.](?:speech|asr)|kokoro|piper[-_.]tts|pocket[-_.]tts|xtts)(?:$|[-_.:])/i,
+];
+
+function isLikelyChatModel(row) {
+  if (typeof row?.name !== 'string' || !row.name.trim()) return false;
+  const modelName = row.name.trim().split('/').at(-1).split(':')[0];
+  const family = typeof row.family === 'string' ? row.family.trim() : '';
+  return !SPECIALISTS.some((pattern) => pattern.test(modelName) || pattern.test(family));
+}
+
 function pickOllamaDefaults(models = [], assigned = {}) {
-  const rows = [...new Map(models.filter((row) => typeof row?.name === 'string' && row.name.trim()).map((row) => [row.name.trim(), {
+  const rows = [...new Map(models.filter(isLikelyChatModel).map((row) => [row.name.trim(), {
     name: row.name.trim(),
     parameters: parameterBillions(row.parameters) ?? parameterBillions(row.name),
     size: Number(row.size) > 0 ? Number(row.size) : null,
@@ -29,4 +47,4 @@ function pickOllamaDefaults(models = [], assigned = {}) {
   };
 }
 
-module.exports = { parameterBillions, pickOllamaDefaults };
+module.exports = { parameterBillions, isLikelyChatModel, pickOllamaDefaults };

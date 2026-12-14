@@ -79,6 +79,7 @@ function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindo
  }
  async function request(method,params={}){
   if(method==='models')return models(params);
+  if(method==='selectModel')return rpc('selectModel',params);
   if(method==='memoryScope')return call('/api/settings',params);
   if(method==='coreStatus')return call('/api/core');
   if(method==='tasks')return call('/api/tasks');

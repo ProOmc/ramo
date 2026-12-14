@@ -33,7 +33,7 @@ class ModelWorker extends EventEmitter {
 
 test('packaged-default desktop first turn and picker share Ollama discovery with setup and phone', async () => {
   const profile=userData(), dataDir=path.join(profile,'work'), config=path.join(profile,'api-providers.json');
-  const installed=['tinyllama:1.1b-chat','smollm2:360m','lfm3:1.7b'];
+  const installed=['tinyllama:1.1b-chat','smollm2:360m','lfm3:1.7b','qwen3.5:4b','qwen3.5:9b'];
   const ollama=http.createServer((req,res) => {
     assert.equal(req.url,'/api/tags');
     res.end(JSON.stringify({models:installed.map(model)}));
@@ -63,13 +63,26 @@ test('packaged-default desktop first turn and picker share Ollama discovery with
     assert.equal(first.messages[0].content[0].text,'Works.');
     await ask('lfm3:1.7b','alternate');
     assert.deepEqual(worker.prompts.map(row=>row.model),['ollama:tinyllama:1.1b-chat','ollama:lfm3:1.7b']);
+    const pick=await desktopRequest('selectModel',{chatId:'first',model:'ollama:qwen3.5:9b',expectedRevision:0});
+    assert.equal(pick.revision,1);
+    assert.equal(pick.name,'qwen3.5:9b');
+    // A late snapshot from before the click cannot restore the Fast tier.
+    await ipcHandlers.get('ramo:chats:mirror')({},[{id:'first',revision:0,model:'qwen3.5:4b',updated:pick.updated+20}]);
+    await assert.rejects(desktopRequest('selectModel',{chatId:'first',model:'qwen3.5:4b',expectedRevision:0}),/changed on another device/);
+    const stored=JSON.parse(fs.readFileSync(path.join(dataDir,'chats.json'),'utf8')).chats.find(row=>row.id==='first');
+    assert.equal(stored.model,'ollama:qwen3.5:9b');
+    // The first send after the click succeeds with the revision returned
+    // by the selection itself, without relying on the background mirror.
+    const afterPick=await desktopRequest('assign',{chatId:'first',owner:{key:'first',cwd:assistant,mode:'assistant',model:pick.model,revision:pick.revision},input:{text:'Using 9B',model:pick.model}});
+    assert.equal(afterPick.messages[0].content[0].text,'Works.');
+    assert.equal(worker.prompts.at(-1).model,'ollama:qwen3.5:9b');
     const boot=await fetch('http://127.0.0.1:'+agentPort+'/api/bootstrap',{headers:{Authorization:'Bearer '+token}}).then(r=>r.json());
     assert.deepEqual(boot.models.map(row=>row.id),models.map(row=>row.id));
     installed.splice(0,1);
     const refreshed=await desktopRequest('models',{refresh:true});
     assert.ok(!refreshed.some(row=>row.id==='ollama:tinyllama:1.1b-chat'));
     await assert.rejects(ask('tinyllama:1.1b-chat','removed'),/Model unavailable/);
-    assert.equal(worker.prompts.length,2);
+    assert.equal(worker.prompts.length,3);
     assert.equal(typeof installedDesktop.models,'function');
   } finally {
     app.emit('before-quit');

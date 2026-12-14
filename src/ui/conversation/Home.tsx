@@ -182,9 +182,18 @@ export function HomePage() {
 
   return (
     <div className="ramo-chat-shell">
-      <div className="oc-chat-workspace-bar"><div className="ramo-chat-title"><strong>{(chat && chat.title && messages.length) ? chatTitle(chat) : 'Ramo'}</strong></div><CoreReadout reading={core} open={coreOpen} onToggle={() => setCoreOpen(!coreOpen)} /></div>
+      <div className="oc-chat-workspace-bar">
+        <div className="ramo-chat-title"><strong>{(chat && chat.title && messages.length) ? chatTitle(chat) : 'Ramo'}</strong></div>
+        <div className="oc-chat-workspace-actions">
+          {messages.length > 0 ? (
+            <button type="button" className="oc-transcript-find" title="Search this conversation (Ctrl+F)" aria-label="Search this conversation" aria-expanded={searchOpen} onClick={() => { setSearchOpen((open) => !open); if (!searchOpen) window.setTimeout(() => searchRef.current?.focus(), 0); }}>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="10.6" cy="10.6" r="6.4"/><path d="m15.2 15.2 5 5"/></svg>
+            </button>
+          ) : null}
+          <CoreReadout reading={core} open={coreOpen} onToggle={() => setCoreOpen(!coreOpen)} />
+        </div>
+      </div>
       {coreOpen && <Core {...core} />}
-      {messages.length > 0 ? <button type="button" className="oc-transcript-find" title="Search this conversation (Ctrl+F)" aria-label="Search this conversation" aria-expanded={searchOpen} onClick={() => { setSearchOpen((open) => !open); if (!searchOpen) window.setTimeout(() => searchRef.current?.focus(), 0); }}>Find</button> : null}
       {searchOpen ? (
         <div className="oc-transcript-search" role="search">
           <input ref={searchRef} spellCheck={false} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} onKeyDown={(event) => {
