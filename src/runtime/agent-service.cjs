@@ -3,16 +3,11 @@ const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),
 const {GATEWAY_VERSION,discover,location,migrate}=require('./agent-controller.cjs');
 const {atomic}=require('./task-manager.cjs');
 async function start(root){
- const info=location(root),lock=info+'.lock';
- fs.mkdirSync(path.dirname(info),{recursive:true});
- try{fs.writeFileSync(lock,String(process.pid),{flag:'wx'})}catch(e){
-  if(e.code!=='EEXIST')throw e;
-  const pid=Number(fs.readFileSync(lock,'utf8'));if(!pid)throw Error('Incomplete service lock at '+lock);
-  try{process.kill(pid,0);return}catch(err){if(err.code!=='ESRCH')throw err}
-  fs.unlinkSync(lock);fs.writeFileSync(lock,String(process.pid),{flag:'wx'});
- }
- process.on('exit',()=>{try{if(fs.readFileSync(lock,'utf8')===String(process.pid))fs.unlinkSync(lock)}catch{}});
- if(await discover(root))return;
+ const info=location(root);
+ const {acquireGatewayLease}=require('./gateway-lease.cjs');
+ const release=await acquireGatewayLease(info,{discover:()=>discover(root)});
+ if(!release)return;
+ process.once('exit',release);
  migrate(root);
  const token=crypto.randomUUID(),{createRamoWeb,tailscaleAddress}=require('../web/server.cjs');
  let owner=null;
