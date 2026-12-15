@@ -21,10 +21,30 @@
 .ramo-chat-title strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 15px; font-weight: 600; }
 #ramo-workspace-content-v180 .oc-chat-workspace-bar { align-items: center; justify-content: space-between; gap: 12px; }
 #ramo-workspace-content-v180 .ramo-reading { box-sizing: border-box; }
-#ramo-workspace-pane-v180 #ramo-workspace-content-v180 .ramo-w-chat.user {
-  width: fit-content; max-width: min(90%, 640px); margin-left: auto; border-radius: 16px !important;
-  background: color-mix(in srgb, var(--oc-accent) 12%, var(--oc-surface)) !important;
+html[data-ramo-theme="graphite"] {
+  --oc-user-bubble: #435043;
+  --oc-user-edge: #81957b;
+  --oc-user-link: #d4efad;
 }
+html[data-ramo-theme="paper"] {
+  --oc-user-bubble: #b9c7a8;
+  --oc-user-edge: #596c4e;
+  --oc-user-link: #253b20;
+}
+#ramo-workspace-pane-v180 #ramo-workspace-content-v180 .ramo-w-chat.user {
+  width: fit-content; max-width: min(90%, 640px); margin-left: auto !important; border-radius: 16px !important;
+  color: var(--oc-text) !important;
+  border: 1px solid var(--oc-user-edge) !important;
+  background: var(--oc-user-bubble) !important;
+}
+#ramo-workspace-pane-v180 #ramo-workspace-content-v180 .ramo-w-chat.user a {
+  color: var(--oc-user-link) !important;
+}
+#ramo-workspace-content-v180 .ramo-w-chat.user .ramo-message-options > summary,
+#ramo-workspace-pane-v180 #ramo-workspace-content-v180 .ramo-w-chat.user .oc-message-actions button {
+  color: var(--oc-text) !important;
+}
+.ramo-reply-limit { margin: 6px 0; color: var(--oc-muted); font-size: 12px; }
 #ramo-workspace-pane-v180 #ramo-workspace-content-v180 .ramo-w-chat.assistant {
   width: 100%; max-width: 680px; line-height: 1.65;
 }

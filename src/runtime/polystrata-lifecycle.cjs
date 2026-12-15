@@ -153,7 +153,10 @@ function createPolystrataLifecycle({ logFileFor = null, onStatus = () => {} } = 
 
   async function unload(key) {
     const profile = PROFILES[key];
-    if (!profile) return { unloaded: false, skipped: true };
+    const owned = children.get(key);
+    if (!profile || !owned?.pid || owned.exitCode != null || owned.signalCode != null) {
+      return { unloaded: false, skipped: true, reason: 'not-owned' };
+    }
     // Never unload a model out from under a live generation in the other
     // frontend (its busy heartbeat stamp says so). Manual unload-all in
     // vram-idle.cjs goes direct and is unaffected.
@@ -166,7 +169,10 @@ function createPolystrataLifecycle({ logFileFor = null, onStatus = () => {} } = 
       }
     } catch { /* stamp unreadable: proceed */ }
     const rows = await probe(profile);
-    if (!rows) return { unloaded: false, skipped: true };
+    if (owned !== children.get(key) || owned.exitCode != null || owned.signalCode != null ||
+        !rows?.some(row => row.id === profile.model || row.aliases?.includes(profile.model))) {
+      return { unloaded: false, skipped: true };
+    }
     const res = await requestJson(profile.port, '/unload?wait=15', { method: 'POST', body: {}, timeout: 60000 });
     return { unloaded: res.status === 200, status: res.body?.status || res.status };
   }

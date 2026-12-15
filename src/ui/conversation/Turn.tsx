@@ -179,6 +179,7 @@ export function Turn({ message, index }: TurnProps) {
           <div className="oc-response-body">
             <ActivityTimeline run={run} />
             {assistantText ? <div ref={chartRef} dangerouslySetInnerHTML={{ __html: renderMarkdown(assistantText) }} /> : null}
+            {assistantText && message.status === 'partial' ? <p className="ramo-reply-limit">Stopped at the model’s output limit.</p> : null}
           </div>
           <div className="ramo-answer-options"><details className="ramo-message-options"><summary>Actions</summary><div className="oc-message-actions">
             {assistantText ? <button type="button" data-oc-message-speak="true" aria-label={speaking ? 'Stop reading' : 'Read answer aloud'} aria-pressed={speaking} onClick={speakAnswer} dangerouslySetInnerHTML={{ __html: '<span>' + SPEAKER + '</span> ' + (speaking ? 'Stop' : 'Speak') }} /> : null}

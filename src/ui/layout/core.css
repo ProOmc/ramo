@@ -17,10 +17,11 @@
 .ramo-core-art .ramo-core-vram-arc { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .ramo-core-vram-arc path { fill: none; stroke: var(--oc-rule); stroke-width: 8px; }
 .ramo-core-vram-arc path + path { stroke-width: 9px; }
-.ramo-core-metrics { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 8px; margin: 0; text-align: center; }
+.ramo-core-metrics { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 8px; margin: 0; text-align: center; font-variant-numeric: tabular-nums; }
 .ramo-core-panel dt { color: var(--oc-muted); font-size: 12px; }
 .ramo-core-panel dd { margin: 4px 0 0; font-size: 15px; line-height: 1.4; overflow-wrap: anywhere; }
 .ramo-core-panel .ramo-core-gpu-name { margin-top: 10px; text-align: center; }
+.ramo-core-panel .ramo-core-sample { font-size: 11px; text-align: center; }
 .ramo-core-info { margin: 20px 0 0; }
 .ramo-core-info > div { padding: 10px 0; border-top: 1px solid var(--oc-rule); }
 .ramo-core-info small { display: block; margin-top: 4px; color: var(--oc-muted); }
@@ -43,6 +44,7 @@
   .ramo-core-metrics > div { display: flex; align-items: baseline; gap: 7px; justify-content: space-between; }
   .ramo-core-metrics dd { margin: 0; font-size: 13px; }
   .ramo-core-panel .ramo-core-gpu-name { margin-top: 8px; text-align: start; font-size: 12px; }
+  .ramo-core-panel .ramo-core-sample { text-align: start; }
   .ramo-core-info { margin: 0; }
   .ramo-core-info > div { padding: 9px 0; }
   .ramo-core-info > div:last-child { padding-bottom: 0; }
@@ -50,7 +52,7 @@
 }
 .ramo-core-readout {
   display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) auto;
+  grid-template-columns: 16px minmax(0, 1fr);
   align-items: center;
   gap: 5px;
   flex: none;
@@ -70,12 +72,9 @@
 .ramo-core-readout span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ramo-core-readout small { font: inherit; }
 .ramo-core-readout small::before { content: ' · '; }
-.ramo-core-readout strong { font-weight: 550; white-space: nowrap; }
 @media (max-width: 490px) {
-  .ramo-core-readout { display: inline-flex; gap: 5px; max-width: none; padding-inline: 2px; }
-  .ramo-core-readout svg { flex: none; width: 14px; height: 14px; }
-  .ramo-core-readout[data-has-vram="true"] .ramo-core-readout-status { display: none; }
-  .ramo-core-readout strong { font-size: 11px; }
+  .ramo-core-readout { gap: 4px; max-width: min(36vw, 170px); padding-inline: 2px; }
+  .ramo-core-readout svg { width: 14px; height: 14px; }
 }
 
 @media (max-height: 450px) {
@@ -84,3 +83,44 @@
   .ramo-core-info dd { margin: 0; }
   .ramo-core-art { width: min(100%, 112px); }
 }
+
+.ramo-home-core { padding-block: clamp(10px, 5vh, 60px); }
+.ramo-home-core .ramo-core-panel { max-height: none; overflow: visible; border-bottom: 0; }
+
+
+.ramo-classic-home .ramo-chat-scroll { overflow: hidden; }
+#ramo-workspace-content-v180 .ramo-classic-home .oc-chat-workspace-bar { display: none; }
+.ramo-classic-home #ramo-core-layer {
+  position: absolute;
+  left: 50%;
+  top: 50vh;
+  width: clamp(200px, 36vh, 380px);
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+}
+
+/* Keep the vintage HUD glow on the values and the labels crisp. */
+#ramo-stage-overlay-v180[data-readout-hud] .ramo-classic-home .oc-core-gpu-metric > span,
+#ramo-stage-overlay-v180[data-readout-hud] .ramo-classic-home .oc-core-gpu-model > span {
+  color: var(--oc-soft);
+  text-shadow: 0 0 6px rgb(96 165 250 / 42%);
+}
+.ramo-classic-home .oc-core-gpu-metric > strong { font-variant-numeric: tabular-nums; }
+.ramo-classic-model {
+  position: absolute;
+  top: calc(100% + 54px);
+  inset-inline: -22%;
+  text-align: center;
+  color: var(--oc-text);
+  font: 12px/1.5 system-ui, sans-serif;
+  pointer-events: auto;
+}
+.ramo-classic-model-label, .ramo-classic-model-status, .ramo-classic-model small { color: var(--oc-muted); }
+.ramo-classic-model-status::before { content: ' · '; }
+.ramo-classic-model small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+@media (max-height: 760px) {
+  .ramo-classic-model { top: calc(100% + 51px); }
+}
+
+#ramo-stage-overlay-v180[data-readout-hud] .oc-core-gpu-model > i[data-model-live="false"] { color: var(--oc-muted); text-shadow: none; }
+#ramo-stage-overlay-v180[data-readout-hud] .oc-core-gpu-model > i[data-model-live="false"]::before { animation: none; box-shadow: none; }

@@ -21,6 +21,17 @@ function contentBox(stageW: number): { left: number; width: number } {
   return { left: Math.round(left), width: Math.round(width) };
 }
 
+// Use the actual renderer height unless it extends into space the OS marks
+// outside the display work area (e.g. a taskbar on a maximized Windows window).
+// Chromium reports both in CSS pixels, so no extra DPR conversion is needed.
+function viewportGeometry() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const { height, availHeight } = window.screen;
+  const bottomOverflow = availHeight > 0 ? Math.max(0, Math.min(h - availHeight, height - availHeight)) : 0;
+  return { w, h, bottomOverflow };
+}
+
 function ToastHost() {
   const { toast, clearToast } = useShell();
   const toastRef = useRef<HTMLDivElement>(null);
@@ -46,8 +57,8 @@ function ToastHost() {
 }
 
 function Shell() {
-  const { page, messages } = useShell();
-  const [dims, setDims] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }));
+  const { page, messages, activeChatId, draftChat } = useShell();
+  const [dims, setDims] = useState(viewportGeometry);
   const compact = dims.w <= 900;
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const box = useMemo(() => contentBox(dims.w), [dims.w]);
@@ -64,12 +75,19 @@ function Shell() {
     root.style.setProperty('--oc-pane-left', box.left + 'px');
     root.style.setProperty('--stage-w', dims.w + 'px');
     root.style.setProperty('--stage-h', dims.h + 'px');
-  }, [box.left, box.width, dims.w, dims.h]);
+    root.style.setProperty('--oc-work-area-overflow', dims.bottomOverflow + 'px');
+    // Updating a CSS inset moves the composer without resizing it, so its
+    // ResizeObserver alone would not update the transcript/picker reserve.
+    root.dispatchEvent(new Event('ramo-shell-geometry'));
+  }, [box.left, box.width, dims.w, dims.h, dims.bottomOverflow]);
 
   // The legacy used a window resize listener; matchMedia also fires for
   // device-metrics overrides (and never misses the user's actual drag).
   useEffect(() => {
-    const onResize = () => setDims({ w: window.innerWidth, h: window.innerHeight });
+    const onResize = () => {
+      const next = viewportGeometry();
+      setDims((prev) => prev.w === next.w && prev.h === next.h && prev.bottomOverflow === next.bottomOverflow ? prev : next);
+    };
     const mq = window.matchMedia('(max-width: 900px)');
     mq.addEventListener('change', onResize);
     window.addEventListener('resize', onResize);
@@ -78,7 +96,7 @@ function Shell() {
   }, []);
 
   useEffect(() => { if (!compact) setSidebarOpen(false); }, [compact]);
-  useEffect(() => { setSidebarOpen(false); }, [page]);
+  useEffect(() => { setSidebarOpen(false); }, [page, draftChat, activeChatId]);
   useEffect(() => {
     if (!sidebarOpen) return undefined;
     const onKey = (event: KeyboardEvent) => {
@@ -106,7 +124,7 @@ function Shell() {
     : <HomePage />;
 
   return (
-    <div id="ramo-stage-overlay-v180" className={`${compact ? ' oc-compact' : ''}${sidebarOpen && compact ? ' sidebar-open' : ''}`} data-shell="react">
+    <div id="ramo-stage-overlay-v180" className={`${compact ? ' oc-compact' : ''}${sidebarOpen && compact ? ' sidebar-open' : ''}`} data-shell="react" data-readout-hud>
       {compact && (
         <button id="oc-mobile-nav" type="button" aria-label="Toggle navigation" aria-controls="oc-studio-sidebar" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen((v) => !v)}>
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>

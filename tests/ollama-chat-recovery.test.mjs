@@ -36,8 +36,10 @@ test('packaged default desktop can talk to the Setup-tested Ollama tag; blank an
   const requests=[];
   const mock=http.createServer(async (req,res)=>{
     if(req.url==='/api/tags'){res.end(JSON.stringify({models:[{name:model}]}));return;}
+    if(req.url==='/api/version'){res.end(JSON.stringify({version:'0.40.6'}));return;}
     assert.equal(req.url,'/api/chat');
     const payload=await readBody(req);requests.push(payload);
+    assert.equal(payload.model, model+':local');
     if(Object.hasOwn(payload,'think')){
       res.writeHead(400);res.end(JSON.stringify({error:`"${model}" does not support thinking`}));return;
     }

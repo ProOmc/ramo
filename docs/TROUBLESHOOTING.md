@@ -10,3 +10,8 @@
 - **Email test fails:** re-check the address and paste a fresh app password (normal account passwords are rejected by Gmail/Outlook/iCloud), confirm the provider preset matches your account, and try **Test connection** again. Ramo never displays the saved password.
 - **Windows warns about the app:** this build is unsigned. Verify the release checksum and make sure the ZIP came from the official Ramo Releases page.
 - **A cloud provider fails:** confirm the exact model ID, key, and provider quota. Do not include keys in bug reports.
+
+
+**After an upgrade, Ramo says another service version is running.** Close the new window. In the previous Ramo app, choose **Tasks → Phone access and background service → Quit Ramo**, then open the new version. If you started the service separately, stop it with its own launcher. If the previous copy is no longer available, save other work and restart Windows. Do not delete your chat or service files.
+
+**A different local AI app is using GPU memory.** Ramo does not automatically evict independently started Basalt, PolyStrata or Ollama models. Free GPU memory in the app that owns the model, or choose a smaller model. **Unload all models** is a separate explicit action and can interrupt other apps using those servers.

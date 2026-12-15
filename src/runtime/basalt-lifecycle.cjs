@@ -17,7 +17,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn, execFile } = require('node:child_process');
+const { spawn } = require('node:child_process');
 
 function firstExisting(candidates) {
   return candidates.find((candidate) => { try { return !!candidate && fs.existsSync(candidate); } catch { return false; } }) || null;
@@ -141,8 +141,8 @@ function createBasaltLifecycle({ logFileFor = null, onStatus = () => {}, spawnPr
         await beforeStart?.();
         signal?.throwIfAborted();
         if (rows) {
-          const result = await stopExternal();
-          if (!result.stopped) throw Error('Could not restart the inactive Basalt server.');
+          const result = await stop();
+          if (!result.stopped) throw Error('This Basalt server was started outside Ramo. Restart it in its own launcher, then try again.');
           signal?.throwIfAborted();
         }
         onProgress('starting','Starting '+profile.label+'…');
@@ -185,7 +185,7 @@ function createBasaltLifecycle({ logFileFor = null, onStatus = () => {}, spawnPr
   }
 
   async function stop() {
-    if (!child || child.exitCode !== null) return { stopped: false, external: true };
+    if (!child?.pid || child.exitCode !== null || child.signalCode != null) return { stopped: false, external: true };
     const target = child;
     child = null;
     if (process.platform === 'win32') {
@@ -201,42 +201,6 @@ function createBasaltLifecycle({ logFileFor = null, onStatus = () => {}, spawnPr
     return { stopped: true };
   }
 
-  function killPortOwner(port) {
-    return new Promise((resolve) => {
-      execFile('netstat', ['-ano', '-p', 'TCP'], { windowsHide: true }, (error, stdout) => {
-        if (error || !stdout) return resolve(false);
-        const match = stdout.split(/\r?\n/).find((line) => line.includes(`:${port} `) && line.includes('LISTENING'));
-        const pid = match && /(\d+)\s*$/.exec(match.trim())?.[1];
-        if (!pid) return resolve(false);
-        execFile('taskkill.exe', ['/PID', pid, '/T', '/F'], { windowsHide: true }, (killError) => resolve(!killError));
-      });
-    });
-  }
-
-  /**
-   * Stop Basalt even when this process did not start it (orphan from a dead
-   * parent, or started by the other frontend). Used on model switches and
-   * manual unload, where exclusivity matters more than ownership: Basalt
-   * cannot sit next to another large model on the 8GB card.
-   */
-  async function stopExternal() {
-    if (child && child.exitCode === null) return stop();
-    // Never kill a Basalt that belongs to a live generation in the other
-    // frontend: its busy heartbeat stamp says so.
-    try {
-      if (logFileFor) {
-        const { otherFrontendBusy } = require('./vram-idle.cjs');
-        if (otherFrontendBusy(path.dirname(logFileFor(profile)))) {
-          return { stopped: false, external: true, reason: 'busy-other-frontend' };
-        }
-      }
-    } catch { /* stamp unreadable: proceed with the eviction */ }
-    const rows = await probe();
-    if (!rows) return { stopped: false, external: true, reason: 'not-running' };
-    const stopped = await killPortOwner(profile.port);
-    return { stopped, external: true };
-  }
-
   function close() {
     if (child && child.exitCode === null) {
       if (process.platform === 'win32') spawnProcess('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', shell: false });
@@ -245,7 +209,7 @@ function createBasaltLifecycle({ logFileFor = null, onStatus = () => {}, spawnPr
     child = null;
   }
 
-  return { requireReady, ensure, stop, stopExternal, close, probe, profile };
+  return { requireReady, ensure, stop, close, probe, profile };
 }
 
 module.exports = { createBasaltLifecycle, matchesBasaltRow, BASALT_PROFILE: PROFILE };

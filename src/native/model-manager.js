@@ -9,7 +9,8 @@ const { spawn } = require('child_process');
 const { app, dialog, BrowserWindow } = require('electron');
 const {contextPlan,inspectMemory}=require('./work/context.cjs');
 const {findProjector,findQwenModel,projectorArgs,tunedQwenOptions}=require('./work/vision.cjs');
-const {ollamaPort,modelNameKey,readOllamaInventory}=require('./work/ollama-inventory.cjs');
+const {ollamaPort,readOllamaInventory,localOllamaChatName}=require('./work/ollama-inventory.cjs');
+const {isLocalOllamaChatModel,isRemoteOllamaModel}=require('./work/ollama-tier-defaults.cjs');
 const {writePreset}=require('./work/llama-preset.cjs');
 const {llamaLaunchArgs}=require('./work/llama-args.cjs');
 const {matchesModelRow}=require('./model-alias.js');
@@ -201,6 +202,7 @@ class ModelManager {
       const state=probe.online?(probe.ready?(modelState==='loaded'?'Model loaded':unavailable?'Model '+modelState:'API ready'):'Alias mismatch'):active?'Loading':fs.existsSync(p.exe)&&(p.kind==='ollama'||isGGUF(p.modelPath)||fs.existsSync(p.preset||'')||(p.kind==='basalt'&&fs.existsSync(p.config||'')))?'Installed · stopped':'Needs configuration';
       const detail=unavailable?'Configured alias '+p.model+' reports '+modelState+'. '+(['failed','error'].includes(modelState)?'Inspect server logs in Local Models, then retry Start model.':'Use Start model to load it or wait for loading to finish.'):probe.detail;
       return {id:p.id,title:p.title,kind:p.kind,port:p.port,model:p.model,installedModels:inventory?.models.map(m=>m.name),context:probe.context||p.context||null,gpu:p.gpu||'all',cpuMoe:!!p.cpuMoe,flash:p.flash!==false,kv:p.kv||'q8_0',threads:p.threads||8,preset:p.preset||'',
+        ollamaModels:inventory?.models.map(row=>({name:row.name,remote:isRemoteOllamaModel(row),localChat:isLocalOllamaChatModel(row)})),
         startup:this.startups.get(p.id)?.summary||null,
         online:probe.online,occupied:!!probe.occupied,detail,
         ready,modelState,aliases:probe.aliases||[],state,
@@ -484,11 +486,10 @@ class ModelManager {
       if(!selected)throw new Error('Choose an installed model to load, or select one in Settings → Setup.');
       const inventory=await this.listOllamaModels(p.port);
       if(!inventory.online)throw new Error('Open Ollama first, then choose a model to load.');
-      const installed=inventory.models.find(row=>modelNameKey(row.name)===modelNameKey(selected));
-      if(!installed)throw new Error('That model is not installed. Choose another from the list.');
-      const r=await request(p.port,'/api/generate',{method:'POST',timeout:300000,body:{model:installed.name,prompt:'',stream:false,keep_alive:'10m'}});
-      if(r.status>=400)throw new Error('Ollama could not load '+installed.name+'. Try a smaller model or close other apps.');
-      return {message:'Loaded '+installed.name+'.'};
+      const model=await localOllamaChatName(p.port,selected,{inventory});
+      const r=await request(p.port,'/api/generate',{method:'POST',timeout:300000,body:{model,prompt:'',stream:false,keep_alive:'10m'}});
+      if(r.status>=400)throw new Error('Ollama could not load '+selected+'. Try a smaller model or close other apps.');
+      return {message:'Loaded '+selected+'.'};
     }
     if(!(await this.probe(p)).online)throw new Error('Start the server first.');
     if(p.kind==='bonsai'){

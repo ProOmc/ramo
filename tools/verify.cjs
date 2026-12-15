@@ -1,8 +1,10 @@
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),assert=require('node:assert/strict');
 const root=path.resolve(__dirname,'..'),originalRoot=path.resolve(root,'../..');
+const {verifyStage,sourceCommit}=require('./release-files.cjs');
+const manifest=verifyStage(path.join(root,'release/Ramo'),sourceCommit(root),require('../package.json').version);
 const sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 function files(dir){return fs.readdirSync(dir,{withFileTypes:true}).flatMap(e=>e.isDirectory()?files(path.join(dir,e.name)):[path.join(dir,e.name)]);}
-const result={version:'3.0.0-dev',checkedAt:new Date().toISOString(),checks:[],originalFilesChecked:0,applicationFilesChecked:0};
+const result={version:manifest.version,sourceCommit:manifest.sourceCommit,mode:manifest.mode,releaseFileCount:Object.keys(manifest.files).length,checkedAt:new Date().toISOString(),checks:[],originalFilesChecked:0,applicationFilesChecked:0};
 function check(name,pass){assert.ok(pass,name);result.checks.push(name);}
 for(const file of files(path.join(root,'app'))){const dest=path.join(root,'release/Ramo/resources/app',path.relative(path.join(root,'app'),file));assert.ok(fs.existsSync(dest)&&sha(file)===sha(dest),'Staged file differs: '+path.relative(root,file));result.applicationFilesChecked++;}
 check('Staged application has byte parity with compiled app',true);

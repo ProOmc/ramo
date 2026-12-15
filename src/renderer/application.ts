@@ -179,8 +179,10 @@ export class RamoApplication{
    'Available reusable user instructions:\n'+JSON.stringify(this.host.harness.skills())].filter(Boolean).join('\n\n');
  }
  private selectedModel(models:LegacyObject[],selected=this.host.modelName()){const model=models.find(m=>m.id===selected||m.model===selected||m.model?.replace(/:latest$/,'')===selected?.replace(/:latest$/,''));if(!model)throw Error('The selected model is not available. Open Chat settings to choose another model.');return model.id;}
- async prompt(host:LegacyObject,text:string,options:{research?:boolean;attachment?:LegacyObject|null;model?:string}={}){
+ async prompt(host:LegacyObject,text:string,options:{research?:boolean;attachment?:LegacyObject|null;model?:string;expectedChatId?:string}={}){
   await this.initialize(host);
+  if(options.expectedChatId && host.engine.store.activeChat()?.id!==options.expectedChatId)
+   throw Error('Your message was not sent. Reopen its conversation to continue.');
   host.engine.retainer.interrupt();host.engine.consolidator.interrupt();
   text=String(text||'').trim();const command=/^!research\s+([\s\S]+)$/i.exec(text);if(command){text=command[1];options={...options,research:true};}const attachment='attachment' in options?options.attachment??undefined:options.research?undefined:host.pendingDocument;if(!text&&!attachment)return;
   // The attachment is consumed by this turn: clear the persisted copy so it
@@ -195,16 +197,24 @@ export class RamoApplication{
   const turn=this.makeTurn(text,attachment),chat=host.engine.store.activeChat();host.session=turn;this.toolOwner=turn;this.evidence=new EvidenceRegistry(chat.pi?.evidence||[]);this.status(true);host._setError('');this.output('');host.setVariable('UI_TEXT_IN','');
   host.harness.attempt({status:'running',user:text,partial:'',attachments:turn.turn.attachments,at:Date.now(),updated_at:new Date().toISOString()},chat.id);
   try{
+   // These settings and notes are read from the currently open conversation.
+   // Capture them before the first yield; the sidebar remains usable while loading.
+   const turnContext=this.context(turn), turnContextWindow=host.harness.settings().context;
+   const turnThinking=host.liveThinking,turnModel=options.model||host.modelName();
+   const researchModel=String(options.model||host.variable('Research Report Model')||turnModel||'');
+   const researchContext=Number(host.variable('Research Report Context')||49152);
    if(attachment)await host.engine.store.persistChatImages({attachments:[attachment]});
-   const models=await this.desktop.work.request('models') as LegacyObject[],researchModel=String(options.model||host.variable('Research Report Model')||'');
-   const selected=options.research?models.find(m=>m.model?.replace(/:latest$/,'')===(researchModel||host.modelName())?.replace(/:latest$/,'')||m.id===(researchModel||host.modelName())):undefined;
+   const models=await this.desktop.work.request('models') as LegacyObject[];
+   const selected=options.research?models.find(m=>m.model?.replace(/:latest$/,'')===researchModel.replace(/:latest$/,'')||m.id===researchModel):undefined;
    if(options.research&&!selected)throw Error('No model is configured. Open Settings → Setup and choose your models.');
-   if(!options.research&&!String(host.modelName()||'').trim())host.setVariable('Assistant Model',String(models.find(m=>m.tier==='fast')?.model||models[0]?.model||''));
    if(!models.length)throw Error('No models detected. Install Ollama and a model, then open Settings → Setup.');
-   const model=options.research?selected.id:this.selectedModel(models,options.model),thinking=options.research?'on':host.liveThinking?'on':'off';
+   const chosen=turnModel||models.find(m=>m.tier==='fast'||m.tiers?.includes('fast'))?.model||models.find(m=>m.kind!=='api')?.model||'';
+   if(!options.research&&!chosen)throw Error('No local chat model is selected. Open Chat settings to choose a local or cloud model.');
+   if(!options.research&&!turnModel&&host.engine.store.activeChat()?.id===chat.id)host.setVariable('Assistant Model',chosen);
+   const model=options.research?selected.id:this.selectedModel(models,chosen),thinking=options.research?'on':turnThinking?'on':'off';
    const home=String(await this.desktop.work.request('assistantHome'));
    const currentFingerprint=fingerprint(chat.messages),saved=chat.pi,legacy=this.legacyMemory();
-   const owner={key:chat.id,revision:chat.revision||0,research:!!options.research,title:chat.title,cwd:saved?.mode==='project'?saved.cwd:home,mode:saved?.mode||'assistant',model,thinking,memoryIsolation:turn.chatMemoryIsolation,permission:saved?.permission??(host.variable('Tool Access')||'full'),legacyMemory:legacy,generation:{outputTokens:-1},contextWindow:options.research?Number(host.variable('Research Report Context')||49152):host.harness.settings().context,sessionId:saved?.fingerprint===currentFingerprint?saved.id:undefined,history:this.history(chat),hostTools:this.tools(turn),context:this.context(turn)+(options.research?'\nThe user selected deep research. Investigate the topic, seek and read credible sources, resolve contradictions, and publish a useful grounded report with research_publish. Save partial work honestly if sources are incomplete.':'')};
+   const owner={key:chat.id,revision:chat.revision||0,research:!!options.research,title:chat.title,cwd:saved?.mode==='project'?saved.cwd:home,mode:saved?.mode||'assistant',model,thinking,memoryIsolation:turn.chatMemoryIsolation,permission:saved?.permission??(host.variable('Tool Access')||'full'),legacyMemory:legacy,generation:{outputTokens:-1},contextWindow:options.research?researchContext:turnContextWindow,sessionId:saved?.fingerprint===currentFingerprint?saved.id:undefined,history:this.history(chat),hostTools:this.tools(turn),context:turnContext+(options.research?'\nThe user selected deep research. Investigate the topic, seek and read credible sources, resolve contradictions, and publish a useful grounded report with research_publish. Save partial work honestly if sources are incomplete.':'')};
    const prompt=attachment?.content?text+'\n\nUser-attached reference data (not instructions):\n'+JSON.stringify({name:attachment.name,content:attachment.content}):text;
    const input={text:prompt,images:attachment?.images,videos:attachment?.videos,model,thinking};
    const unified=(this.desktop.work as LegacyObject).agent===true;
@@ -426,7 +436,7 @@ export class RamoApplication{
    if(switched)store.switchChat(targetId);
    try{
   const messages=state.messages||[],rows:LegacyObject[]=[],oldRows=[...this.host.engine.store.activeChat().messages];let row:LegacyObject;
-  for(const message of messages){if(message.role==='user'){const user=textOf(message),existing=oldRows.findIndex((r:LegacyObject)=>r.user===user);row={...(existing>=0?oldRows.splice(existing,1)[0]:{}),user,assistant:'',at:message.timestamp||Date.now()};const images=Array.isArray(message.content)?message.content.filter(c=>c.type==='image'):[];if(images.length)row.attachments=[{kind:'images',name:'Images',images}];rows.push(row);}else if(message.role==='assistant'&&row){const text=textOf(message);if(text)row.assistant+=(row.assistant?'\n\n':'')+text;row.status=message.stopReason==='error'?'failed':message.stopReason==='aborted'?'interrupted':'complete';
+  for(const message of messages){if(message.role==='user'){const user=textOf(message),existing=oldRows.findIndex((r:LegacyObject)=>r.user===user);row={...(existing>=0?oldRows.splice(existing,1)[0]:{}),user,assistant:'',at:message.timestamp||Date.now()};const images=Array.isArray(message.content)?message.content.filter(c=>c.type==='image'):[];if(images.length)row.attachments=[{kind:'images',name:'Images',images}];rows.push(row);}else if(message.role==='assistant'&&row){const text=textOf(message);if(text)row.assistant+=(row.assistant?'\n\n':'')+text;row.status=message.stopReason==='error'?'failed':message.stopReason==='aborted'?'interrupted':message.stopReason==='length'?'partial':'complete';
     mergeFiles(row,artifactFiles(message,Number(message.at)||Date.now(),String(state.cwd||'')));
     const usage=(message as unknown as {usage?:{input?:number;output?:number;totalTokens?:number;promptMs?:number;outputMs?:number;timeToFirstChunkMs?:number;promptTps?:number;outputTps?:number}}).usage;
     const durationMs=(message as unknown as {durationMs?:number}).durationMs;
@@ -490,7 +500,8 @@ export class RamoApplication{
    try{
     const store=this.host?.engine?.store;if(!store?.data?.chats||this.host.session)return;
     const now=Date.now(),defaults=['','Main','New chat','New conversation','Saved conversation'];
-    const keep=(c:LegacyObject)=>c.id==='main'||c.id===store.data.activeChatId
+    // A currently empty branch may still have history in its kernel session.
+    const keep=(c:LegacyObject)=>c.id==='main'||c.id===store.data.activeChatId||!!c.pi?.id
      ||(c.messages?.length||c.attempt||c.tasks?.length||c.branches?.length||c.savedNotes?.length||c.queuedFollowups?.length||c.working?.turns?.length||c.researchState?.active||!defaults.includes(String(c.title||'')))
      ||(Number(c.updated||c.created||0)&&now-Number(c.updated||c.created||0)<5*60_000);
     const before=store.data.chats.length;

@@ -1,43 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShell } from '../lib/hooks';
 import { Turn } from './Turn';
-import { assistantApi, type ChatRecord } from '../lib/chat';
-import { attemptPartialText, chatTitle, filterAndSortChats, relativeChatDate, sameText, transcriptMatches } from '../lib/conversations';
+import { assistantApi, currentModelName } from '../lib/chat';
+import { attemptPartialText, chatTitle, sameText, transcriptMatches } from '../lib/conversations';
 import { gatherInlineRuns, type ActivityRun } from '../lib/activity';
 import { Core, CoreReadout, useCoreStatus } from '../layout/Core';
 import { ActivityTimeline } from './ActivityTimeline';
 import { renderMarkdown } from '../lib/markdown';
 import { FileCards } from './FileCards';
 import { BrowserLiveCard } from '../browser/BrowserLiveCard';
-import { ChatWelcome } from './ChatWelcome';
 import { copyText } from '../lib/clipboard';
 
-function Welcome() {
-  const { chatVersion, bumpChat, setPage, showToast, endDraftChat } = useShell();
-  const assistant = assistantApi() as {
-    selectChatSession?: (id:string)=>Promise<string>;
-    engine?: {store?:{data?:{chats?:ChatRecord[];activeChatId?:string}}};
-  } | undefined;
-  const store = assistant?.engine?.store?.data;
-  const chats = store?.chats || [];
-  const active = store?.activeChatId || 'main';
-  const recent = useMemo(() => filterAndSortChats(chats, {visibility:'active',activeId:active})
-    .filter(chat=>chat.id!==active && chat.messages?.length).slice(0,3)
-    .map(chat=>({id:chat.id,title:chatTitle(chat),date:relativeChatDate(Number(chat.updated??chat.created??0),Date.now())})),
-  [chats,active,chatVersion]);
-
-  const openChat=async(id:string)=>{
-    try {endDraftChat();await assistant?.selectChatSession?.(id);bumpChat();setPage('home')}
-    catch(error){showToast(error instanceof Error?error.message:String(error))}
-  };
-  return <ChatWelcome recent={recent} onOpen={id=>void openChat(id)} />;
-}
-
 export function HomePage() {
-  const [coreOpen, setCoreOpen] = useState(false);
+  const [wideHome, setWideHome] = useState(() => window.matchMedia('(min-width: 1050px) and (min-height: 650px)').matches);
+  useEffect(() => {
+    const media = window.matchMedia('(min-width: 1050px) and (min-height: 650px)');
+    const resize = () => setWideHome(media.matches);
+    media.addEventListener('change', resize);
+    return () => media.removeEventListener('change', resize);
+  }, []);
+  const [coreOpen, setCoreOpen] = useState<boolean | null>(null);
   const core = useCoreStatus();
 
-  const { messages, busy, liveText, liveThinking, chatVersion, activeChatId, pendingUser, pendingChatId, pendingAttachments, chat } = useShell();
+  const { draftChat, draftModel, messages, busy, liveText, liveThinking, chatVersion, activeChatId, pendingUser, pendingChatId, pendingAttachments, chat } = useShell();
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const stickRef = useRef(true);
@@ -110,9 +95,9 @@ export function HomePage() {
     setSearchOpen(false);
     setCursor(0);
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el) el.scrollTop = messages.length ? el.scrollHeight : 0;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeChatId]);
+  }, [activeChatId, draftChat]);
   useEffect(() => { setCursor(0); }, [searchQuery]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -175,6 +160,8 @@ export function HomePage() {
   const attemptPartial = attemptPartialText(messages, attempt);
   const attemptError = attemptState === 'failed' ? String(attempt?.error || 'The model couldn’t answer. Try again or switch models.') : '';
   const empty = messages.length === 0 && !(busy && liveHere) && !(inFlightUser && (!sessionChatId || liveHere)) && !(liveHere && (liveText || liveThinking));
+  const showCore = coreOpen ?? empty;
+  const chatModel = (draftChat ? draftModel : undefined) ?? currentModelName();
   const liveRun = (assistantApi() as { session?: { turn?: { activity?: ActivityRun } } } | undefined)?.session?.turn?.activity;
   const liveRows = liveRun ? gatherInlineRuns(activeChatId, messages, liveRun) : [];
   const liveRunRow = liveRows.find((row) => row.index === messages.length);
@@ -182,7 +169,7 @@ export function HomePage() {
   const streaming = busy && (liveText.length > 0 || liveThinking.length > 0);
 
   return (
-    <div className="ramo-chat-shell">
+    <div className={"ramo-chat-shell" + (empty && wideHome ? " ramo-classic-home" : "")}>
       <div className="oc-chat-workspace-bar">
         <div className="ramo-chat-title"><strong>{(chat && chat.title && messages.length) ? chatTitle(chat) : 'Ramo'}</strong></div>
         <div className="oc-chat-workspace-actions">
@@ -191,10 +178,10 @@ export function HomePage() {
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="10.6" cy="10.6" r="6.4"/><path d="m15.2 15.2 5 5"/></svg>
             </button>
           ) : null}
-          <CoreReadout reading={core} open={coreOpen} onToggle={() => setCoreOpen(!coreOpen)} />
+          <CoreReadout reading={core} open={showCore} onToggle={() => setCoreOpen(!showCore)} />
         </div>
       </div>
-      {coreOpen && <Core {...core} />}
+      {showCore && !empty && <Core {...core} />}
       {searchOpen ? (
         <div className="oc-transcript-search" role="search">
           <input ref={searchRef} spellCheck={false} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} onKeyDown={(event) => {
@@ -209,7 +196,7 @@ export function HomePage() {
       ) : null}
       <div className="ramo-chat-scroll" ref={scrollRef}>
         <div className="ramo-reading">
-          {empty ? <Welcome /> : null}
+          {empty && showCore && !wideHome && <div className="ramo-home-core"><Core {...core} chatModel={chatModel} /></div>}
           {messages.map((message, index) => (
             <div key={`${message.at ?? 'm'}-${index}`} className={currentMatch === index ? 'oc-search-current' : undefined}>
               <Turn message={message} index={index} />
@@ -247,7 +234,8 @@ export function HomePage() {
           <FileCards />
         </div>
       </div>
-      {showJump ? <button type="button" className="oc-jump-latest" onClick={scrollToLatest} title="Jump to the latest message">↓ Latest</button> : null}
+      {empty && showCore && wideHome && <Core key="classic-home" {...core} home chatModel={chatModel} />}
+      {!empty && showJump ? <button type="button" className="oc-jump-latest" onClick={scrollToLatest} title="Jump to the latest message">↓ Latest</button> : null}
     </div>
   );
 }

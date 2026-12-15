@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const {
@@ -135,7 +136,7 @@ test('gateway script candidates prefer the bundled layout and node exe falls bac
   const candidates = gatewayScriptCandidates('C:\\fake\\app');
   assert.match(candidates[0], /work.web.server\.cjs$/);
   assert.equal(findGatewayScript('C:\\fake\\app', (p) => p === candidates[1]), candidates[1]);
-  assert.equal(gatewayNodeExe('C:\\fake\\app', () => true), 'C:\\fake\\app\\work\\node\\node.exe');
+  assert.equal(gatewayNodeExe('C:\\fake\\app', () => true), path.join('C:\\fake\\app', 'work', 'node', 'node.exe'));
   assert.equal(gatewayNodeExe('C:\\fake\\app', () => false), 'node');
 });
 

@@ -103,6 +103,9 @@ class LocalSpeech {
       // Always prefer the warm worker: the model stays loaded across turns, so a
       // recognition starts with the microphone rather than with a model load.
       try{await this.hot();}catch(_){}
+      // A mic click or push-to-talk release during first-use setup cancels
+      // the capture. Never open the device later, after the user has stopped.
+      if(this.stopRequested)return '';
       if(this.hotReady&&this.hotChild){
         this.phase='listening';
         return await new Promise((resolve,reject)=>{

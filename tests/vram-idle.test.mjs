@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { createVramIdleClearer } = require('../src/runtime/vram-idle.cjs');
 
-function harness(t, loaded) {
+function harness(t, loaded, owns = () => true) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ramo-vram-idle-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   let now = 1_800_000_000_000;
@@ -19,6 +19,7 @@ function harness(t, loaded) {
     log: { log() {}, warn() {}, error() {} },
     nowFn: () => now,
     probeLoaded: async () => loaded,
+    unloadOwned: async (item) => { if (!owns(item)) return false;unloaded.push(item.id);return true; },
     unload: async (item) => { unloaded.push(item.id); return true; },
   });
   return { clearer, unloaded, setNow: (v) => { now = v; }, getNow: () => now };
@@ -34,7 +35,7 @@ test('VRAM is kept while chats are active within ten minutes', async (t) => {
   assert.deepEqual(unloaded, []);
 });
 
-test('VRAM holders unload after ten minutes without a chat', async (t) => {
+test('owned VRAM holders unload after ten minutes without a chat', async (t) => {
   const loaded = [
     { kind: 'polystrata', id: 'unbound', port: 8080 },
     { kind: 'polystrata', id: 'qwen4', port: 8081 },
@@ -86,4 +87,14 @@ test('manual unloadAll clears loaded models regardless of recent activity', asyn
   const cleared = await clearer.unloadAll();
   assert.equal(cleared.length, 3);
   assert.deepEqual(unloaded.sort(), ['heretic-4b-vision', 'qwen4-basalt', 'unbound']);
+});
+
+test('idle time and automatic Feed preparation never evict externally-owned models', async t=>{
+  const models=[{kind:'basalt',id:'shared-basalt'},{kind:'ollama',id:'shared-ollama'},{kind:'polystrata',id:'shared-polystrata'}];
+  const {clearer,unloaded,getNow,setNow}=harness(t,models,()=>false);
+  setNow(getNow()+11*60_000);
+  assert.deepEqual((await clearer.checkNow()).cleared,[]);
+  assert.deepEqual(await clearer.unloadForBasalt(),[]);
+  assert.deepEqual(unloaded,[]);
+  assert.equal((await clearer.unloadAll()).length,3,'explicit unload remains separate');
 });

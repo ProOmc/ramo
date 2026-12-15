@@ -50,14 +50,11 @@ Use Node 22.19+ and npm on Windows x64. Bootstrap versions and archive SHA-256 v
 ```powershell
 npm ci
 npm run bootstrap
-npm run check
-npm run build
+npm run package
 npm test
-node tools/stage.cjs
-node tools/verify.cjs
 ```
 
-The app is written to `release/Ramo`; run `Ramo.exe` directly. These checks are model-free and do not assess answer quality or live-search availability.
+Use a clean public checkout for staging. Each stage replaces the generated `release/Ramo` tree, rather than overlaying old runtime files. Its `RAMO-BUILD.json` records the full source commit, public mode, version and SHA-256 of every other file; `verify.cjs` checks the whole tree against that manifest. When building from a trusted source archive rather than Git, set `RAMO_SOURCE_COMMIT` to its full commit SHA. Publish under a new tag pointing to the same commit, and publish the final ZIP checksum separately. Run `release/Ramo/Ramo.exe` directly. These checks are model-free and do not assess answer quality or live-search availability.
 
 ## More information
 

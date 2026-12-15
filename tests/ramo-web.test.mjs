@@ -21,6 +21,21 @@ test('Ramo Web reads GPU counters without starting inference and handles unavail
   assert.equal(unavailable.reason, 'nvidia-smi not found');
 });
 
+test('unavailable NVIDIA fields neither become zero nor hide valid independent counters', () => {
+  const noTemperature = gpuStatus(() => 'Test NVIDIA GPU, 0, 0, 8192, [N/A]\n');
+  assert.equal(noTemperature.available, true);
+  assert.equal(noTemperature.utilization, 0);
+  assert.equal(noTemperature.memoryUsed, 0);
+  assert.equal(noTemperature.memoryTotal, 8192);
+  assert.equal(noTemperature.temperature, undefined);
+  const noMemory = gpuStatus(() => 'Test NVIDIA GPU, 28, , 8192, 44\n');
+  assert.equal(noMemory.available, true);
+  assert.equal(noMemory.memoryUsed, undefined);
+  assert.equal(noMemory.utilization, 28);
+  assert.equal(noMemory.temperature, 44);
+  assert.equal(gpuStatus(() => 'Test NVIDIA GPU, , [N/A], 0, [Not Supported]\n').available, false);
+});
+
 test('Ramo Web exposes only the pinned local model profiles in picker order', () => {
   assert.deepEqual(MODEL_IDS, ['inkling-unbound-v3-polystrata', 'qwen4-35b-a3b', 'qwen4-basalt', 'qwen35-9b', 'fast', 'qwen36-35b', 'lfm3', 'bonsai-2-2b', 'bonsai-2-4b']);
   const rows = modelRows();

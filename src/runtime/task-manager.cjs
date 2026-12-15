@@ -1,9 +1,19 @@
 'use strict';
-const fs=require('node:fs'),path=require('node:path'),{randomUUID}=require('node:crypto');
+const fs=require('node:fs'),path=require('node:path'),{randomUUID,createHash}=require('node:crypto');
 const terminal=new Set(['completed','partial','failed','cancelled','interrupted']);
 function atomic(file,value){
  const tmp=file+'.'+randomUUID()+'.tmp';
  fs.writeFileSync(tmp,JSON.stringify(value));fs.renameSync(tmp,file);
+}
+// A live web response has two views of the entire conversation, plus file
+// changes and telemetry. Keep only a delivery receipt; sessions own history.
+function durableResult(task, result) {
+ if (task.source !== 'web' || !Array.isArray(result?.messages)) return result ?? null;
+ return {
+  webReceipt: 1, taskId: task.id, sessionId: task.sessionId || result.state?.sessionId,
+  lastEntryId: result.state?.messageEntryIds?.at(-1),
+  context: result.context, compaction: result.compaction,
+ };
 }
 function createTasks(root,notify=()=>{}){
  const dir=path.join(root,'tasks');fs.mkdirSync(dir,{recursive:true});
@@ -21,10 +31,21 @@ function createTasks(root,notify=()=>{}){
   if(!entry.isDirectory())continue;
   const record=path.join(dir,entry.name,'task.json');
   if(!fs.existsSync(record))continue;
-  const t=JSON.parse(fs.readFileSync(record,'utf8'));
-  if(t.id!==entry.name)throw Error('Invalid task record '+entry.name);
+  // A damaged historical record must not take down the entire gateway.
+  // Never overwrite, move, or delete the original while recovering.
+  let t;
+  try {
+   t=JSON.parse(fs.readFileSync(record,'utf8'));
+   if(!t||typeof t!=='object'||Array.isArray(t)||t.id!==entry.name||typeof t.status!=='string'||!t.status.trim())throw Error('Invalid task record');
+  } catch {
+   console.warn('[Ramo] Skipped an unreadable task record; the original was preserved.');
+   continue;
+  }
   jobs.set(t.id,t);
-  if(!terminal.has(t.status))save(t,{status:'interrupted',interruptedAt:t.status,reason:'Service stopped during '+t.status});
+  if(!terminal.has(t.status)){
+   const recovery={status:'interrupted',interruptedAt:t.status,reason:'Service stopped during '+t.status};
+   try{save(t,recovery)}catch{Object.assign(t,recovery);console.warn('[Ramo] Could not save recovered task state; the original may need manual recovery.');}
+  }
  }
  async function pump(){
   if(current||closing||!pending.length)return;
@@ -32,10 +53,10 @@ function createTasks(root,notify=()=>{}){
   try{
    save(t,{status:'preparing'});
    const result=await item.run(t);
-   const answer=result?.state?.messages?.filter(m=>m.role==='assistant').at(-1);
+   const answer=result?.state?.messages?.findLast(m=>m.role==='assistant');
    const stop=answer?.stopReason;
    const status=closing?'interrupted':t.status==='cancelling'||stop==='aborted'?'cancelled':stop==='error'||result?.status==='error'||result?.analyzed?.status==='error'?'failed':stop==='length'||result?.status==='deferred'||result?.coverageLost?.length||result?.failed?.length||result?.analyzed?.failed?.length||t.partial||['missing recipient or answer','missing recipient','failed'].includes(t.delivery)?'partial':'completed';
-   if(t.source!=='control')atomic(file(t,'result.json'),result??null);
+   if(t.source!=='control')atomic(file(t,'result.json'),durableResult(t,result));
    save(t,{status,reason:answer?.errorMessage||result?.reason||'',summary:String(result?.text||result?.summary||answer?.content?.filter?.(b=>b.type==='text').map(b=>b.text).join('')||'').slice(0,1500)});
    item.resolve(result);
   }catch(e){
@@ -44,8 +65,23 @@ function createTasks(root,notify=()=>{}){
    item.reject(e);
   }finally{running.delete(t.id);current=null;queueMicrotask(pump)}
  }
+ function findWebSend(chatId,requestId){
+  return [...jobs.values()].find(task=>task.source==='web'&&task.chatId===chatId&&task.requestId===requestId);
+ }
+ const discardedPath=(chatId,requestId)=>path.join(dir,'discarded-web-sends',createHash('sha256').update(JSON.stringify([chatId,requestId])).digest('hex'));
+ function discardUnreceivedWebSend(chatId,requestId){
+  const received=findWebSend(chatId,requestId);
+  if(received)return {task:received};
+  // Reserve the old request ID before the browser can start a new send.
+  // A delayed copy of the original request may still arrive after a check.
+  const marker=discardedPath(chatId,requestId);
+  fs.mkdirSync(path.dirname(marker),{recursive:true});
+  try{fs.closeSync(fs.openSync(marker,'wx',0o600));}catch(error){if(error.code!=='EEXIST')throw error;}
+  return {discarded:true};
+ }
  function submit(spec,run){
   if(closing)throw Error('Ramo is shutting down.');
+  if(spec.source==='web'&&spec.requestId&&fs.existsSync(discardedPath(spec.chatId,spec.requestId)))throw Error('This unreceived send was discarded.');
   const prior=spec.requestId&&[...jobs.values()].find(j=>j.requestId===spec.requestId);
   if(prior){
    if(prior.chatId!==spec.chatId)throw Error('Request belongs to another chat.');
@@ -85,7 +121,7 @@ function createTasks(root,notify=()=>{}){
   if(action==='stop')save(t,{status:'cancelling'});
   return t;
  }
- return {submit,observe,control,get,save,list:()=>[...jobs.values()].sort((a,b)=>b.created-a.created),get active(){return current},
+ return {submit,observe,control,get,save,findWebSend,discardUnreceivedWebSend,list:()=>[...jobs.values()].sort((a,b)=>b.created-a.created),get active(){return current},
   payload:id=>JSON.parse(fs.readFileSync(file(get(id),'request.json'),'utf8')),
   shutdown(){closing=true;for(const t of jobs.values())if(!terminal.has(t.status))save(t,{status:'interrupted',interruptedAt:t.status,reason:'Agent shut down'})}};
 }

@@ -19,7 +19,7 @@
  * The bot token lives in
  * the same local config (%APPDATA%\Ramo\api-providers.json, the built-in-
  * key store) or RAMO_DISCORD_TOKEN / RAMO_DISCORD_APP_ID env vars; empty
- * by default and the channel stays off. The token is never logged.
+ * by default. A token is not consent to start. The token is never logged.
  *
  * Bot account only (discord.js gateway client). No self-bot / user-account
  * automation: banned by Discord, ruled out by the owner.
@@ -34,32 +34,29 @@ const DISCORD_LIMIT = 2000;
 const REGEN_CUSTOM_ID = 'ramo:regen:';
 const REGEN_EMOJI = '🔄';
 
-/** Load {appId, token, configured, allowlist} from local config + env. */
-function loadDiscordConfig(options = {}) {
-  const env = options.env || process.env;
-  let appId = '';
-  let token = '';
-  let allowlist = [];
-  const configPath = options.configPath || '';
-  if (configPath) {
-    try {
-      const data = readSettings(configPath, {secretCodec: options.secretCodec});
-      const section = data && typeof data === 'object' ? data.discord : null;
-      if (section && typeof section === 'object') {
-        appId = String(section.appId || '').trim();
-        token = String(section.token || '').trim();
-        const raw = Array.isArray(section.allowlist) ? section.allowlist
-          : Array.isArray(section.allowUserIds) ? section.allowUserIds : [];
-        allowlist = raw.map((value) => String(value).trim()).filter(Boolean);
-      }
-    } catch { /* no local config yet: env may still provide the token */ }
+// A legacy token, including one supplied by the environment, does not
+// opt this installation into an unattended connection on every launch.
+function discordConfigFrom(section, env = process.env) {
+  const raw = Array.isArray(section?.allowlist) ? section.allowlist
+    : Array.isArray(section?.allowUserIds) ? section.allowUserIds : [];
+  const saved = typeof section?.token === 'string' ? section.token.trim() : '';
+  const token = String(env.RAMO_DISCORD_TOKEN || saved).trim();
+  const users = env.RAMO_DISCORD_ALLOWLIST ? String(env.RAMO_DISCORD_ALLOWLIST).split(',') : raw;
+  return {
+    appId: String(env.RAMO_DISCORD_APP_ID || section?.appId || '').trim(),
+    token, configured: token.length > 0, hasSavedToken: !!saved, enabled: section?.enabled === true,
+    allowlist: users.map(value => String(value).trim()).filter(Boolean),
+  };
+}
+
+function loadDiscordConfig({configPath, env, secretCodec} = {}) {
+  try {
+    const data = configPath ? readSettings(configPath, {secretCodec}) : {};
+    return discordConfigFrom(data.discord, env);
+  } catch {
+    // No reliable opt-in or allowlist until settings are readable again.
+    return discordConfigFrom(null, {});
   }
-  if (env.RAMO_DISCORD_APP_ID) appId = String(env.RAMO_DISCORD_APP_ID).trim();
-  if (env.RAMO_DISCORD_TOKEN) token = String(env.RAMO_DISCORD_TOKEN).trim();
-  if (env.RAMO_DISCORD_ALLOWLIST) {
-    allowlist = String(env.RAMO_DISCORD_ALLOWLIST).split(',').map((value) => value.trim()).filter(Boolean);
-  }
-  return { appId, token, configured: token.length > 0, allowlist };
 }
 
 /** One session per place: DM by user id, guild channel by guild+channel. */
@@ -94,6 +91,7 @@ function createDiscordOutboxWatcher({ file, send, intervalMs = 2000, log = () =>
   let timer = null;
   let busy = false;
   let offsetLoaded = false;
+  let generation = 0;
   if (offsetFile) {
     try { const saved = Number(fs.readFileSync(offsetFile, 'utf8').trim()); if (Number.isFinite(saved) && saved >= 0) { offset = Math.floor(saved); offsetLoaded = true; } } catch { /* first run: start() anchors at EOF */ }
   }
@@ -103,6 +101,7 @@ function createDiscordOutboxWatcher({ file, send, intervalMs = 2000, log = () =>
   };
   async function pollNow() {
     if (busy) return;
+    const id = generation;
     busy = true;
     try {
       let size;
@@ -131,7 +130,9 @@ function createDiscordOutboxWatcher({ file, send, intervalMs = 2000, log = () =>
       // the last is a partial line (or the empty tail) and stays for the
       // next poll. The offset advances per entry, after its send attempt.
       const segments = text.split('\n');
-      for (let i = 0; i < segments.length - 1; i++) {
+      // A stop or credential change may interrupt an in-flight delivery.
+      // Leave the remaining entries untouched until a later explicit Start.
+      for (let i = 0; i < segments.length - 1 && id === generation; i++) {
         const line = segments[i];
         if (line.trim()) {
           try {
@@ -167,7 +168,7 @@ function createDiscordOutboxWatcher({ file, send, intervalMs = 2000, log = () =>
       if (!timer) { timer = setInterval(() => { void pollNow(); }, intervalMs); timer.unref?.(); }
       void pollNow();
     },
-    stop() { if (timer) { clearInterval(timer); timer = null; } },
+    stop() { generation++; if (timer) { clearInterval(timer); timer = null; } },
     pollNow,
   };
 }
@@ -1211,26 +1212,44 @@ function createDiscordChannel(options = {}) {
   async function start() {
     if (started) return true;
     if (startPromise) return startPromise;
-    startPromise = startInternal().finally(() => { startPromise = null; });
-    return startPromise;
+    const pending = startInternal().finally(() => {
+      if (pending === startPromise) startPromise = null;
+    });
+    startPromise = pending;
+    return pending;
   }
 
   async function startInternal() {
     if (!config.configured || !config.token) return false;
     if (typeof chat !== 'function') { log('discord channel has no chat handler'); return false; }
-    client = options.clientFactory ? options.clientFactory() : defaultClient();
-    client.on?.('ready', () => {
+    const connection = options.clientFactory ? options.clientFactory() : defaultClient();
+    client = connection;
+    // A Stop or credential change can arrive before login finishes.
+    const listen = (event, handler) => connection.on?.(event, (...args) => {
+      if (client === connection) handler(...args);
+    });
+    listen('ready', () => {
       botUserId = String(client.user?.id || '');
       log('discord connected as', client.user?.tag || botUserId);
       void setPresence(`Idle · ${presenceLabel()}`, 'online');
     });
     const guard = (label) => (error) => log(`discord ${label} failed:`, String(error?.message || error).split('\n')[0]);
-    client.on?.('messageCreate', (message) => { void handleMessage(message).catch(guard('message')); });
-    client.on?.('messageUpdate', (oldMessage, newMessage) => { void handleMessageUpdate(newMessage, oldMessage).catch(guard('edit')); });
-    client.on?.('messageDelete', (message) => { void handleMessageDelete(message).catch(guard('delete')); });
-    client.on?.('messageReactionAdd', (reaction, user) => { void handleMessageReaction(reaction, user).catch(guard('reaction')); });
-    client.on?.('interactionCreate', (interaction) => { void handleInteraction(interaction).catch(guard('interaction')); });
-    await client.login(config.token);
+    listen('messageCreate', (message) => { void handleMessage(message).catch(guard('message')); });
+    listen('messageUpdate', (oldMessage, newMessage) => { void handleMessageUpdate(newMessage, oldMessage).catch(guard('edit')); });
+    listen('messageDelete', (message) => { void handleMessageDelete(message).catch(guard('delete')); });
+    listen('messageReactionAdd', (reaction, user) => { void handleMessageReaction(reaction, user).catch(guard('reaction')); });
+    listen('interactionCreate', (interaction) => { void handleInteraction(interaction).catch(guard('interaction')); });
+    try {
+      await connection.login(config.token);
+    } catch (error) {
+      if (client !== connection) return false;
+      await stop();
+      throw error;
+    }
+    if (client !== connection) {
+      try { await connection.destroy?.(); } catch { /* already down */ }
+      return false;
+    }
     started = true;
     void registerSlashCommands();
     sweepTimer = setTimeout(() => { void sweepOrphans().catch((error) => log('orphan sweep failed:', String(error?.message || error).split('\n')[0])); }, 3000);
@@ -1241,10 +1260,12 @@ function createDiscordChannel(options = {}) {
   async function stop() {
     started = false;
     if (sweepTimer) { clearTimeout(sweepTimer); sweepTimer = null; }
-    try { await client?.destroy?.(); } catch { /* already down */ }
+    const connection = client;
     client = null;
+    startPromise = null;
     botUserId = '';
     lastPresence = { status: 'invisible', text: '' };
+    try { await connection?.destroy?.(); } catch { /* already down */ }
   }
 
   /**
@@ -1479,7 +1500,7 @@ function createDiscordChannel(options = {}) {
 }
 
 module.exports = {
-  loadDiscordConfig,
+  loadDiscordConfig, discordConfigFrom,
   splitDiscordText,
   suppressDiscordLinkEmbeds,
   guildAddressedText,

@@ -20,13 +20,28 @@ const SPECIALISTS = [
 
 function isLikelyChatModel(row) {
   if (typeof row?.name !== 'string' || !row.name.trim()) return false;
+  const capabilities = Array.isArray(row.capabilities) ? row.capabilities : [];
+  if (capabilities.length && !capabilities.includes('completion') && !capabilities.includes('chat')) return false;
   const modelName = row.name.trim().split('/').at(-1).split(':')[0];
   const family = typeof row.family === 'string' ? row.family.trim() : '';
   return !SPECIALISTS.some((pattern) => pattern.test(modelName) || pattern.test(family));
 }
 
+function isRemoteOllamaModel(row) {
+  const hasText = (value) => typeof value === 'string' && !!value.trim();
+  if (row?.remote === true || hasText(row?.remote_model) || hasText(row?.remote_host)) return true;
+  // Match Ollama's explicit :cloud and legacy :<tag>-cloud syntax, not
+  // another tag, publisher, hostname, or model name just containing "cloud".
+  return [row?.name, row?.model].some((value) => typeof value === 'string'
+    && /:(?:cloud|[^:/]+-cloud)$/i.test(value.trim().split('/').at(-1)));
+}
+
+function isLocalOllamaChatModel(row) {
+  return isLikelyChatModel(row) && !isRemoteOllamaModel(row);
+}
+
 function rankOllamaChatModels(models) {
-  const rows = [...new Map(models.filter(isLikelyChatModel).map((row) => [row.name.trim(), {
+  const rows = [...new Map(models.filter(isLocalOllamaChatModel).map((row) => [row.name.trim(), {
     name: row.name.trim(),
     parameters: parameterBillions(row.parameters) ?? parameterBillions(row.name),
     size: Number(row.size) > 0 ? Number(row.size) : null,
@@ -61,4 +76,4 @@ function pickOllamaStarter(models = []) {
   return (known.find((row) => row.parameters >= 1) || known.at(-1) || ranked[0])?.name || '';
 }
 
-module.exports = { parameterBillions, isLikelyChatModel, pickOllamaDefaults, pickOllamaStarter };
+module.exports = { parameterBillions, isLikelyChatModel, isRemoteOllamaModel, isLocalOllamaChatModel, pickOllamaDefaults, pickOllamaStarter };

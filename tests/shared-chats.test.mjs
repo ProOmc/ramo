@@ -15,7 +15,7 @@ const {
   tombstoneEntry,
   deletedSets,
   projectSessions,
-  purgeEmptySessions,
+  parseSessionFile,
 } = require('../src/runtime/shared-chats.cjs');
 const { createRamoWeb } = require('../src/web/server.cjs');
 
@@ -174,27 +174,59 @@ test('web chat list unions desktop registry chats and hides tombstoned ones', as
   }
 });
 
-test('empty session purge removes message-less sessions and tombstones them, grace protects fresh ones', (t) => {
-  const dataDir = tempDir(t);
-  const sessionsDir = path.join(dataDir, 'sessions');
-  fs.mkdirSync(sessionsDir, { recursive: true });
-  const now = Date.now();
-  const header = (id, at) => JSON.stringify({ type: 'session', version: 3, id, timestamp: new Date(at).toISOString(), cwd: 'C:\\assistant' });
-  const user = (id, parentId, at) => JSON.stringify({ id, parentId, timestamp: new Date(at).toISOString(), type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'hi' }], timestamp: at } });
-  fs.writeFileSync(path.join(sessionsDir, 'empty.jsonl'), header('sess-empty', now - 3600_000) + '\n');
-  fs.writeFileSync(path.join(sessionsDir, 'full.jsonl'), header('sess-full', now - 3600_000) + '\n' + user('m1', null, now - 3500_000) + '\n');
-  fs.writeFileSync(path.join(sessionsDir, 'fresh.jsonl'), header('sess-fresh', now) + '\n');
-  upsertEntries(dataDir, [
-    { id: 'chat_empty', sessionId: 'sess-empty', title: 'Empty', created: now - 3600_000, updated: now - 3600_000 },
-    { id: 'chat_full', sessionId: 'sess-full', title: 'Full', created: now - 3600_000, updated: now - 3600_000 },
-  ]);
+test('gateway startup preserves a rewind-to-root session and unrecognized log data', async (t) => {
+  const dataDir = tempDir(t), sessions = path.join(dataDir, 'sessions');
+  fs.mkdirSync(sessions, { recursive: true });
+  const at = new Date(Date.now() - 3_600_000).toISOString();
+  const historic = path.join(sessions, 'historic.jsonl');
+  const damaged = path.join(sessions, 'damaged.jsonl');
+  const records = [
+    {type:'session',version:3,id:'history',timestamp:at},
+    {type:'message',id:'old',parentId:null,timestamp:at,message:{role:'user',content:[{type:'text',text:'Earlier branch'}]}},
+    {type:'model_change',id:'tip-at-root',parentId:null,timestamp:at,modelId:'a-model'},
+  ];
+  const original = records.map(row=>JSON.stringify(row)).join('\n')+'\n';
+  fs.writeFileSync(historic,original);
+  fs.writeFileSync(damaged,JSON.stringify({type:'session',version:3,id:'damaged',timestamp:at})+'\n{broken');
+  upsertEntries(dataDir,[{id:'older-chat',sessionId:'history',title:'Earlier',created:Date.parse(at),updated:Date.parse(at)}]);
+  assert.deepEqual(parseSessionFile(historic).messages,[], 'active branch is empty but an older message is in the log');
+  const gateway = createRamoWeb({dataDir, service:Object.assign(new EventEmitter(),{request:async()=>[]})});
+  t.after(()=>{gateway.server.close();gateway.attachments.cleanup();});
+  assert.equal(fs.readFileSync(historic,'utf8'),original);
+  assert(fs.existsSync(damaged));
+  assert(!deletedSets(readRegistry(dataDir)).ids.has('older-chat'));
+});
 
-  const purged = purgeEmptySessions(dataDir, { now, graceMs: 5 * 60_000 });
-  assert.deepEqual(purged, ['sess-empty']);
-  assert.ok(!fs.existsSync(path.join(sessionsDir, 'empty.jsonl')));
-  assert.ok(fs.existsSync(path.join(sessionsDir, 'full.jsonl')), 'chat with messages is kept');
-  assert.ok(fs.existsSync(path.join(sessionsDir, 'fresh.jsonl')), 'fresh empty chat is inside the grace window');
-  const deleted = deletedSets(readRegistry(dataDir));
-  assert.ok(deleted.ids.has('chat_empty'));
-  assert.ok(deleted.sessionIds.has('sess-empty'));
+test('an unreadable task record does not block startup or overwrite history', (t) => {
+  const { createTasks } = require('../src/runtime/task-manager.cjs');
+  const dir = tempDir(t);
+  function put(id, text){
+    const file=path.join(dir,'tasks',id,'task.json');
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,text);
+    return file;
+  }
+  const bad=put('bad','{broken');
+  const wrong=put('wrong',JSON.stringify({id:'some-other-task',status:'running'}));
+  put('good',JSON.stringify({id:'good',status:'completed'}));
+  put('paused',JSON.stringify({id:'paused',status:'running'}));
+  const tasks=createTasks(dir);
+  assert.equal(tasks.get('good').status,'completed');
+  assert.equal(tasks.get('paused').status,'interrupted');
+  assert.equal(fs.readFileSync(bad,'utf8'),'{broken');
+  assert.equal(JSON.parse(fs.readFileSync(wrong,'utf8')).id,'some-other-task');
+  assert.deepEqual(tasks.list().map(row=>row.id).sort(),['good','paused']);
+});
+
+test('remote permission requests without desktop approval are refused', async (t) => {
+  const dataDir=tempDir(t);
+  const calls=[];
+  const service=Object.assign(new EventEmitter(),{request:async(method, options)=>{calls.push({method,options});}});
+  const gateway=createRamoWeb({dataDir,service});
+  t.after(()=>{gateway.server.close();gateway.attachments.cleanup();});
+  service.emit('event',{type:'ui_request',method:'permission',source:'web',id:'permission-check'});
+  service.emit('event',{type:'ui_request',method:'permission',source:'desktop',id:'desktop-check'});
+  assert.deepEqual(calls.filter(entry=>entry.method==='uiResponse'),[
+    {method:'uiResponse',options:{id:'permission-check',value:false}},
+  ]);
 });

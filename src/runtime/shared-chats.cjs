@@ -32,64 +32,131 @@ function registryPath(dataDir) {
 	return path.join(dataDir, REGISTRY_FILE);
 }
 
-function readRegistry(dataDir) {
-	try {
-		const raw = JSON.parse(fs.readFileSync(registryPath(dataDir), 'utf8'));
-		const rows = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.chats) ? raw.chats : []);
-		return rows.filter((row) => row && typeof row.id === 'string');
-	} catch {
-		return [];
+const sleep = new Int32Array(new SharedArrayBuffer(4));
+function retryBusy(operation) {
+	// A scanner or a second Windows process can briefly deny a read/rename.
+	for (let attempt = 0; ; attempt++) {
+		try { return operation(); } catch (error) {
+			if (attempt >= 3 || !['EBUSY', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+			Atomics.wait(sleep, 0, 0, 10 << attempt);
+		}
 	}
 }
 
-function writeRegistry(dataDir, entries) {
-	fs.mkdirSync(dataDir, { recursive: true });
+function validateRows(rows) {
+	if (!Array.isArray(rows)) throw Error('Expected a chat list');
+	const ids = new Set();
+	for (const row of rows) {
+		if (typeof row?.id !== 'string' || !row.id.trim() || ids.has(row.id)) throw Error('Invalid or duplicate chat ID');
+		ids.add(row.id);
+	}
+	return rows;
+}
+
+function loadRegistry(dataDir) {
 	const file = registryPath(dataDir);
-	const body = `${JSON.stringify({ version: 1, chats: entries }, null, 1)}\n`;
 	try {
-		if (fs.readFileSync(file, 'utf8') === body) return entries;
-	} catch {}
+		let body;
+		try { body = retryBusy(() => fs.readFileSync(file, 'utf8')); }
+		catch (error) {
+			if (error.code !== 'ENOENT') throw error;
+			// A missing primary beside an existing backup isn't a new profile.
+			try { fs.statSync(file + '.bak'); } catch (backupError) {
+				if (backupError.code === 'ENOENT') return { rows: [] };
+				throw backupError;
+			}
+			throw error;
+		}
+		const raw = JSON.parse(body);
+		const envelope = Array.isArray(raw) ? undefined : raw;
+		if (envelope?.version !== undefined && envelope.version !== 1) throw Error('Unsupported chat registry version');
+		const rows = validateRows(Array.isArray(raw) ? raw : raw?.chats);
+		return { body, rows, envelope };
+	} catch (cause) {
+		// A stale backup can undo a tombstone or change a chat's memory scope.
+		// Don't use it as a writable baseline or silently fall back to defaults.
+		throw Error('Cannot read chats.json. No chat metadata was replaced. Retry or restore a verified copy (check chats.json.bak) with Ramo closed.', { cause });
+	}
+}
+
+function readRegistry(dataDir) {
+	return loadRegistry(dataDir).rows;
+}
+
+function replaceFile(file, body) {
 	const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
 	try {
-		fs.writeFileSync(tmp, body, 'utf8');
-		fs.renameSync(tmp, file);
+		fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600, flush: true });
+		retryBusy(() => fs.renameSync(tmp, file));
 	} finally {
 		try { fs.unlinkSync(tmp); } catch { /* renamed away */ }
 	}
-	return entries;
 }
 
-/**
- * Best-effort cross-process lock around a registry read-modify-write, so
- * the desktop and web hosts cannot lose each other's merges in the window
- * between read and write. Acquisition is exclusive-create with a stale
- * steal (dead holder) and a bounded wait; on timeout it proceeds unlocked
- * rather than failing the write.
- */
+/** Every edit, even an explicit replacement, starts from a validated snapshot under the lock. */
+function updateRegistry(dataDir, transform) {
+	return withRegistryLock(dataDir, () => {
+		const original = loadRegistry(dataDir);
+		const rows = validateRows(transform(original.rows));
+		const file = registryPath(dataDir);
+		const body = `${JSON.stringify({ ...original.envelope, version: 1, chats: rows }, null, 1)}\n`;
+		if (original.body === body) return rows;
+		replaceFile(file, body);
+		// Never report a committed change as failed if only the extra copy failed.
+		try { replaceFile(file + '.bak', body); }
+		catch { console.warn('[Ramo] Saved chats.json but could not refresh the recovery copy.'); }
+		return rows;
+	});
+}
+
+function writeRegistry(dataDir, entries) {
+	return updateRegistry(dataDir, () => entries);
+}
+
+// Recheck stale locks under a second exclusive claim: two processes must
+// not unlink one another's newly acquired lock while reclaiming a dead one.
+function reclaimDeadLock(lockFile) {
+	const claim = lockFile + '.reap';
+	let fd;
+	try {
+		if (Date.now() - fs.statSync(lockFile).mtimeMs < 5000) return;
+		fd = fs.openSync(claim, 'wx');
+		if (Date.now() - fs.statSync(lockFile).mtimeMs < 5000) return;
+		const pid = Number(fs.readFileSync(lockFile, 'utf8').split(' ')[0]);
+		if (Number.isSafeInteger(pid) && pid > 0) {
+			try { process.kill(pid, 0); return; }
+			catch (error) { if (error.code !== 'ESRCH') return; }
+		}
+		fs.unlinkSync(lockFile);
+	} catch { /* holder released it or another process is checking it */ }
+	finally {
+		if (fd !== undefined) {
+			try { fs.closeSync(fd); } catch {}
+			try { fs.unlinkSync(claim); } catch {}
+		}
+	}
+}
+
 function withRegistryLock(dataDir, fn) {
 	fs.mkdirSync(dataDir, { recursive: true });
 	const lockFile = `${registryPath(dataDir)}.lock`;
-	let fd = null;
-	const deadline = Date.now() + 2000;
-	while (fd === null && Date.now() < deadline) {
-		try {
-			fd = fs.openSync(lockFile, 'wx');
-			fs.writeFileSync(fd, `${process.pid} ${Date.now()}`);
-		} catch (error) {
-			if (error.code !== 'EEXIST') break;
-			try {
-				if (Date.now() - fs.statSync(lockFile).mtimeMs > 5000) fs.unlinkSync(lockFile);
-			} catch { /* holder released */ }
-			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+	const deadline = Date.now() + 500;
+	let fd;
+	for (;;) {
+		try { fd = fs.openSync(lockFile, 'wx'); break; }
+		catch (error) {
+			if (!['EEXIST', 'EBUSY', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+			if (Date.now() >= deadline) throw Error('chats.json is busy. Retry the change.');
+			if (error.code === 'EEXIST') reclaimDeadLock(lockFile);
+			Atomics.wait(sleep, 0, 0, 10);
 		}
 	}
 	try {
+		fs.writeFileSync(fd, `${process.pid} ${Date.now()}`);
 		return fn();
 	} finally {
-		if (fd !== null) {
-			try { fs.closeSync(fd); } catch {}
-			try { fs.unlinkSync(lockFile); } catch {}
-		}
+		try { fs.closeSync(fd); } catch {}
+		try { retryBusy(() => fs.unlinkSync(lockFile)); } catch {}
 	}
 }
 
@@ -118,21 +185,21 @@ function mergeEntry(existing, incoming) {
 
 /** Merge entries into the registry (per chat id) and persist. Returns the registry. */
 function upsertEntries(dataDir, incoming = []) {
-	return withRegistryLock(dataDir, () => {
-		const byId = new Map(readRegistry(dataDir).map((row) => [row.id, row]));
+	return updateRegistry(dataDir, (rows) => {
+		const byId = new Map(rows.map((row) => [row.id, row]));
 		for (const entry of incoming) {
 			if (!entry || typeof entry.id !== 'string') continue;
 			byId.set(entry.id, mergeEntry(byId.get(entry.id), entry));
 		}
-		return writeRegistry(dataDir, [...byId.values()]);
+		return [...byId.values()];
 	});
 }
 
 /** Tombstone one chat id (and optionally its kernel session) on both sides. */
 function tombstoneEntry(dataDir, id, sessionId) {
 	if (typeof id !== 'string') return readRegistry(dataDir);
-	return withRegistryLock(dataDir, () => {
-		const byId = new Map(readRegistry(dataDir).map((row) => [row.id, row]));
+	return updateRegistry(dataDir, (rows) => {
+		const byId = new Map(rows.map((row) => [row.id, row]));
 		const prev = byId.get(id) || {};
 		byId.set(id, {
 			...prev,
@@ -141,7 +208,7 @@ function tombstoneEntry(dataDir, id, sessionId) {
 			deleted: true,
 			updated: Date.now(),
 		});
-		return writeRegistry(dataDir, [...byId.values()]);
+		return [...byId.values()];
 	});
 }
 
@@ -168,22 +235,39 @@ function timeOf(value) {
 	return Number.isFinite(time) ? time : 0;
 }
 
-/**
- * Parse one kernel session file into the shared projection: metadata from
- * the header and the session_info/model_change/thinking entries, and the
- * current-branch messages (walked from the last entry through its parents,
- * the same branch the kernel itself reads).
- */
-const projectionCache = new Map();
-
-function parseSessionFile(file) {
-	let cacheStamp = null;
+/** Read only the first line (the session header) without loading whole files. */
+function readFirstLine(file) {
+	const fd = fs.openSync(file, 'r');
 	try {
-		const st = fs.statSync(file);
-		cacheStamp = `${st.mtimeMs}:${st.size}`;
-		const hit = projectionCache.get(file);
-		if (hit && hit.stamp === cacheStamp) return structuredClone(hit.result);
-	} catch { /* read below surfaces the real error */ }
+		const buffer = Buffer.alloc(65536);
+		const n = fs.readSync(fd, buffer, 0, buffer.length, 0);
+		const text = buffer.subarray(0, n).toString('utf8');
+		const nl = text.indexOf('\n');
+		return (nl >= 0 ? text.slice(0, nl) : text).replace(/\r$/, '');
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+function sessionHeaderOf(file) {
+	try { return JSON.parse(readFirstLine(file)); } catch { return null; }
+}
+
+/** File names are hints, not identity. Imported/legacy files may have arbitrary names. */
+function findSessionFile(dataDir, sessionId) {
+	if (!sessionId) return;
+	const dir = path.join(dataDir, 'sessions');
+	let files;
+	try { files = fs.readdirSync(dir).filter(name => name.endsWith('.jsonl')); }
+	catch (error) { if (error.code === 'ENOENT') return; throw error; }
+	const matches = name => name === sessionId + '.jsonl' || name.endsWith('_' + sessionId + '.jsonl');
+	for (const name of [...files.filter(matches), ...files.filter(name => !matches(name))]) {
+		const file = path.join(dir, name);
+		const header = sessionHeaderOf(file);
+		if (header?.type === 'session' && header.id === sessionId) return file;
+	}
+}
+
+function readSessionLog(file) {
 	const raw = fs.readFileSync(file, 'utf-8');
 	const lines = raw.split(/\r?\n/).filter((line) => line.trim());
 	if (!lines.length) return null;
@@ -196,14 +280,11 @@ function parseSessionFile(file) {
 			if (entry && typeof entry.id === 'string') entries.push(entry);
 		} catch {}
 	}
-	let title;
-	let model;
-	let thinking;
-	for (const entry of entries) {
-		if (entry.type === 'session_info' && entry.name) title = entry.name;
-		else if (entry.type === 'model_change' && entry.modelId) model = entry.modelId;
-		else if (entry.type === 'thinking_level_change') thinking = entry.level || entry.thinkingLevel || thinking;
-	}
+	return { header, entries };
+}
+
+/** The last entry is the leaf, including after a rewind or a new turn after a rewind. */
+function activeBranch(entries) {
 	const byId = new Map(entries.map((entry) => [entry.id, entry]));
 	const branch = [];
 	let current = entries[entries.length - 1];
@@ -213,7 +294,50 @@ function parseSessionFile(file) {
 		branch.push(current);
 		current = current.parentId ? byId.get(current.parentId) : undefined;
 	}
-	branch.reverse();
+	return branch.reverse();
+}
+
+function readSessionBranch(dataDir, sessionId) {
+	const file = findSessionFile(dataDir, sessionId);
+	if (!file) return [];
+	const log = readSessionLog(file);
+	return log?.header.id === sessionId ? activeBranch(log.entries) : [];
+}
+
+function projectSession(dataDir, sessionId) {
+	const file = findSessionFile(dataDir, sessionId);
+	const result = file && parseSessionFile(file);
+	return result?.sessionId === sessionId ? result : undefined;
+}
+
+/**
+ * Parse one kernel session file into the shared projection: metadata from
+ * the header and the session_info/model_change/thinking entries, and the
+ * current-branch messages (walked from the last entry through its parents,
+ * the same branch the kernel itself reads).
+ */
+const projectionCache = new Map();
+
+function parseSessionFile(file) {
+	let cacheStamp = null;
+	try {
+		const st = fs.statSync(file, { bigint: true });
+		cacheStamp = `${st.dev}:${st.ino}:${st.ctimeNs}:${st.mtimeNs}:${st.size}`;
+		const hit = projectionCache.get(file);
+		if (hit && hit.stamp === cacheStamp) return structuredClone(hit.result);
+	} catch { /* read below surfaces the real error */ }
+	const log = readSessionLog(file);
+	if (!log) return null;
+	const { header, entries } = log;
+	let title;
+	let model;
+	let thinking;
+	for (const entry of entries) {
+		if (entry.type === 'session_info' && entry.name) title = entry.name;
+		else if (entry.type === 'model_change' && entry.modelId) model = entry.modelId;
+		else if (entry.type === 'thinking_level_change') thinking = entry.level || entry.thinkingLevel || thinking;
+	}
+	const branch = activeBranch(entries);
 	const messages = [];
 	for (const entry of branch) {
 		if (entry.type !== 'message' || !entry.message) continue;
@@ -282,45 +406,18 @@ function projectSessions(dataDir) {
 	return sessions.sort((left, right) => (left.created || 0) - (right.created || 0));
 }
 
-/**
- * Delete kernel session files that hold no messages at all (created but
- * never prompted, on either frontend), tombstoning their registry entries
- * so both windows drop them. `graceMs` protects a just-created chat on the
- * other window that has not been prompted yet.
- */
-function purgeEmptySessions(dataDir, { now = Date.now(), graceMs = 5 * 60_000, keepSessionIds = new Set() } = {}) {
-	const dir = path.join(dataDir, 'sessions');
-	let names;
-	try {
-		names = fs.readdirSync(dir).filter((name) => name.endsWith('.jsonl'));
-	} catch {
-		return [];
-	}
-	const registryBySession = new Map(readRegistry(dataDir).filter((r) => r.sessionId).map((r) => [r.sessionId, r.id]));
-	const purged = [];
-	for (const name of names) {
-		const file = path.join(dir, name);
-		let parsed;
-		try { parsed = parseSessionFile(file); } catch { continue; }
-		if (!parsed || parsed.messages.length > 0) continue;
-		if (keepSessionIds.has(parsed.sessionId)) continue;
-		if (now - (parsed.created || 0) < graceMs) continue;
-		try { fs.unlinkSync(file); } catch { continue; }
-		tombstoneEntry(dataDir, registryBySession.get(parsed.sessionId) || parsed.sessionId, parsed.sessionId);
-		purged.push(parsed.sessionId);
-	}
-	return purged;
-}
-
 module.exports = {
 	REGISTRY_FILE,
 	registryPath,
 	readRegistry,
 	writeRegistry,
+	updateRegistry,
 	upsertEntries,
 	tombstoneEntry,
 	deletedSets,
+	findSessionFile,
+	readSessionBranch,
+	projectSession,
 	projectSessions,
 	parseSessionFile,
-	purgeEmptySessions,
 };

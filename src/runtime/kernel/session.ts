@@ -52,6 +52,7 @@ export interface CompactionEntry extends SessionEntryBase {
 export interface SessionInfoEntry extends SessionEntryBase {
 	type: "session_info";
 	name?: string;
+	mode?: string;
 }
 
 export interface LabelEntry extends SessionEntryBase {
@@ -68,7 +69,8 @@ export interface ModelChangeEntry extends SessionEntryBase {
 
 export interface ThinkingLevelChangeEntry extends SessionEntryBase {
 	type: "thinking_level_change";
-	thinkingLevel: string;
+	thinkingLevel?: string;
+	level?: string;
 }
 
 export interface CustomEntry extends SessionEntryBase {
@@ -124,7 +126,15 @@ export interface SessionSummary {
 	modified: Date;
 	messageCount: number;
 	firstMessage?: string;
+	mode?: string;
+	model?: string;
+	thinking?: string;
 }
+
+// Only hold the latest directory's small sidebar summaries, not SessionStores,
+// full first prompts, attachments or content from deleted session files.
+type CachedSummary = { stamp: string; summary: SessionSummary };
+let listCache = new Map<string, CachedSummary>();
 
 function newId(): string {
 	return crypto.randomUUID();
@@ -247,7 +257,8 @@ export class SessionStore {
 		} catch {
 			return undefined;
 		}
-		for (const name of files) {
+		const matches = (name: string) => name === id + ".jsonl" || name.endsWith("_" + id + ".jsonl");
+		for (const name of [...files.filter(matches), ...files.filter((name) => !matches(name))]) {
 			const file = path.join(directory, name);
 			try {
 				// Header-only read: scanning a directory must not load every
@@ -280,21 +291,28 @@ export class SessionStore {
 			return [];
 		}
 		const sessions: SessionSummary[] = [];
+		const next = new Map<string, CachedSummary>();
 		for (const name of files) {
 			const file = path.join(directory, name);
 			try {
-				const store = SessionStore.open(file);
-				if (cwd && store.cwd !== cwd) continue;
-				const summary = store.summary();
-				const first = store.branchMessages().find((message) => message.role === "user");
-				sessions.push({
-					...summary,
-					firstMessage: first ? textOf(first) : undefined,
-				});
+				const key = path.resolve(file);
+				const st = fs.statSync(file, { bigint: true });
+				const stamp = `${st.dev}:${st.ino}:${st.ctimeNs}:${st.mtimeNs}:${st.size}`;
+				let cached = listCache.get(key);
+				if (cached?.stamp !== stamp) {
+					const store = SessionStore.open(file);
+					const first = store.branchMessages().find((message) => message.role === "user");
+					const summary = store.summary();
+					if (first) summary.firstMessage = textOf(first).slice(0, 256);
+					cached = { stamp, summary };
+				}
+				next.set(key, cached);
+				if (!cwd || cached.summary.cwd === cwd) sessions.push(structuredClone(cached.summary));
 			} catch {
-				// Skip unreadable sessions.
+				// Skip unreadable sessions, retrying them on the next scan.
 			}
 		}
+		listCache = next;
 		return sessions.sort((left, right) => new Date(right.created).getTime() - new Date(left.created).getTime());
 	}
 
@@ -303,13 +321,23 @@ export class SessionStore {
 		const created = new Date(this.header.timestamp);
 		let modified = created;
 		let messageCount = 0;
+		let name, mode, model, thinking;
 		for (const entry of this.entries) {
 			const time = new Date(entry.timestamp);
 			if (time > modified) modified = time;
 			if (entry.type === "message") messageCount++;
+			else if (entry.type === "session_info") {
+				name = entry.name || name;
+				mode = entry.mode || mode;
+			} else if (entry.type === "model_change") model = entry.modelId || model;
+			else if (entry.type === "thinking_level_change") thinking = entry.level || entry.thinkingLevel || thinking;
 		}
 		return {
 			path: this.path,
+			name,
+			mode,
+			model,
+			thinking,
 			id: this.id,
 			cwd: this.cwd,
 			parentSessionPath: this.header.parentSession,

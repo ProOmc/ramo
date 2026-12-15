@@ -84,6 +84,10 @@ function createDesktopGateway(root, appDir, deps = {}) {
           if (await waitForChildExit(child, settle)) return 'stopped';
         } catch (error) { if (!explicit || appeared.owner.launchId !== owner.launchId || appeared.pid !== child.pid) throw error; }
       }
+      // If the parent's IPC vanishes while the child is still booting,
+      // the child checks its own background leases once startup has settled.
+      // Never use a startup timeout as evidence that there are no leases.
+      if (!appeared && !explicit) return 'deferred';
       ownsHandle = !appeared || (appeared.owner.launchId === owner.launchId && appeared.pid === child.pid);
     } else if (explicit && child && !childExited(child) && last?.owner?.launchId === owner.launchId && last.pid === child.pid) {
       ownsHandle = true;

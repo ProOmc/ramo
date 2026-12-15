@@ -51,9 +51,10 @@ function fakeDataDir() {
   created.push(dir);
   const root = path.join(dir, 'speech');
   const modelDir = path.join(root, 'models', MODEL.dir);
-  fs.mkdirSync(path.join(root, 'venv', 'Scripts'), {recursive: true});
+  const python = path.join(root, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+  fs.mkdirSync(path.dirname(python), {recursive: true});
   fs.mkdirSync(modelDir, {recursive: true});
-  fs.writeFileSync(path.join(root, 'venv', 'Scripts', 'python.exe'), 'fake');
+  fs.writeFileSync(python, 'fake');
   fs.writeFileSync(path.join(root, 'nemotron-installed-v1'), 'sherpa-onnx\n');
   for (const name of ['encoder.int8.onnx', 'decoder.int8.onnx', 'joiner.int8.onnx', 'tokens.txt']) {
     fs.writeFileSync(path.join(modelDir, name), 'fake');
@@ -227,4 +228,39 @@ test('shutdown releases the warm worker', async () => {
   speech.shutdown();
   assert.ok(child.writes.some(w => w.includes('shutdown')), 'the worker is told to exit');
   assert.equal(speech.status().active, false);
+});
+
+test('launch and pet keep-alive cannot start dictation or its installer', async () => {
+  const main = fs.readFileSync(new URL('../src/native/electron-main.cjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(main, /localSpeech\??\.(?:hot|_ensure)\s*\(|sttWarmTimer/);
+  assert.equal(main.match(/localSpeech\.recognize\(/g)?.length, 2, 'mic IPC and push-to-talk only');
+  const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'ramo-no-speech-'));
+  created.push(empty);
+  for (const dataDir of [empty, fakeDataDir()]) {
+    const calls = [];
+    const speech = new LocalSpeech({ dataDir, spawnProcess: (...args) => calls.push(args) });
+    assert.equal(speech.status().active, false);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, []);
+    speech.shutdown();
+  }
+  assert.deepEqual(fs.readdirSync(empty), []);
+});
+
+test('releasing the mic during first-use setup does not begin a late recording', async () => {
+  const child = new FakeChild();
+  const {speech} = makeSpeech(() => hotWorker(child));
+  let finishSetup;
+  speech._ensure = () => new Promise(resolve => { finishSetup = resolve; });
+  try {
+    const capture = speech.recognize();
+    assert.equal(typeof finishSetup, 'function');
+    speech.stop();
+    finishSetup('fake-python');
+    assert.equal(await capture, '');
+    assert.ok(!child.writes.includes('start\\n'));
+    assert.equal(speech.status().active, false);
+  } finally {
+    speech.shutdown();
+  }
 });

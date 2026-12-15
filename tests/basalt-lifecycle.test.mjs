@@ -33,17 +33,15 @@ test('ensure() refuses to spawn when the Basalt files are missing', async () => 
   await assert.rejects(() => lifecycle.ensure(), /Basalt launcher is missing/);
 });
 
-test('stopExternal() is a no-op when no Basalt server is listening', async () => {
-  const lifecycle = createBasaltLifecycle();
-  const rows = await lifecycle.probe().catch(() => null);
-  if (rows) return; // a real Basalt is up in this environment; do not kill it from a test
-  const result = await lifecycle.stopExternal();
-  assert.equal(result.stopped, false);
-});
-
 test('stop() never kills a server it did not start', async () => {
   const lifecycle = createBasaltLifecycle();
   const result = await lifecycle.stop();
   assert.equal(result.stopped, false);
   assert.equal(result.external, true);
+});
+
+test('automatic PolyStrata switches do not unload existing unowned listeners',async()=>{
+  const lifecycle=require('../src/runtime/polystrata-lifecycle.cjs').createPolystrataLifecycle();
+  assert.equal((await lifecycle.unload('qwen4')).reason,'not-owned');
+  assert.equal((await lifecycle.unload('unbound')).reason,'not-owned');
 });

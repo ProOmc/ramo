@@ -1,18 +1,13 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),crypto=require('node:crypto');
-const {discover,location,migrate}=require('./agent-controller.cjs');
+const {GATEWAY_VERSION,discover,location,migrate}=require('./agent-controller.cjs');
 const {atomic}=require('./task-manager.cjs');
 async function start(root){
- const info=location(root),lock=info+'.lock';
- fs.mkdirSync(path.dirname(info),{recursive:true});
- try{fs.writeFileSync(lock,String(process.pid),{flag:'wx'})}catch(e){
-  if(e.code!=='EEXIST')throw e;
-  const pid=Number(fs.readFileSync(lock,'utf8'));if(!pid)throw Error('Incomplete service lock at '+lock);
-  try{process.kill(pid,0);return}catch(err){if(err.code!=='ESRCH')throw err}
-  fs.unlinkSync(lock);fs.writeFileSync(lock,String(process.pid),{flag:'wx'});
- }
- process.on('exit',()=>{try{if(fs.readFileSync(lock,'utf8')===String(process.pid))fs.unlinkSync(lock)}catch{}});
- if(await discover(root))return;
+ const info=location(root);
+ const {acquireGatewayLease}=require('./gateway-lease.cjs');
+ const release=await acquireGatewayLease(info,{discover:()=>discover(root)});
+ if(!release)return;
+ process.once('exit',release);
  migrate(root);
  const token=crypto.randomUUID(),{createRamoWeb,tailscaleAddress}=require('../web/server.cjs');
  let owner=null;
@@ -76,6 +71,7 @@ async function start(root){
   await stop(()=>agent.service.close());
   await stop(()=>agent.browserHost.close());
   await stop(()=>agent.unboundLauncher.close());
+  await stop(()=>agent.polyLifecycle.close?.());
   await stop(()=>agent.basaltLifecycle.stop());
   await stop(()=>agent.attachments.cleanup());
   await stop(()=>fs.rmSync(info,{force:true}));
@@ -85,7 +81,19 @@ async function start(root){
  const port=await listen(agent.server,8788,'127.0.0.1').catch(e=>{if(e.code!=='EADDRINUSE')throw e;return listen(agent.server,0,'127.0.0.1')});
  const phone=path.join(path.dirname(info),'phone.json');
  if(fs.existsSync(phone)&&JSON.parse(fs.readFileSync(phone,'utf8')).enabled)await web(true).catch(e=>console.error('Phone offline:',e.message));
- atomic(info,{pid:process.pid,port,token,version:1});
+ atomic(info,{pid:process.pid,port,token,version:GATEWAY_VERSION});
+ // The detached desktop child has a parent IPC channel, unlike a standalone
+ // service. Attach the listener first, then check connected for a disconnect
+ // that happened during migration, restoring a phone listener, or startup.
+ if(owner && process.env.RAMO_DESKTOP_IPC==='1'){
+  const parentGone=()=>{
+   if(closing)return;
+   try { if(!agent.keepsBackground())void close(); }
+   catch { console.warn('[Ramo shutdown] Background settings could not be checked. Use Quit Ramo for an explicit stop.'); }
+  };
+  process.once('disconnect',parentGone);
+  if(!process.connected)parentGone();
+ }
  process.on('SIGINT',close);process.on('SIGTERM',close);
 }
 if(require.main===module)start(process.env.RAMO_DATA_DIR).catch(e=>{console.error(e);process.exit(1)});

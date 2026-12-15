@@ -8,12 +8,12 @@ import { readableError } from '../lib/local-errors';
 // nothing happens until Save / Test / Start is pressed.
 interface ServerCfg { host: string; port: number; secure: boolean }
 interface IntegrationsStatus {
-  discord: { configured: boolean; hasToken: boolean; tokenMasked: string | null; appId: string; allowlist: string[] };
-  email: { configured: boolean; account: string; hasPassword: boolean; passwordMasked: string | null; imap: ServerCfg; smtp: ServerCfg };
-  webPhone: { port: number; hasToken: boolean; tokenMasked: string | null };
+  discord: DiscordLiveStatus & { configured: boolean; hasToken: boolean; tokenMasked: string | null; tokenUnavailable?: boolean; appId: string; allowlist: string[] };
+  email: { configured: boolean; account: string; hasPassword: boolean; passwordMasked: string | null; passwordUnavailable?: boolean; imap: ServerCfg; smtp: ServerCfg };
+  webPhone: { port: number; hasToken: boolean; tokenMasked: string | null; tokenUnavailable?: boolean };
 }
 interface TailscaleStatus { installed: boolean; online: boolean; state?: string; dnsName?: string; ips?: string[]; address?: string | null }
-interface DiscordLiveStatus { gateway?: boolean; configured?: boolean; running?: boolean; connected?: boolean; problem?: string | null }
+interface DiscordLiveStatus { gateway?: boolean; configured?: boolean; enabled?: boolean; starting?: boolean; running?: boolean; connected?: boolean; problem?: string | null }
 interface IntegrationsBridge {
   status: () => Promise<IntegrationsStatus>;
   save: (patch: Record<string, unknown>) => Promise<IntegrationsStatus>;
@@ -146,30 +146,38 @@ export function ConnectionsSettings({ only }: { only?: 'discord' } = {}) {
       allowlist: normalizedAllowlist,
     };
     if (dToken.trim()) patch.token = dToken.trim();
-    applyStatus(await api.save({ discord: patch }), 'discord');
+    const saved = await api.save({ discord: patch });
+    applyStatus(saved, 'discord');
+    setDiscordLive(saved.discord);
     setDToken('');
-    setDiscordNote('Discord settings saved. Use Test connection, then Start the bot.');
+    setDiscordNote(saved.discord.running ? 'Discord settings saved and applied.' : 'Discord settings saved. Test the token, then choose Start bot when ready.');
   });
 
   const clearDiscordToken = () => void run('discord-clear', async () => {
     const api = bridge()?.integrations;
     if (!api) throw new Error('Connections are only available in the desktop app.');
-    applyStatus(await api.save({ discord: { clearToken: true } }), 'discord');
-    setDiscordNote('Saved Discord token removed. The bot stays off until a new token is saved.');
+    const saved = await api.save({ discord: { clearToken: true } });
+    applyStatus(saved, 'discord');
+    setDiscordLive(saved.discord);
+    setDToken('');
+    setDiscordNote('Saved Discord token removed. The bot stays off until you choose Start bot.');
   });
 
   const testDiscord = () => void run('discord-test', async () => {
     const api = bridge()?.integrations;
     if (!api) throw new Error('Connections are only available in the desktop app.');
     const result = await api.testDiscord();
-    setDiscordNote(`Saved token verified for ${result.botName || 'your bot'}. Start the bot, then message it in Discord to check that it replies.`);
+    setDiscordNote(`Token verified for ${result.botName || 'your bot'}.`);
   });
 
   const toggleDiscord = (start: boolean) => void run(start ? 'discord-start' : 'discord-stop', async () => {
     const api = bridge();
     const result = await (start ? api?.discord?.start?.() : api?.discord?.stop?.()) as DiscordLiveStatus | undefined;
-    if (result) setDiscordLive(result);
-    setDiscordNote(result?.problem ? `Discord: ${String(result.problem).replace(/-/g, ' ')}.` : (start ? 'Discord bot started.' : 'Discord bot stopped.'));
+    if (!result) throw new Error('Could not confirm Discord status. Refresh status and try again.');
+    setDiscordLive(result);
+    setDiscordNote(result.problem ? `Discord: ${String(result.problem).replace(/-/g, ' ')}.`
+      : start && !result.running ? 'Discord did not start. Check the token and allowed users.'
+      : result.running ? 'Discord bot started.' : 'Discord bot stopped.');
     await loadAll('discord');
   });
 
@@ -233,7 +241,8 @@ export function ConnectionsSettings({ only }: { only?: 'discord' } = {}) {
     const api = bridge()?.integrations;
     if (!api) throw new Error('Connections are only available in the desktop app.');
     applyStatus(await api.save({ webPhone: { clearToken: true } }), 'phone');
-    setPhoneNote('Phone access token removed. Phone requests no longer need a token (Tailscale membership is still required).');
+    setPhoneToken('');
+    setPhoneNote('Saved access code removed. Tailscale access is still required.');
   });
 
   const generatePhoneToken = () => {
@@ -257,6 +266,9 @@ export function ConnectionsSettings({ only }: { only?: 'discord' } = {}) {
   });
 
   const phoneUrl = phoneAddress;
+  const botActive = discordLive?.running || discordLive?.starting || busy === 'discord-start';
+  const botConfigured = discordLive?.configured ?? status?.discord.configured;
+  const botEnabled = discordLive?.enabled ?? status?.discord.enabled;
 
   return <div className="oc-connections">
     {only !== 'discord' && <section className="oc-connections-card" aria-label="Phone access through Tailscale">
@@ -281,7 +293,7 @@ export function ConnectionsSettings({ only }: { only?: 'discord' } = {}) {
       </div> : null}
       <div className="oc-connections-grid">
         <label className="oc-page-field">Port (default 8787)<input inputMode="numeric" aria-label="Phone access port" value={phonePort} onChange={(event) => setPhonePort(event.target.value)} /></label>
-        <label className="oc-page-field">Access code (optional)<input type="password" autoComplete="new-password" spellCheck={false} aria-label="Phone access code" placeholder={status?.webPhone.hasToken ? `Saved · ${status.webPhone.tokenMasked}` : 'No access code'} value={phoneToken} onChange={(event) => setPhoneToken(event.target.value)} /></label>
+        <label className="oc-page-field">Access code (optional)<input type="password" autoComplete="new-password" spellCheck={false} aria-label="Phone access code" placeholder={status?.webPhone.tokenUnavailable ? 'Saved code could not be opened — replace it' : status?.webPhone.hasToken ? `Saved · ${status.webPhone.tokenMasked}` : 'No access code'} value={phoneToken} onChange={(event) => setPhoneToken(event.target.value)} /></label>
       </div>
       <div className="oc-connections-actions">
         <button type="button" className="oc-shell-button" disabled={busy === 'phone-save'} onClick={savePhone}>Save phone settings</button>
@@ -310,25 +322,25 @@ export function ConnectionsSettings({ only }: { only?: 'discord' } = {}) {
       <p className="oc-page-note">Chat with Ramo in a Discord direct message or by mentioning the bot in a server. Ramo responds only to the Discord users you allow below.</p>
       <div className="oc-settings-row">
         <span className="oc-settings-row-label">Status</span>
-        <span className="oc-settings-row-control"><span className="oc-settings-row-value">{discordLive?.connected ? 'Connected' : discordLive?.running ? 'Connecting…' : status === null ? 'Checking…' : !status.discord.hasToken ? 'Not set up yet' : 'Bot is off'}</span>
+        <span className="oc-settings-row-control"><span className="oc-settings-row-value">{discordLive?.connected ? 'Connected' : botActive ? 'Connecting…' : status === null ? 'Checking…' : botEnabled ? 'Offline · start on launch is on' : !botConfigured ? 'Not set up yet' : 'Bot is off'}</span>
           <button type="button" className="oc-shell-button-quiet" disabled={!!busy} onClick={() => void run('discord-status', async () => {
             const live = await bridge()?.discord?.status?.();
             if (live) setDiscordLive(live as DiscordLiveStatus);
           })}>Refresh status</button></span>
       </div>
       <button type="button" className="oc-shell-button-quiet" onClick={() => open('https://discord.com/developers/applications', setDiscordNote)}>Open Discord Developer Portal</button>
-      <label className="oc-page-field">Bot token<input type="password" autoComplete="new-password" spellCheck={false} aria-label="Discord bot token" placeholder={status?.discord.hasToken ? `Saved · ${status.discord.tokenMasked} — paste to replace` : 'Paste the token from the Discord Developer Portal'} value={dToken} onChange={(event) => setDToken(event.target.value)} /></label>
+      <label className="oc-page-field">Bot token<input type="password" autoComplete="new-password" spellCheck={false} aria-label="Discord bot token" placeholder={status?.discord.tokenUnavailable ? 'Saved token could not be opened — replace it' : status?.discord.hasToken ? `Saved · ${status.discord.tokenMasked} — paste to replace` : 'Paste the token from the Discord Developer Portal'} value={dToken} onChange={(event) => setDToken(event.target.value)} /></label>
       <label className="oc-page-field">Application ID<input spellCheck={false} aria-label="Discord application ID" placeholder="Numbers from the General Information page" value={dAppId} onChange={(event) => setDAppId(event.target.value)} /></label>
       <label className="oc-page-field">Who may talk to the bot (one user ID per line)<textarea className="oc-connections-textarea" aria-label="Discord allowlist" rows={3} spellCheck={false} placeholder={'Paste your Discord user ID here'} value={dAllowlist} onChange={(event) => setDAllowlist(event.target.value)} /></label>
       <div className="oc-connections-actions">
-        <button type="button" className="oc-shell-button" disabled={busy === 'discord-save'} onClick={saveDiscord}>Save Discord settings</button>
-        <button type="button" className="oc-shell-button-quiet" disabled={!!busy || discordDirty || !status?.discord.hasToken} onClick={testDiscord}>Test saved token</button>
+        <button type="button" className="oc-shell-button" disabled={!!busy} onClick={saveDiscord}>Save Discord settings</button>
+        <button type="button" className="oc-shell-button-quiet" disabled={!!busy || discordDirty || !status?.discord.configured} onClick={testDiscord}>Test saved token</button>
         <button type="button" className="oc-shell-button-quiet" disabled={!status?.discord.hasToken || busy === 'discord-clear'} onClick={clearDiscordToken}>Remove token</button>
         <button type="button" className="oc-shell-button-quiet" disabled={!inviteUrl()} onClick={() => open(inviteUrl(), setDiscordNote)}>Open invite link</button>
-        {discordLive?.running
-          ? <button type="button" className="oc-shell-button" disabled={busy === 'discord-stop'} onClick={() => toggleDiscord(false)}>Stop bot</button>
-          : <button type="button" className="oc-shell-button" disabled={!!busy || discordDirty || !status?.discord.hasToken || !normalizedAllowlist.length} onClick={() => toggleDiscord(true)}>Start bot</button>}
+        {(botActive || botEnabled) && <button type="button" className="oc-shell-button" disabled={busy === 'discord-stop'} onClick={() => toggleDiscord(false)}>Stop bot</button>}
+        {!botActive && <button type="button" className="oc-shell-button" disabled={!!busy || discordDirty || !botConfigured || !normalizedAllowlist.length} onClick={() => toggleDiscord(true)}>Start bot</button>}
       </div>
+      <p className="oc-page-note">Ramo remembers Start and Stop across restarts. Replacing the token or Application ID turns the bot off until you start it again.</p>
       <details className="oc-connections-guide">
         <summary>Step-by-step: Discord bot setup (no terminal needed)</summary>
         <ol>
@@ -359,7 +371,7 @@ export function ConnectionsSettings({ only }: { only?: 'discord' } = {}) {
       </label>
       <div className="oc-connections-grid">
         <label className="oc-page-field">Email address<input type="email" autoComplete="email" spellCheck={false} aria-label="Email address" placeholder="you@example.com" value={eAccount} onChange={(event) => setEAccount(event.target.value)} /></label>
-        <label className="oc-page-field">App password<input type="password" autoComplete="new-password" spellCheck={false} aria-label="Email app password" placeholder={status?.email.hasPassword ? `Saved · ${status.email.passwordMasked} — paste to replace` : 'App password (see guide below)'} value={ePassword} onChange={(event) => setEPassword(event.target.value)} /></label>
+        <label className="oc-page-field">App password<input type="password" autoComplete="new-password" spellCheck={false} aria-label="Email app password" placeholder={status?.email.passwordUnavailable ? 'Saved password could not be opened — replace it' : status?.email.hasPassword ? `Saved · ${status.email.passwordMasked} — paste to replace` : 'App password (see guide below)'} value={ePassword} onChange={(event) => setEPassword(event.target.value)} /></label>
       </div>
       <details className="oc-connections-guide" open={ePreset === 'custom' || undefined}>
         <summary>Advanced mail server settings</summary>

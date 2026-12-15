@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useGpuReading } from '../../ui/lib/gpu-reading';
+import type { CoreStatus } from '../../ui/agent-client';
 import { useRamoDialog } from '../../ui/dialogs/RamoDialog';
 import { renderMarkdown } from '../../ui/lib/markdown';
 
@@ -111,12 +113,23 @@ export function TextWorkspace() {
 
 export function SystemSettings() {
   const [system, setSystem] = useState<any>(null);
-  const [gpu,setGpu]=useState<{available:boolean;name?:string;utilization?:number;memoryUsed?:number;memoryTotal?:number;temperature?:number}|null>(null);
+  const [sample, setSample] = useState<(CoreStatus['gpu'] & { observedAt?: number })>();
+  const { gpu, stale } = useGpuReading(sample, sample?.observedAt);
   const [unloading, setUnloading] = useState(false);
   const [unloadNote, setUnloadNote] = useState('');
   useEffect(() => {
     void requestJson('/api/system').then(setSystem).catch(() => setSystem(null));
-    void requestJson('/api/gpu').then(setGpu).catch(() => setGpu(null));
+    let mounted = true;
+    let timer: number;
+    const poll = async () => {
+      if (!document.hidden) {
+        const result = await requestJson('/api/gpu').catch(() => ({available:false}));
+        if (mounted) setSample(result);
+      }
+      if (mounted) timer = window.setTimeout(poll, 5000);
+    };
+    void poll();
+    return () => { mounted = false; window.clearTimeout(timer); };
   }, []);
   const unloadAll = async () => {
     setUnloading(true); setUnloadNote('');
@@ -129,7 +142,8 @@ export function SystemSettings() {
   };
   return <section><div className="web-settings-kicker">SYSTEM</div><h2>PC status</h2>{system ? <p>{system.platform} {system.release} · {system.arch}<br />{system.cpu}<br />{(system.freeMemory / 1073741824).toFixed(1)} GB free of {(system.totalMemory / 1073741824).toFixed(1)} GB RAM<br />Tailscale {system.tailscale}</p> : <p>Reading local PC status…</p>}
     <h3>Graphics card</h3>
-    {gpu?.available && <p>{gpu.name}<br />{gpu.utilization ?? '—'}% in use · {((gpu.memoryUsed || 0)/1024).toFixed(1)} of {((gpu.memoryTotal || 0)/1024).toFixed(1)} GB memory · {gpu.temperature ?? '—'} °C</p>}
+    {!gpu && <p>{sample?.name && <>{sample.name}<br /></>}{stale ? 'GPU sample expired' : sample ? 'GPU readings unavailable' : 'Checking GPU…'}</p>}
+    {gpu?.available && <p>{gpu.name}<br />{gpu.utilization != null ? gpu.utilization + '% in use' : 'GPU load unavailable'} · {gpu.memoryUsed != null && gpu.memoryTotal != null ? (gpu.memoryUsed / 1024).toFixed(1) + ' of ' + (gpu.memoryTotal / 1024).toFixed(1) + ' GB VRAM (all apps)' : 'VRAM unavailable'} · {gpu.temperature != null ? gpu.temperature + ' °C' : 'Temperature unavailable'}</p>}
     <p>Unload models to free graphics memory.</p>
     <div className="web-inline-actions"><button disabled={unloading} onClick={() => void unloadAll()}>{unloading ? 'Unloading…' : 'Unload all models'}</button></div>
     {unloadNote && <p className="web-inline-notice" role="status">{unloadNote}</p>}
@@ -141,13 +155,19 @@ export function DiscordSettings() {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
   const load = useCallback(async () => { try { setStatus(await requestJson('/api/discord')); } catch(e){setStatus(null);setNote(message(e))} }, []);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+    const refresh = () => { setNote(''); void load(); };
+    window.addEventListener('ramo-discord-saved', refresh);
+    return () => window.removeEventListener('ramo-discord-saved', refresh);
+  }, [load]);
   const toggle = async (start: boolean) => {
     setBusy(true); setNote('');
     try {
       const result = await requestJson(start ? '/api/discord/start' : '/api/discord/stop', {});
       setStatus(result);
-      setNote(start ? 'Discord bot started.' : 'Discord bot stopped.');
+      setNote(start && !result.running ? 'Discord did not start. Check the token and allowed users.'
+        : result.running ? 'Discord bot started.' : 'Discord bot stopped.');
     } catch (error) { setNote(message(error)); await load(); }
     finally { setBusy(false); }
   };
@@ -156,9 +176,10 @@ export function DiscordSettings() {
       <p>{status.configured
         ? (status.connected ? 'Connected — Ramo answers here and scheduled reports/reminders are delivered to Discord.' : 'Configured but not connected.')
         : 'No Discord token saved yet — add it under Connections below, then start the bot here.'}</p>
-      <div className="web-inline-actions">{status.running
-        ? <button disabled={busy} onClick={() => void toggle(false)}>{busy ? 'Working…' : 'Stop Discord bot'}</button>
-        : <button disabled={busy || !status.configured} onClick={() => void toggle(true)}>{busy ? 'Working…' : 'Start Discord bot'}</button>}
+      <p>Ramo remembers Start and Stop across restarts. Changing the token or Application ID turns the bot off.</p>
+      <div className="web-inline-actions">
+        {(status.running || status.starting || status.enabled) && <button disabled={busy} onClick={() => void toggle(false)}>{busy ? 'Working…' : 'Stop Discord bot'}</button>}
+        {!status.running && !status.starting && <button disabled={busy || !status.configured || !status.allowlistCount} onClick={() => void toggle(true)}>{busy ? 'Working…' : 'Start Discord bot'}</button>}
       </div>
     </> : !note&&<p>Reading Discord status…</p>}
     {note && <p className="web-inline-notice" role="status">{note}</p>}
@@ -211,28 +232,31 @@ export function ConnectionsSettings() {
     const patch: any = {};
     if (kind === 'discord') { patch.discord = { appId: dAppId, allowlist: dAllowlist.split(/[\n,;]+/).map((v: string) => v.trim()).filter(Boolean), ...(dToken.trim() ? { token: dToken.trim() } : {}) }; }
     if (kind === 'email') { patch.email = { account: eAccount, imap: { host: imapHost, port: Number(imapPort), secure: imapSecure }, smtp: { host: smtpHost, port: Number(smtpPort), secure: smtpSecure }, ...(ePassword.trim() ? { appPassword: ePassword.trim() } : {}) }; }
+    if (kind === 'remove-discord') patch.discord = { clearToken: true };
     if (kind === 'phone') { patch.webPhone = { port: Number(phonePort), ...(phoneToken.trim() ? { token: phoneToken.trim() } : {}) }; }
     apply(await requestJson('/api/integrations/save', patch));
-    setDToken(''); setEPassword(''); setPhoneToken('');
-    return 'Saved.';
+    if (patch.discord) { setDToken(''); window.dispatchEvent(new Event('ramo-discord-saved')); }
+    if (patch.email) setEPassword('');
+    if (patch.webPhone) { setPhoneToken(''); window.dispatchEvent(new Event('ramo-check-phone-session')); }
+    return kind === 'remove-discord' ? 'Discord token removed. The bot is off.' : 'Saved.';
   });
   const test = (kind: string) => act('test-' + kind, async () => {
     const result = await requestJson('/api/integrations/test', { kind });
-    return kind === 'discord' ? `Connected to Discord as ${result.botName || 'your bot'}.` : `Signed in as ${result.account} (${result.imapHost} / ${result.smtpHost}).`;
+    return kind === 'discord' ? `Token verified for ${result.botName || 'your bot'}.` : `Signed in as ${result.account} (${result.imapHost} / ${result.smtpHost}).`;
   });
   const invite = /^\d+$/.test((dAppId || status?.discord?.appId || '').trim())
     ? `https://discord.com/oauth2/authorize?client_id=${(dAppId || status?.discord?.appId || '').trim()}&scope=bot%20applications.commands&permissions=117760` : '';
   return <section><div className="web-settings-kicker">CONNECTIONS</div><h2>Discord, email & phone</h2>
     <h3>Discord bot</h3>
-    <p>{status?.discord?.hasToken ? `Token saved · ${status.discord.tokenMasked}` : 'No token saved yet.'} Create the bot free at discord.dev → New Application → Bot → Reset Token, turn on <strong>Message Content Intent</strong>, and copy your own user ID (Discord Settings → Advanced → Developer Mode, then right-click your name).</p>
+    <p>{status?.discord?.tokenUnavailable ? 'Saved token could not be opened. Replace it or remove it.' : status?.discord?.hasToken ? `Token saved · ${status.discord.tokenMasked}` : 'No token saved yet.'} Create the bot free at discord.dev → New Application → Bot → Reset Token, turn on <strong>Message Content Intent</strong>, and copy your own user ID (Discord Settings → Advanced → Developer Mode, then right-click your name).</p>
     <label className="web-field">Bot token<input type="password" autoComplete="new-password" value={dToken} onChange={(e) => setDToken(e.target.value)} placeholder="Paste token to replace" /></label>
     <label className="web-field">Application ID<input value={dAppId} onChange={(e) => setDAppId(e.target.value)} placeholder="From General Information" /></label>
     <label className="web-field">Allowed user IDs (one per line)<textarea rows={3} value={dAllowlist} onChange={(e) => setDAllowlist(e.target.value)} /></label>
-    <div className="web-inline-actions"><button disabled={busy === 'discord'} onClick={() => void save('discord')}>Save Discord</button><button disabled={busy === 'test-discord'} onClick={() => void test('discord')}>Test connection</button>{invite && <a className="web-action-link" href={invite} target="_blank" rel="noreferrer">Invite bot to a server</a>}</div>
+    <div className="web-inline-actions"><button disabled={!!busy} onClick={() => void save('discord')}>Save Discord</button><button disabled={!!busy || !!dToken.trim() || !status?.discord?.configured} onClick={() => void test('discord')}>Test saved token</button><button disabled={!!busy || !status?.discord?.hasToken} onClick={() => void save('remove-discord')}>Remove token</button>{invite && <a className="web-action-link" href={invite} target="_blank" rel="noreferrer">Invite bot to a server</a>}</div>
     <h3>Email</h3>
     <p>{status?.email?.configured ? `Account: ${status.email.account}` : 'Not set up yet.'} Gmail uses an App Password (Google Account → Security → App passwords). Other providers: change the servers below to your provider’s IMAP/SMTP names.</p>
     <label className="web-field">Email address<input type="email" value={eAccount} onChange={(e) => setEAccount(e.target.value)} /></label>
-    <label className="web-field">App password<input type="password" autoComplete="new-password" value={ePassword} onChange={(e) => setEPassword(e.target.value)} placeholder={status?.email?.hasPassword ? `Saved · ${status.email.passwordMasked}` : 'Paste to save'} /></label>
+    <label className="web-field">App password<input type="password" autoComplete="new-password" value={ePassword} onChange={(e) => setEPassword(e.target.value)} placeholder={status?.email?.passwordUnavailable ? 'Saved password unavailable. Replace it.' : status?.email?.hasPassword ? `Saved · ${status.email.passwordMasked}` : 'Paste to save'} /></label>
     <label className="web-field">Receiving server (IMAP)<input value={imapHost} onChange={(e) => setImapHost(e.target.value)} /></label>
     <label className="web-field">Receiving port<input inputMode="numeric" value={imapPort} onChange={(e) => setImapPort(e.target.value)} /></label>
     <label className="web-check-row"><input type="checkbox" checked={imapSecure} onChange={(e) => setImapSecure(e.target.checked)} /><span><strong>Encrypted receiving connection (SSL/TLS)</strong></span></label>
@@ -243,7 +267,7 @@ export function ConnectionsSettings() {
     <h3>Phone access (Tailscale)</h3>
     <p>{tailscale ? !tailscale.installed ? 'Tailscale is not installed on the PC yet — install it from tailscale.com/download, sign in there and on your phone with the same account.' : tailscale.online ? `Tailscale signed in${tailscale.address ? ` · ${tailscale.address}` : ''}.` : 'Tailscale is installed but not signed in.' : 'Checking Tailscale…'}</p>
     <label className="web-field">Port<input inputMode="numeric" value={phonePort} onChange={(e) => setPhonePort(e.target.value)} /></label>
-    <label className="web-field">Access token (optional)<input type="password" autoComplete="new-password" value={phoneToken} onChange={(e) => setPhoneToken(e.target.value)} placeholder={status?.webPhone?.hasToken ? `Saved · ${status.webPhone.tokenMasked}` : 'No token'} /></label>
+    <label className="web-field">Access token (optional)<input type="password" autoComplete="new-password" value={phoneToken} onChange={(e) => setPhoneToken(e.target.value)} placeholder={status?.webPhone?.tokenUnavailable ? 'Saved access code unavailable. Replace it.' : status?.webPhone?.hasToken ? `Saved · ${status.webPhone.tokenMasked}` : 'No token'} /></label>
     <div className="web-inline-actions"><button disabled={busy === 'phone'} onClick={() => void save('phone')}>Save phone settings</button></div>
     <p>Turn phone access on or off from the desktop app (Settings → Connections). This page’s address is the Tailscale address shown there.</p>
     {note && <p className="web-inline-notice" role="status">{note}</p>}
