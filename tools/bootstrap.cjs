@@ -4,6 +4,8 @@
    Node, ripgrep, fd and the two native npm packages are fetched from their
    official releases. No administrator rights or model downloads are used. */
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),{spawnSync}=require('node:child_process');
+const {ensureElectron}=require('./bootstrap-electron.cjs');
+const ELECTRON_SHA='49dd2d3875944f08de03d34595cd30093c588b9edcabb41a0ac481028a3a5a8a';
 const root=path.resolve(__dirname,'..'),downloads=path.join(root,'build','downloads');
 fs.mkdirSync(downloads,{recursive:true});
 async function download(url,file,sha256){const valid=()=>fs.existsSync(file)&&fs.statSync(file).size>100000&&crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')===sha256;if(valid())return;console.log('Downloading '+url);const response=await fetch(url,{redirect:'follow'});if(!response.ok)throw Error('Download failed ('+response.status+'): '+url);fs.writeFileSync(file,Buffer.from(await response.arrayBuffer()));if(!valid())throw Error('SHA-256 mismatch for '+url);}
@@ -12,14 +14,12 @@ function unzip(file,dest){fs.rmSync(dest,{recursive:true,force:true});fs.mkdirSy
  if(process.platform!=='win32')throw Error('The public desktop build currently targets Windows x64.');
  const electron=path.join(downloads,'electron.zip'),node=path.join(downloads,'node.zip'),rg=path.join(downloads,'ripgrep.zip'),fd=path.join(downloads,'fd.zip');
  await Promise.all([
-  download('https://github.com/electron/electron/releases/download/v45.3.3/electron-v45.3.3-win32-x64.zip',electron,'49dd2d3875944f08de03d34595cd30093c588b9edcabb41a0ac481028a3a5a8a'),
+  download('https://github.com/electron/electron/releases/download/v45.3.3/electron-v45.3.3-win32-x64.zip',electron,ELECTRON_SHA),
   download('https://nodejs.org/dist/v24.19.0/node-v24.19.0-win-x64.zip',node,'57f71ab3652e797d84acddc79c81cc9ff1c6ddb2a1974cdb83f00fee9bff4c73'),
   download('https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-x86_64-pc-windows-msvc.zip',rg,'71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5'),
   download('https://github.com/sharkdp/fd/releases/download/v10.5.0/fd-v10.5.0-x86_64-pc-windows-msvc.zip',fd,'a227701b8551c35a9931d9f6da75503cf86d88e182d71fb849a70864c5d57cd7'),
  ]);
- if(!fs.existsSync(path.join(root,'vendor/electron/electron.exe')))unzip(electron,path.join(root,'vendor/electron'));
- const electronExe=path.join(root,'vendor/electron/electron.exe'),ramoExe=path.join(root,'vendor/electron/Ramo.exe');
- if(fs.existsSync(electronExe)){fs.copyFileSync(electronExe,ramoExe);fs.rmSync(electronExe);}
+ ensureElectron({archive:electron,dest:path.join(root,'vendor/electron'),receipt:path.join(downloads,'electron-receipt.json'),archiveHash:ELECTRON_SHA,unzip});
  if(!fs.existsSync(path.join(root,'vendor/node/node.exe'))){const temp=path.join(downloads,'node-extracted');unzip(node,temp);const extracted=path.join(temp,'node-v24.19.0-win-x64');fs.cpSync(extracted,path.join(root,'vendor/node'),{recursive:true});}
  if(!fs.existsSync(path.join(root,'vendor/node/rg.exe'))){const temp=path.join(downloads,'rg-extracted');unzip(rg,temp);const found=fs.readdirSync(temp,{recursive:true}).find(name=>String(name).endsWith('rg.exe'));if(!found)throw Error('ripgrep executable missing');fs.copyFileSync(path.join(temp,String(found)),path.join(root,'vendor/node/rg.exe'));}
  if(!fs.existsSync(path.join(root,'vendor/node/fd.exe'))){const temp=path.join(downloads,'fd-extracted');unzip(fd,temp);const found=fs.readdirSync(temp,{recursive:true}).find(name=>String(name).endsWith('fd.exe'));if(!found)throw Error('fd executable missing');fs.copyFileSync(path.join(temp,String(found)),path.join(root,'vendor/node/fd.exe'));}

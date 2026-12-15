@@ -41,19 +41,31 @@ async function pullStarterModel(port, { fetchImpl = globalThis.fetch, onProgress
 }
 
 async function testLocalModel(port, model, { fetchImpl = globalThis.fetch } = {}) {
-  const response = await fetchImpl(localUrl(port, 'chat'), {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, redirect: 'error',
-    signal: AbortSignal.timeout(120_000),
-    body: JSON.stringify({
-      model, stream: false, think: false,
-      options: { num_ctx: 2048, num_predict: 32 },
-      messages: [{ role: 'user', content: 'Reply with a short hello.' }],
-    }),
-  });
-  const result = await response.json();
-  if (!response.ok) throw new Error('Ollama could not answer: ' + String(result?.error || 'HTTP ' + response.status).slice(0, 250));
-  if (typeof result?.message?.content !== 'string' || !result.message.content.trim()) {
-    throw new Error('The model returned no text. Try a different model.');
+  const url = localUrl(port, 'chat');
+  const signal = AbortSignal.timeout(120_000);
+  const payload = {
+    model, stream: false, think: false,
+    options: { num_ctx: 2048, num_predict: 32 },
+    messages: [{ role: 'user', content: 'Reply with a short hello.' }],
+  };
+  for (;;) {
+    const response = await fetchImpl(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, redirect: 'error',
+      signal, body: JSON.stringify(payload),
+    });
+    const result = await response.json();
+    // Some text-only models reject even think:false. Mirror regular chat's
+    // narrow capability retry; never repeat a timeout, success or unrelated error.
+    if (response.status === 400 && Object.hasOwn(payload, 'think') &&
+        /\bdoes not support thinking[.!]?\s*$/i.test(String(result?.error || ''))) {
+      delete payload.think;
+      continue;
+    }
+    if (!response.ok) throw new Error('Ollama could not answer: ' + String(result?.error || 'HTTP ' + response.status).slice(0, 250));
+    if (typeof result?.message?.content !== 'string' || !result.message.content.trim()) {
+      throw new Error('The model returned no text. Try a different model.');
+    }
+    return;
   }
 }
 
