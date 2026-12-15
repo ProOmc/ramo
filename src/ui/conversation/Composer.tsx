@@ -43,13 +43,10 @@ function loadDraftAttachment(): ComposerDocument | null {
 export function Composer() {
   const {
     busy, showToast, clearToast, chatVersion, bumpChat, submitPendingUser,
-    messages, setPage, activeChatId, draftChat, chatNavigation, endDraftChat,
+    messages, setPage, activeChatId, draftChat, draftModel, setDraftModel, chatNavigation, endDraftChat,
   } = useShell();
   const [isolateDraft,isolate]=useState(false);
   const [draftCwd, setDraftCwd] = useState('');
-  const [draftModel, setDraftModel] = useState<string | undefined>(() => {
-    try { return localStorage.getItem('ramo-draft-model') || undefined; } catch { return undefined; }
-  });
   useEffect(() => {
     if (!draftChat) { setDraftCwd(''); isolate(false); }
   }, [draftChat]);

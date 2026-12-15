@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useShell } from '../lib/hooks';
 import { Turn } from './Turn';
-import { assistantApi, type ChatRecord } from '../lib/chat';
+import { assistantApi, currentModelName, type ChatRecord } from '../lib/chat';
 import { attemptPartialText, chatTitle, filterAndSortChats, relativeChatDate, sameText, transcriptMatches } from '../lib/conversations';
 import { gatherInlineRuns, type ActivityRun } from '../lib/activity';
 import { Core, CoreReadout, useCoreStatus } from '../layout/Core';
@@ -35,9 +35,21 @@ function Welcome() {
 
 export function HomePage() {
   const [coreOpen, setCoreOpen] = useState(false);
+  const [homeOpen, setHomeOpen] = useState(true);
+  const [wideHome, setWideHome] = useState(false);
+  const shell = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!shell.current) return;
+    const observer = new ResizeObserver(([{contentRect}]) => {
+      // Measure the space remaining after the sidebar and composer, not the screen.
+      setWideHome(contentRect.width >= 660 && contentRect.height >= 420);
+    });
+    observer.observe(shell.current);
+    return () => observer.disconnect();
+  }, []);
   const core = useCoreStatus();
 
-  const { messages, busy, liveText, liveThinking, chatVersion, activeChatId, pendingUser, pendingChatId, pendingAttachments, chat } = useShell();
+  const { draftChat, draftModel, messages, busy, liveText, liveThinking, chatVersion, activeChatId, pendingUser, pendingChatId, pendingAttachments, chat } = useShell();
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const stickRef = useRef(true);
@@ -110,9 +122,9 @@ export function HomePage() {
     setSearchOpen(false);
     setCursor(0);
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el) el.scrollTop = messages.length ? el.scrollHeight : 0;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeChatId]);
+  }, [activeChatId, draftChat]);
   useEffect(() => { setCursor(0); }, [searchQuery]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -175,6 +187,8 @@ export function HomePage() {
   const attemptPartial = attemptPartialText(messages, attempt);
   const attemptError = attemptState === 'failed' ? String(attempt?.error || 'The model couldn’t answer. Try again or switch models.') : '';
   const empty = messages.length === 0 && !(busy && liveHere) && !(inFlightUser && (!sessionChatId || liveHere)) && !(liveHere && (liveText || liveThinking));
+  const showCore = empty ? (wideHome || homeOpen) : coreOpen;
+  const chatModel = (draftChat ? draftModel : undefined) ?? currentModelName();
   const liveRun = (assistantApi() as { session?: { turn?: { activity?: ActivityRun } } } | undefined)?.session?.turn?.activity;
   const liveRows = liveRun ? gatherInlineRuns(activeChatId, messages, liveRun) : [];
   const liveRunRow = liveRows.find((row) => row.index === messages.length);
@@ -182,7 +196,7 @@ export function HomePage() {
   const streaming = busy && (liveText.length > 0 || liveThinking.length > 0);
 
   return (
-    <div className="ramo-chat-shell">
+    <div ref={shell} className={"ramo-chat-shell" + (empty && wideHome ? " ramo-classic-home" : "")}>
       <div className="oc-chat-workspace-bar">
         <div className="ramo-chat-title"><strong>{(chat && chat.title && messages.length) ? chatTitle(chat) : 'Ramo'}</strong></div>
         <div className="oc-chat-workspace-actions">
@@ -191,10 +205,11 @@ export function HomePage() {
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="10.6" cy="10.6" r="6.4"/><path d="m15.2 15.2 5 5"/></svg>
             </button>
           ) : null}
-          <CoreReadout reading={core} open={coreOpen} onToggle={() => setCoreOpen(!coreOpen)} />
+          <CoreReadout reading={core} open={showCore} onToggle={() => empty ? setHomeOpen(!homeOpen) : setCoreOpen(!coreOpen)} />
         </div>
       </div>
-      {coreOpen && <Core {...core} />}
+      {!empty && coreOpen && <Core {...core} />}
+      {empty && wideHome && <Core key="classic" {...core} home chatModel={chatModel} />}
       {searchOpen ? (
         <div className="oc-transcript-search" role="search">
           <input ref={searchRef} spellCheck={false} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} onKeyDown={(event) => {
@@ -209,7 +224,9 @@ export function HomePage() {
       ) : null}
       <div className="ramo-chat-scroll" ref={scrollRef}>
         <div className="ramo-reading">
-          {empty ? <Welcome /> : null}
+          {empty && !wideHome && (homeOpen
+            ? <div className="ramo-home-core"><Core {...core} chatModel={chatModel} /></div>
+            : <Welcome />)}
           {messages.map((message, index) => (
             <div key={`${message.at ?? 'm'}-${index}`} className={currentMatch === index ? 'oc-search-current' : undefined}>
               <Turn message={message} index={index} />
@@ -247,7 +264,7 @@ export function HomePage() {
           <FileCards />
         </div>
       </div>
-      {showJump ? <button type="button" className="oc-jump-latest" onClick={scrollToLatest} title="Jump to the latest message">↓ Latest</button> : null}
+      {!empty && showJump ? <button type="button" className="oc-jump-latest" onClick={scrollToLatest} title="Jump to the latest message">↓ Latest</button> : null}
     </div>
   );
 }

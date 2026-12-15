@@ -83,3 +83,50 @@
   .ramo-core-info dd { margin: 0; }
   .ramo-core-art { width: min(100%, 112px); }
 }
+
+/* Centre the empty-chat HUD inside the usable pane, above the composer.
+   Smaller panes use the scrollable inline metrics rather than clipping it. */
+.ramo-home-core .ramo-core-panel { max-height: none; overflow: visible; border-bottom: 0; }
+.ramo-classic-home { container-type: size; }
+.ramo-classic-home .ramo-chat-scroll { overflow: hidden; }
+#ramo-workspace-content-v180 .ramo-classic-home .oc-chat-workspace-bar { display: none; }
+.ramo-classic-home #ramo-core-layer {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: min(36vh, 100cqw - 420px, 100cqh - 196px, 364px);
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+}
+#ramo-stage-overlay-v180[data-readout-hud] .ramo-classic-home .oc-core-gpu-readouts { display: block; }
+#ramo-stage-overlay-v180[data-readout-hud] .ramo-classic-home .oc-core-gpu-metric > span,
+#ramo-stage-overlay-v180[data-readout-hud] .ramo-classic-home .oc-core-gpu-model > span {
+  color: var(--oc-soft);
+  text-shadow: 0 0 6px rgb(96 165 250 / 42%);
+}
+#ramo-stage-overlay-v180[data-readout-hud] .ramo-classic-home .oc-core-gpu-model {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+#ramo-stage-overlay-v180[data-readout-hud] .ramo-classic-home .oc-core-gpu-vram {
+  left: calc(100% + 76px);
+  width: max-content;
+  max-width: none;
+  right: auto;
+}
+.ramo-classic-home .oc-core-gpu-metric > strong { font-variant-numeric: tabular-nums; }
+.ramo-classic-home .oc-core-gpu-metric > small { color: var(--oc-muted); font: 11px system-ui, sans-serif; text-shadow: none; }
+.ramo-classic-model {
+  position: absolute;
+  top: calc(100% + 54px);
+  inset-inline: -24%;
+  text-align: center;
+  color: var(--oc-text);
+  font: 12px/1.5 system-ui, sans-serif;
+  pointer-events: auto;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.ramo-classic-model span, .ramo-classic-model small { color: var(--oc-muted); }
+.ramo-classic-model small { display: block; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }

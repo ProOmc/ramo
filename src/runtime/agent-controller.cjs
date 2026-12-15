@@ -50,12 +50,11 @@ function migrate(root){
  }
  const registry=path.join(root,'chats.json');
  if(fs.existsSync(registry)){
-  const data=JSON.parse(fs.readFileSync(registry,'utf8'));
-  const rows=Array.isArray(data)?data:data.chats;
-  if(!Array.isArray(rows))throw Error('Unknown chat registry format');
   const discord=new Set(Object.values(fs.existsSync(path.join(root,'discord-channels.json'))?JSON.parse(fs.readFileSync(path.join(root,'discord-channels.json'),'utf8')):{}));
-  for(const row of rows)if(!row.deleted&&row.memoryIsolation===undefined){row.memoryIsolation=row.id!=='main'&&!discord.has(row.id);row.scopeReview=row.memoryIsolation}
-  atomic(registry,data);
+  require('./shared-chats.cjs').updateRegistry(root,rows=>{
+   for(const row of rows)if(!row.deleted&&row.memoryIsolation===undefined){row.memoryIsolation=row.id!=='main'&&!discord.has(row.id);row.scopeReview=row.memoryIsolation}
+   return rows;
+  });
  }
  atomic(marker,{backup,at:Date.now()});
 }

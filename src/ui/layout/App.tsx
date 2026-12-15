@@ -57,7 +57,7 @@ function ToastHost() {
 }
 
 function Shell() {
-  const { page, messages } = useShell();
+  const { page, messages, activeChatId, draftChat } = useShell();
   const [dims, setDims] = useState(viewportGeometry);
   const compact = dims.w <= 900;
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -96,7 +96,7 @@ function Shell() {
   }, []);
 
   useEffect(() => { if (!compact) setSidebarOpen(false); }, [compact]);
-  useEffect(() => { setSidebarOpen(false); }, [page]);
+  useEffect(() => { setSidebarOpen(false); }, [page, draftChat, activeChatId]);
   useEffect(() => {
     if (!sidebarOpen) return undefined;
     const onKey = (event: KeyboardEvent) => {
@@ -124,7 +124,7 @@ function Shell() {
     : <HomePage />;
 
   return (
-    <div id="ramo-stage-overlay-v180" className={`${compact ? ' oc-compact' : ''}${sidebarOpen && compact ? ' sidebar-open' : ''}`} data-shell="react">
+    <div id="ramo-stage-overlay-v180" className={`${compact ? ' oc-compact' : ''}${sidebarOpen && compact ? ' sidebar-open' : ''}`} data-shell="react" data-readout-hud>
       {compact && (
         <button id="oc-mobile-nav" type="button" aria-label="Toggle navigation" aria-controls="oc-studio-sidebar" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen((v) => !v)}>
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>

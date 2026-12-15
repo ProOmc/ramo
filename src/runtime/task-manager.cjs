@@ -5,6 +5,16 @@ function atomic(file,value){
  const tmp=file+'.'+randomUUID()+'.tmp';
  fs.writeFileSync(tmp,JSON.stringify(value));fs.renameSync(tmp,file);
 }
+// A live web response has two views of the entire conversation, plus file
+// changes and telemetry. Keep only a delivery receipt; sessions own history.
+function durableResult(task, result) {
+ if (task.source !== 'web' || !Array.isArray(result?.messages)) return result ?? null;
+ return {
+  webReceipt: 1, taskId: task.id, sessionId: task.sessionId || result.state?.sessionId,
+  lastEntryId: result.state?.messageEntryIds?.at(-1),
+  context: result.context, compaction: result.compaction,
+ };
+}
 function createTasks(root,notify=()=>{}){
  const dir=path.join(root,'tasks');fs.mkdirSync(dir,{recursive:true});
  const jobs=new Map(),pending=[],running=new Map();
@@ -43,10 +53,10 @@ function createTasks(root,notify=()=>{}){
   try{
    save(t,{status:'preparing'});
    const result=await item.run(t);
-   const answer=result?.state?.messages?.filter(m=>m.role==='assistant').at(-1);
+   const answer=result?.state?.messages?.findLast(m=>m.role==='assistant');
    const stop=answer?.stopReason;
    const status=closing?'interrupted':t.status==='cancelling'||stop==='aborted'?'cancelled':stop==='error'||result?.status==='error'||result?.analyzed?.status==='error'?'failed':stop==='length'||result?.status==='deferred'||result?.coverageLost?.length||result?.failed?.length||result?.analyzed?.failed?.length||t.partial||['missing recipient or answer','missing recipient','failed'].includes(t.delivery)?'partial':'completed';
-   if(t.source!=='control')atomic(file(t,'result.json'),result??null);
+   if(t.source!=='control')atomic(file(t,'result.json'),durableResult(t,result));
    save(t,{status,reason:answer?.errorMessage||result?.reason||'',summary:String(result?.text||result?.summary||answer?.content?.filter?.(b=>b.type==='text').map(b=>b.text).join('')||'').slice(0,1500)});
    item.resolve(result);
   }catch(e){

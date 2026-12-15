@@ -5,6 +5,7 @@ const path = require('node:path');
 const http = require('node:http');
 const os = require('node:os');
 const { execFile, execFileSync, spawn } = require('node:child_process');
+const { gpuStatus, createGpuMonitor } = require('./gpu-telemetry.cjs');
 const { WebSocketServer } = require('ws');
 const { WorkService } = require('../runtime/service.cjs');
 const { localChat } = require('../runtime/main.cjs');
@@ -39,7 +40,7 @@ const { createEmailHost } = require('../runtime/email-host.cjs');
 const integrations = require('../runtime/integrations.cjs');
 const { createPolystrataLifecycle } = require('../runtime/polystrata-lifecycle.cjs');
 const { createBasaltLifecycle, matchesBasaltRow } = require('../runtime/basalt-lifecycle.cjs');
-const { readRegistry, upsertEntries, tombstoneEntry, deletedSets, projectSessions } = require('../runtime/shared-chats.cjs');
+const { readRegistry, upsertEntries, tombstoneEntry, deletedSets, findSessionFile, readSessionBranch, projectSession, projectSessions } = require('../runtime/shared-chats.cjs');
 const { createVramIdleClearer } = require('../runtime/vram-idle.cjs');
 const { createAutomationScheduler, ensureAutomation } = require('../runtime/automations.cjs');
 const {createDiscordFeature} = require('../discord/discord-feature.cjs');
@@ -175,31 +176,6 @@ const LABELS = {
   'bonsai-2-4b': 'Bonsai-2 4B (test)',
 };
 
-function gpuStatus(run = execFileSync) {
-  try {
-    const output = run('nvidia-smi', ['--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu', '--format=csv,noheader,nounits'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
-    const line = String(output).split(/\r?\n/).find((row) => row.trim());
-    if (!line) return { available: false, reason: 'No NVIDIA GPU reported.' };
-    const fields = line.split(',').map((field) => field.trim());
-    const name = fields.slice(0, -4).join(', ');
-    if (!name || fields.length < 5) return { available: false, reason: 'GPU counters are unavailable.' };
-    const [load, used, total, temperature] = fields.slice(-4).map(field => {
-      if (!field) return undefined; // Number('') is 0, not a measured idle GPU.
-      const value = Number(field);
-      return Number.isFinite(value) ? value : undefined;
-    });
-    const utilization = load >= 0 && load <= 100 ? load : undefined;
-    const memoryUsed = used >= 0 ? used : undefined;
-    const memoryTotal = total > 0 ? total : undefined;
-    if (utilization == null && memoryUsed == null && memoryTotal == null && temperature == null) {
-      return { available: false, reason: 'GPU counters are unavailable.' };
-    }
-    return { available: true, name, utilization, memoryUsed, memoryTotal, temperature, checkedAt: Date.now() };
-  } catch (error) {
-    return { available: false, reason: error instanceof Error ? error.message : String(error) };
-  }
-}
-
 function modelRows() {
   return MODEL_IDS.map((id) => {
     const p = id === 'fast'
@@ -244,65 +220,10 @@ function probe(model) {
   });
 }
 
-/** Read only the first line (the session header) without loading whole files. */
-function readFirstLine(file) {
-  const fd = fs.openSync(file, 'r');
-  try {
-    const buffer = Buffer.alloc(65536);
-    const n = fs.readSync(fd, buffer, 0, buffer.length, 0);
-    const text = buffer.subarray(0, n).toString('utf8');
-    const nl = text.indexOf('\n');
-    return (nl >= 0 ? text.slice(0, nl) : text).replace(/\r$/, '');
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-function sessionHeaderOf(file) {
-  try { return JSON.parse(readFirstLine(file)); } catch { return null; }
-}
-
-function readSessionMetadata(sessionId, DATA_DIR) {
-  try {
-    const sessionsDir = path.join(DATA_DIR, 'sessions');
-    const files = fs.readdirSync(sessionsDir).filter((name) => name.endsWith('.jsonl'));
-    for (const name of files) {
-      const file = path.join(sessionsDir, name);
-      const header = sessionHeaderOf(file);
-      if (!header) continue;
-      if (header.id === sessionId) {
-        const raw = fs.readFileSync(file, 'utf-8');
-        const lines = raw.split(/\r?\n/).filter((line) => line.trim());
-        let title = 'New conversation';
-        let firstUser = '';
-        let model = MODEL_IDS[0];
-        let thinking = 'on';
-        let mode = 'assistant';
-        let created = new Date(header.timestamp).getTime();
-        let updated = created;
-        for (const line of lines.slice(1)) {
-          try {
-            const entry = JSON.parse(line);
-            if (entry.type === 'session_info') { if (entry.name) title = entry.name; if (entry.mode) mode = entry.mode; }
-            else if (entry.type === 'model_change' && entry.modelId) model = entry.modelId;
-            else if (entry.type === 'thinking_level_change' && entry.level) thinking = entry.level;
-            else if (entry.type === 'message' && entry.message?.role === 'user' && !firstUser) firstUser = textContent(entry.message).replace(/\s+/g, ' ').trim().slice(0, 72);
-            if (entry.timestamp) updated = new Date(entry.timestamp).getTime();
-          } catch {}
-        }
-        return { id: sessionId, title: title && !['New conversation', 'Saved conversation', 'New chat', 'Main'].includes(title) ? title : (firstUser || title), model, thinking, permission: 'full', sessionId, created, updated, cwd: header.cwd, mode };
-      }
-    }
-  } catch {}
-  return null;
-}
-
 function sessionHistory(dataDir, sessionId) {
   if (!sessionId) return [];
   try {
-    const sessionsDir = path.join(dataDir, 'sessions');
-    const name = fs.readdirSync(sessionsDir).find((file) => file.endsWith('.jsonl') && sessionHeaderOf(path.join(sessionsDir, file))?.id === sessionId);
-    if (!name) return [];
-    const entries = fs.readFileSync(path.join(sessionsDir, name), 'utf-8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+    const entries = readSessionBranch(dataDir, sessionId);
     return entries.filter((entry) => entry.type === 'message' && ['user', 'assistant'].includes(entry.message?.role)).map((entry) => ({
       role: entry.message.role,
       content: typeof entry.message.content === 'string' ? entry.message.content : (entry.message.content || []).filter((block) => block.type === 'text').map((block) => block.text || '').join('\n'),
@@ -310,29 +231,10 @@ function sessionHistory(dataDir, sessionId) {
   } catch { return []; }
 }
 
-function deleteSessionFile(dataDir, sessionId) {
-  if (!sessionId) return false;
-  const sessionsDir = path.join(dataDir, 'sessions');
-  for (const name of fs.readdirSync(sessionsDir).filter((entry) => entry.endsWith('.jsonl'))) {
-    const file = path.join(sessionsDir, name);
-    const header = sessionHeaderOf(file);
-    if (!header) continue;
-    if (header.type === 'session' && header.id === sessionId) {
-      try { fs.unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-      return true;
-    }
-  }
-  return false;
-}
-
 function writeSessionMetadata(sessionId, meta, DATA_DIR) {
   try {
-    const sessionsDir = path.join(DATA_DIR, 'sessions');
-    const files = fs.readdirSync(sessionsDir).filter((name) => name.endsWith('.jsonl'));
-    for (const name of files) {
-      const file = path.join(sessionsDir, name);
-      const header = sessionHeaderOf(file);
-      if (!header || header.id !== sessionId) continue;
+    const file = findSessionFile(DATA_DIR, sessionId);
+    if (file) {
       const raw = fs.readFileSync(file, 'utf-8');
       const lines = raw.split(/\r?\n/).filter((line) => line.trim());
       const entries = [];
@@ -436,11 +338,7 @@ function createRamoWeb(options = {}) {
     return models.find(row => row.model.replace(/:latest$/, '') === String(id).replace(/^ollama:/, '').replace(/:latest$/, ''))?.id || id;
   }
   function assertIdle(){if(tasks.active||opening||generating)throw Error('Wait for the current operation to finish.')}
-  let sample=null;
-  function cachedGpu(){
-   if(!sample||Date.now()-sample.at>5000)sample={at:Date.now(),value:new Promise(resolve=>execFile('nvidia-smi',['--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu','--format=csv,noheader,nounits'],{timeout:3000,windowsHide:true},(e,out)=>resolve(e?{available:false}:gpuStatus(()=>out))))};
-   return sample.value;
-  }
+  const cachedGpu = options.gpuMonitor || createGpuMonitor();
   const browserSessions = new Map();
   const models = [];
   const configPath = path.join(path.dirname(dataDir), 'api-providers.json');
@@ -507,7 +405,7 @@ function createRamoWeb(options = {}) {
     try {
       const now = Date.now();
       for (const entry of readRegistry(dataDir)) {
-        if (!entry.deleted && !entry.sessionId && !tasks.list().some(t=>t.chatId===entry.id&&['queued','running','preparing','interrupted'].includes(t.status)) && entry.id !== 'main' && now - Number(entry.updated || entry.created || 0) >= 5 * 60_000) tombstoneEntry(dataDir, entry.id, null);
+        if (!entry.deleted && !entry.pinned && !entry.sessionId && !tasks.list().some(t=>t.chatId===entry.id&&['queued','running','preparing','interrupted'].includes(t.status)) && entry.id !== 'main' && now - Number(entry.updated || entry.created || 0) >= 5 * 60_000) tombstoneEntry(dataDir, entry.id, null);
       }
     } catch {}
   };
@@ -695,7 +593,7 @@ function createRamoWeb(options = {}) {
     : null);
   const projectedMessages = (chat) => {
     if (!chat?.sessionId) return [];
-    const proj = projectSessions(dataDir).find((session) => session.sessionId === chat.sessionId);
+    const proj = projectSession(dataDir, chat.sessionId);
     if (!proj) return [];
     return proj.messages.map((message) => {
       if(message.role==='toolResult')return {...message,role:'tool'};
@@ -1676,12 +1574,16 @@ function createRamoWeb(options = {}) {
       const messageCount = Number(session.messageCount ?? session.messages?.length ?? (session.firstMessage ? 1 : 0));
       const meaningfulEntry = entry && (entry.id === 'main' || entry.pinned || (entry.title && !['New conversation', 'Saved conversation', 'New chat', 'Main'].includes(entry.title)));
       if (!messageCount && !meaningfulEntry && session.id !== activeSessionId) continue;
-      const meta = readSessionMetadata(session.id,dataDir);
-      const base = meta || {
+      // The worker already parsed this metadata while listing. Never perform
+      // another directory scan (and transcript read) for every sidebar row.
+      const title = session.name || 'New conversation';
+      const preview = session.firstMessage?.replace(/\s+/g, ' ').trim().slice(0, 72);
+      const base = {
         id: session.id,
-        title: session.firstMessage ? session.firstMessage.slice(0, 72) : 'New conversation',
-        model: fallbackModel,
-        thinking: 'on',
+        title: ['New conversation', 'Saved conversation', 'New chat', 'Main'].includes(title) ? preview || title : title,
+        model: session.model || fallbackModel,
+        mode: session.mode || 'assistant',
+        thinking: session.thinking || 'on',
         permission: 'full',
         sessionId: session.id,
         created: new Date(session.created).getTime(),
@@ -1754,8 +1656,7 @@ function createRamoWeb(options = {}) {
     // Serialise opens: two tabs opening chats at once must not race two
     // worker opens (the second would overwrite the single-flight marker).
     if (opening) { try { await opening; } catch { /* prior open failed; proceed */ } }
-    const chats = await getChatList();
-    const activeChat = chat || getActiveChat(chats);
+    const activeChat = chat || getActiveChat(await getChatList());
     const model = modelFor(activeChat);
     const operation = (async () => {
       const state = await service.request('open', {
@@ -1796,16 +1697,20 @@ function createRamoWeb(options = {}) {
     if (!coreModelSample || Date.now() - coreModelSample.at > 12000) {
       coreModelSample = { at: Date.now(), pending: refreshModelStatus() };
     }
-    const [gpu] = await Promise.all([cachedGpu(), coreModelSample.pending]);
+    const current = tasks.active;
+    const kind = current?.source !== 'control' && models.find(row => row.id === current?.model)?.kind;
+    // Hardware sampling must still succeed when a model status probe fails.
+    const [reading] = await Promise.all([cachedGpu(kind), coreModelSample.pending.catch(() => {})]);
     const active = tasks.active?.source === 'control' ? null : tasks.active;
     const task = active ? {
       title: String(active.text || 'Assignment').split('\n')[0].slice(0, 180),
       model: active.model, status: active.status, tool: active.inFlight,
     } : null;
     return {
-      gpu, task,
+      gpu: current !== tasks.active && reading.selection === 'ollama' ? await cachedGpu() : reading,
+      observedAt: Date.now(), task,
       queued: tasks.list().filter(item => item.status === 'queued').length,
-      models: models.map(({id, label, ready, starting}) => ({id, label, ready, starting})),
+      models: models.map(({id, label, ready, starting, kind}) => ({id, label, ready, starting, kind})),
     };
   }
   async function bootstrap(includeState = true, selected='') {
@@ -1830,7 +1735,7 @@ function createRamoWeb(options = {}) {
     return chat;
   }
   function submitChat(original,body,source='web'){
-    return withTurnLock(async task=>{
+    const response = withTurnLock(async task=>{
       const chat=target(await getChatList(),{chatId:original.id,expectedRevision:original.revision||0});
       if(chat.model!==original.model||chat.cwd!==original.cwd)throw Error('Conversation settings changed before execution.');
       if(task.status==='cancelling')throw Error('Cancelled');
@@ -1867,6 +1772,24 @@ function createRamoWeb(options = {}) {
       }
 
     },{source,requestId:body.requestId,chatId:original.id,model:original.model,text:body.text,cwd:original.cwd,payload:body,parent:body.parent});
+    return response.then(result => restoreWebResult(original, result));
+  }
+  function restoreWebResult(original, result) {
+    // The original response, concurrent waiters, and pre-upgrade results
+    // already carry the full view. Only completed retries need rehydrating.
+    if (result?.webReceipt !== 1) return result;
+    if (!result.sessionId || result.sessionId !== original.sessionId) {
+      throw Error('This send was received in a different session. Refresh the conversation.');
+    }
+    const entries = readSessionBranch(dataDir, result.sessionId).filter(row => row.type === 'message' && row.message);
+    // A later edit or rewind wins over an old receipt. Do not re-open the
+    // worker (it may be running a different chat) or rerun the assignment.
+    const sameTip = entries.at(-1)?.id === result.lastEntryId;
+    const state = {
+      sessionId: result.sessionId, messages: entries.map(row => row.message), messageEntryIds: entries.map(row => row.id),
+      context: sameTip ? result.context : undefined, compaction: sameTip ? result.compaction : undefined,
+    };
+    return { taskId: result.taskId, chat: original, state, messages: visibleMessages(state), context: state.context, compaction: state.compaction };
   }
   async function stopTask(id){
     const t=tasks.control(id,'stop');
@@ -2064,7 +1987,7 @@ function createRamoWeb(options = {}) {
       return json(res, 400, { error: 'Use WebSocket connection' });
     }
     if (req.method === 'GET' && url.pathname === '/api/system') return json(res, 200, { platform: os.platform(), release: os.release(), arch: os.arch(), totalMemory: os.totalmem(), freeMemory: os.freemem(), cpu: os.cpus()[0]?.model || '', uptimeSeconds: os.uptime(), tailscale: tailscaleAddress() });
-    if (req.method === 'GET' && url.pathname === '/api/gpu') return json(res, 200, await cachedGpu());
+    if (req.method === 'GET' && url.pathname === '/api/gpu') return json(res, 200, { ...await cachedGpu(), observedAt: Date.now() });
     if (req.method === 'GET' && url.pathname === '/api/discord') {
       await discordFeature.refresh();
       return json(res, 200, discordFeatureStatus());
@@ -2230,14 +2153,7 @@ function createRamoWeb(options = {}) {
     }
     if (req.method === 'POST' && url.pathname === '/api/chat/new') {
       const body = await readJson(req, 65536);
-      // Default grace period (never 0): a fresh empty chat just opened on
-      // the desktop window must not be purged from under it.
-        try {
-        const purgeNow = Date.now();
-        for (const entry of readRegistry(dataDir)) {
-          if (!entry.deleted && !entry.sessionId && !tasks.list().some(t=>t.chatId===entry.id&&['queued','running','preparing','interrupted'].includes(t.status)) && entry.id !== 'main' && purgeNow - Number(entry.updated || entry.created || 0) >= 5 * 60_000) tombstoneEntry(dataDir, entry.id, null);
-        }
-      } catch {}
+      purgeIdleEmpties();
       const chats = await getChatList();
       const previous = getActiveChat(chats);
       refreshCatalogue();
@@ -2302,7 +2218,7 @@ function createRamoWeb(options = {}) {
       const change = async () => {
         const chat = target(await getChatList(), body);
         if (!chat.sessionId) throw Error('This chat has no saved messages.');
-        const candidate = projectSessions(dataDir).find(row => row.sessionId === chat.sessionId)?.messages.find(row => row.entryId === body.entryId);
+        const candidate = projectSession(dataDir, chat.sessionId)?.messages.find(row => row.entryId === body.entryId);
         const visible = candidate?.role === 'user' ? attachmentFromText(candidate.text).text
           : candidate?.parts?.filter(part => part.type === 'text').map(part => part.text).join('\n');
         if (!candidate || visible !== body.expectedText) throw Error('This message changed. Refresh the conversation.');
@@ -2327,8 +2243,13 @@ function createRamoWeb(options = {}) {
       assertIdle();
       const remaining = chats.filter((item) => item.id !== body.id);
       const wasActive = activeSessionId ? activeSessionId === target.sessionId : getActiveChat(chats).id === target.id;
-      if (target.sessionId&&!deleteSessionFile(dataDir, target.sessionId)) return json(res, 404, { error: 'Conversation session file not found.' });
-      try { tombstoneEntry(dataDir, target.id, target.sessionId); } catch {}
+      const file = target.sessionId && findSessionFile(dataDir, target.sessionId);
+      if (target.sessionId && !file) return json(res, 404, { error: 'Conversation session file not found.' });
+      // Do not remove a transcript if the shared index is unavailable or locked.
+      tombstoneEntry(dataDir, target.id, target.sessionId);
+      if (file) {
+        try { fs.unlinkSync(file); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
       if(options.token){
         const list=await getChatList(),chat=list.find(c=>c.id===body.selectedId)||list[0];
         return json(res,200,{activeId:chat.id,chats:list,chat,messages:projectedMessages(chat),live:livePayloadFor(chat)});

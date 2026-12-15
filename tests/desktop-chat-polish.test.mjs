@@ -149,6 +149,34 @@ test('production desktop chat keeps controls in the work area and distinguishes 
         await page.getByText('Which model are you?', { exact: true }).waitFor();
         await page.getByRole('button', { name: /New chat/i }).click();
         assert.equal(await textAttachment.count(), 0, 'a deleted virtual draft stays removed');
+        const hud = page.locator('#ramo-core-layer');
+        await hud.locator('.oc-core-gpu-vram-arc').waitFor();
+        assert.match(await hud.innerText(), /6\.0 \/ 8\.0 GB/);
+        assert.match(await hud.innerText(), /All apps/);
+        assert.equal(await hud.locator('.oc-core-gpu-vram-arc path').count(), 2);
+        assert.match(await hud.locator('.oc-core-gpu-load').innerText(), /^0%/);
+        assert.equal(await page.locator('#ramo-inline-core').count(), 0);
+        await page.evaluate(() => { window.testCore.gpu.memoryUsed = null; });
+        await page.clock.runFor(4100);
+        assert.equal(await hud.locator('.oc-core-gpu-vram-arc').count(), 0);
+        assert.match(await hud.locator('.oc-core-gpu-vram').innerText(), /^—/);
+        await page.evaluate(() => {
+          window.testCore.gpu.checkedAt = Date.now() - 60000;
+          window.testCore.task = { title: 'Remote test', model: 'api:example', status: 'running' };
+          window.testCore.models.push({ id: 'api:example', label: 'Example', ready: true, kind: 'api' });
+        });
+        await page.clock.runFor(4100);
+        await hud.getByText('GPU sample expired', { exact: false }).waitFor();
+        assert.match(await hud.locator('.ramo-classic-model').innerText(), /Task model Example · Cloud/);
+        assert.equal(await hud.locator('.oc-core-gpu-meter').count(), 0);
+        const refreshed = await page.evaluate(() => {
+          const checkedAt = Date.now();
+          Object.assign(window.testCore.gpu, { checkedAt, memoryUsed: 6144 });
+          window.testCore.task = null;
+          return checkedAt;
+        });
+        await page.clock.runFor(4100);
+
         await page.locator('[data-chat-id=main]').click();
         await page.getByText('Which model are you?', { exact: true }).waitFor();
 
@@ -162,7 +190,7 @@ test('production desktop chat keeps controls in the work area and distinguishes 
         await page.clock.runFor(4500);
         await page.getByText('0.1 / 8.0 GB').waitFor();
         assert.equal(await core.textContent(), 'Ready');
-        assert.equal(await page.locator('.ramo-core-sample time').getAttribute('datetime'), new Date(now + 4000).toISOString());
+        assert.equal(await page.locator('.ramo-core-sample time').getAttribute('datetime'), new Date(refreshed + 4000).toISOString());
         await page.evaluate(() => { window.testCore.task = { title: 'A test question', model: 'ollama:qwen3.5:9b', status: 'running' }; });
         await page.clock.runFor(4100);
         await page.getByRole('button', { name: 'Core · Working · Qwen3.5 9B' }).waitFor();
@@ -193,6 +221,30 @@ test('production desktop chat keeps controls in the work area and distinguishes 
           assert.ok(contrast(palette.bubble, palette.page) >= 1.5, theme + ' bubble fill distinction');
           assert.ok(contrast(palette.border, palette.page) >= 3, theme + ' bubble outline');
         }
+      }
+      if (width <= 900) await page.getByRole('button', { name: 'Toggle navigation' }).click();
+      await page.getByRole('button', { name: /New chat/i }).click();
+      await page.evaluate(() => { window.testCore.gpu.checkedAt = Date.now(); });
+      await page.clock.runFor(4300);
+      const homeCore = page.getByRole('region', { name: 'Ramo Core' });
+      await homeCore.waitFor();
+      const boundary = await composer.boundingBox();
+      const surrounds = page.locator('.oc-core-gpu-readouts');
+      if (width >= 1100) {
+        await surrounds.waitFor();
+        for (const item of ['.oc-core-gpu-model', '.oc-core-gpu-load', '.oc-core-gpu-vram', '.oc-core-gpu-temperature', '.ramo-classic-model']) {
+          const box = await homeCore.locator(item).boundingBox();
+          checkInViewport(box, boundary.y);
+          assert.ok(box.x >= 216 && box.x + box.width <= width, item + ' fits the workspace');
+        }
+      } else {
+        assert.equal(await surrounds.count(), 0);
+        await page.locator('#oc-mobile-backdrop').waitFor({state:'hidden'});
+        const vram = homeCore.getByText('Device VRAM used');
+        await vram.waitFor();
+        const bounds = await vram.boundingBox();
+        assert.ok(bounds.y >= (await page.locator('.ramo-chat-scroll').boundingBox()).y, 'VRAM is not scrolled out of the short window');
+        checkInViewport(bounds, boundary.y);
       }
       await page.close();
     }

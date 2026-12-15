@@ -25,7 +25,10 @@ function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindo
     buf+=chunk;const lines=buf.split('\n');buf=lines.pop();
     for(const line of lines)if(line.startsWith('data: ')){
      const event=JSON.parse(line.slice(6));
-     if(event.type==='chats_changed')send('chats:changed',snapshot());
+     if(event.type==='chats_changed'){
+      // Keep the last visible list while the shared file is unavailable.
+      try{send('chats:changed',snapshot())}catch(error){console.warn('[Ramo] Chat refresh skipped:',error.message)}
+     }
      if(event.type==='memory_changed')send('memory:changed',{at:Date.now()});
      if((event.source==='desktop'&&(!event.chatId||requests.has(event.chatId)))||event.type==='worker_exit')send('work:event',event);
     }

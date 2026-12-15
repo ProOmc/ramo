@@ -34,6 +34,8 @@ export interface ShellValue {
   /** A brand-new conversation page is a draft, not a chat: no record or
    * sidebar row exists until the first message is sent from it. */
   draftChat: boolean;
+  draftModel?: string;
+  setDraftModel: (id: string | undefined) => void;
   chatNavigation: { readonly current: number };
   startDraftChat: () => void;
   endDraftChat: () => void;
@@ -59,6 +61,9 @@ export function ShellProvider({ children }: { children: ReactNode }) {
   const [browserChatId, setBrowserChatId] = useState<string | null>(null);
   const [busy, setBusy] = useState(isBusy());
   const [draftChat, setDraftChat] = useState(false);
+  const [draftModel, setDraftModel] = useState<string | undefined>(() => {
+    try { return localStorage.getItem('ramo-draft-model') || undefined; } catch { return undefined; }
+  });
   // Invalidate in-flight preparation on the click itself, before React redraws.
   const chatNavigation = useRef(0);
   const startDraftChat = useCallback(() => { chatNavigation.current++; setDraftChat(true); }, []);
@@ -210,6 +215,8 @@ export function ShellProvider({ children }: { children: ReactNode }) {
     busy,
     activeChatId: chat?.id ?? 'main',
     draftChat,
+    draftModel,
+    setDraftModel,
     chatNavigation,
     startDraftChat,
     endDraftChat,

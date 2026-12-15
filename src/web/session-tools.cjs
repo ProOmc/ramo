@@ -2,18 +2,10 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { readSessionBranch: readSessionEntries } = require('../runtime/shared-chats.cjs');
 
 function clean(value, limit = 26000) {
   return String(value ?? '').replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').trim().slice(0, limit);
-}
-
-/** Read a session JSONL file and return the parsed entries. */
-function readSessionEntries(dataDir, sessionId) {
-  const file = path.join(dataDir, 'sessions', `${sessionId}.jsonl`);
-  if (!fs.existsSync(file)) return [];
-  const raw = fs.readFileSync(file, 'utf-8');
-  const lines = raw.split(/\r?\n/).filter(l => l.trim());
-  return lines.map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 }
 
 /** Extract visible messages (user/assistant pairs) from session entries. */

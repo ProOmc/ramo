@@ -23,7 +23,7 @@ state through `useShell()`.
 
 [`src/ui/conversation/Home.tsx`](../src/ui/conversation/Home.tsx) maps each
 stored message to a [`Turn`](../src/ui/conversation/Turn.tsx), in message order.
-An idle chat shows “What are we working on?” and a short usage hint.
+An empty desktop chat shows Core. On a small screen, close Core to see recent chats.
 
 Each turn has separate `YOU` and `RAMO` articles:
 
@@ -96,15 +96,26 @@ merely on `liveThinking` receiving deltas.
 
 ## Status and notifications
 
-The visual core in [`src/ui/layout/Core.tsx`](../src/ui/layout/Core.tsx) is a
-welcome/activity element only on an unoccupied Home page; it is hidden off Home
-or once a message exists. It remains mounted so its animation state persists.
-It polls legacy state every 400 ms through
-[`computeCoreState()`](../src/ui/lib/core.tsx), which maps activity to the
-captions **Ready**, **Thinking**, **Searching**, **Responding**, **Recalling**,
-**Listening**, or **Attention needed**. A second line shows the configured model
-name and effort. The ASTER motion maps phases to idle, thinking, generating, or
-tool behavior, with model- and mood-dependent color and motion.
+[Core](../src/ui/layout/Core.tsx) shows a segmented orb on a new desktop chat.
+The GPU name and sample time sit above it, load on the left, a VRAM sweep
+on the right and temperature below. Short or narrow windows use a scrollable
+readout. In an existing chat, use the Core button for details.
+
+The [gateway monitor](../src/web/gpu-telemetry.cjs) shares one hardware sample
+across clients for five seconds. The Core asks for status every four seconds
+while visible. Expired samples (15 seconds), missing measurements and invalid
+values do not draw a VRAM gauge. A measured zero is different from no reading.
+The numbers are for all apps on one device. **Ready** means a model can be
+selected, not that the GPU holds that model. A cloud task still shows the
+PC’s hardware, not the provider’s.
+
+On Windows, Ramo prefers dedicated capacity over transient load and uses
+NVIDIA driver readings or Windows GPU counters. Windows adapter identifiers
+connect the memory and engine counters to the same physical device. Shared
+system RAM does not count as VRAM. When a local Ollama task is running and
+a single NVIDIA GPU reports the Ollama compute process, that device takes
+precedence. Split or ambiguous workloads fall back to the main PC GPU.
+Missing sensors, PowerShell restrictions or drivers can leave readings blank.
 
 Transient notifications are coordinated by `showToast()` in `hooks.tsx` and
 rendered by `ToastHost` in [`App.tsx`](../src/ui/layout/App.tsx) as a polite

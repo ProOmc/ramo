@@ -52,10 +52,6 @@ let pocketVoice = null;
 
 let localSpeech = null;
 
-// Keeps the Nemotron speech model loaded after startup (and restarts it if the
-// worker ever exits), so dictation and the pet never pay a model load.
-let sttWarmTimer = null;
-
 let systemAwareness = null;
 let apiProviders = null;
 const apiProviderRequests = new Map();
@@ -948,7 +944,7 @@ ipcMain.handle('ramo:stt:status',event=>{
 
 });
 
-app.on('before-quit',()=>{ try { petStopTrigger(); } catch (_) {} try { destroyPetWindow(); } catch (_) {} if(sttWarmTimer){clearInterval(sttWarmTimer);sttWarmTimer=null;}if(manager)manager.terminateAll();pocketVoice?.stop();localSpeech?.shutdown(); });
+app.on('before-quit',()=>{ try { petStopTrigger(); } catch (_) {} try { destroyPetWindow(); } catch (_) {} if(manager)manager.terminateAll();pocketVoice?.stop();localSpeech?.shutdown(); });
 
 
 
@@ -1564,12 +1560,8 @@ app.on('window-all-closed', () => {
     return { profile: { ...p, port: 8080 }, status };
   }
 
-  // ---- Keep-hot residency (pet mode on → TTS/STT/bonsai stay loaded) ---------
-  // While pet mode is active the fork router keeps the pet's 4B resident
-  // (sleep-idle -1: it never idles out), the Nemotron STT worker stays
-  // alive with its model hot, and the Pocket TTS server is kept up. The old
-  // Ollama bonsai-2:4b pin is gone; nothing here loads an Ollama model any
-  // more. STT stays warm for ordinary dictation too when pet mode is off.
+  // Keep pet playback and its router available. Microphone setup is
+  // independent of playback and is requested only by an explicit capture.
   let petHotModel = null;
   let petWarmTimer = null;
 
@@ -1584,7 +1576,6 @@ app.on('window-all-closed', () => {
     if (petWarmTimer) return;
     const warm = async () => {
       try { await petWarmModel(); } catch (e) { console.warn('[Pet] model warm:', e.message); }
-      try { await localSpeech.hot(); } catch (e) { console.warn('[Pet] STT hot:', e.message); }
       try { if (pocketVoice.config.enabled) { await pocketVoice.ensure(); await pocketVoice.warm(); } } catch (e) { console.warn('[Pet] TTS hot:', e.message); }
     };
     warm();
@@ -1593,8 +1584,6 @@ app.on('window-all-closed', () => {
 
   function petStopKeepHot(unloadModel = true) {
     if (petWarmTimer) { clearInterval(petWarmTimer); petWarmTimer = null; }
-    // STT deliberately stays loaded: the user asked for it to be warm from
-    // startup, not only while the pet is on. It is stopped on app quit.
     if (unloadModel && petHotModel) {
       // Pet mode off. The fork preset never idles out (sleep-idle-seconds -1),
       // and the pet's model is deliberately not evicted here: keeping it
@@ -2278,13 +2267,7 @@ app.on('window-all-closed', () => {
       try { petWindow.showInactive(); } catch (_) {}
       petSetOpacity(PET_ACTIVE_OPACITY);
       petPush('listening');
-      // The warm worker owns the microphone. Waiting for it (instead of
-      // starting a second worker) keeps a single process on the capture
-      // device, so a game can still open the microphone when the pet is idle.
-      const hotT0 = Date.now();
-      try { await localSpeech.hot(); } catch (e) { petTiming('hot-failed ' + e.message); }
-      petTiming('hot=' + (Date.now() - hotT0) + 'ms');
-      // The trigger was already released while the worker was warming up.
+      // recognize() owns warm-up and capture, including a release during setup.
       if (petReleaseRequested) { petPush('idle'); petRest(); return; }
       // Hold to talk: the release stops the worker and flushes whatever
       // Nemotron captured so far.
@@ -2494,20 +2477,8 @@ app.on('window-all-closed', () => {
       else pocketVoice.save();
     }
   } catch (_) {}
-  setTimeout(() => {
-    const warm = async () => {
-      try { await localSpeech.hot(); }
-      catch (e) { console.warn('[STT] Nemotron warm:', e && e.message); }
-    };
-    warm();
-    // The model stays loaded between turns. This only re-warms if the worker
-    // exited; an already-warm worker answers immediately.
-    if (!sttWarmTimer) sttWarmTimer = setInterval(() => {
-      if (!localSpeech || localSpeech.busy) return;
-      localSpeech.hot().catch(() => {});
-    }, 60000);
-  }, 3000);
-
+  // Never install or warm dictation on launch, even if a previous install
+  // is present. First mic use initializes it; the worker can then be reused.
   petWorkApi = require('./work/main.cjs').installWork({app,ipcMain,dialog,shell,manager,apiProviders,isProjectSender,getWindow:()=>projectWindow});
   // Pet mode channels (main is the authority; pet window is display-only).
   ipcMain.handle('ramo:pet:show', (event) => { if (!isProjectSender(event)) return false; petActive = true; petActivate(true, true); petPush('idle'); petStartKeepHot(); petStartTrigger(); petHint(); petNotify(); startPetIdleFlash(); return true; });

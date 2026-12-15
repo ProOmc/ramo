@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useGpuReading } from '../../ui/lib/gpu-reading';
+import type { CoreStatus } from '../../ui/agent-client';
 import { useRamoDialog } from '../../ui/dialogs/RamoDialog';
 import { renderMarkdown } from '../../ui/lib/markdown';
 
@@ -111,12 +113,23 @@ export function TextWorkspace() {
 
 export function SystemSettings() {
   const [system, setSystem] = useState<any>(null);
-  const [gpu,setGpu]=useState<{available:boolean;name?:string;utilization?:number;memoryUsed?:number;memoryTotal?:number;temperature?:number}|null>(null);
+  const [sample, setSample] = useState<(CoreStatus['gpu'] & { observedAt?: number })>();
+  const { gpu, stale } = useGpuReading(sample, sample?.observedAt);
   const [unloading, setUnloading] = useState(false);
   const [unloadNote, setUnloadNote] = useState('');
   useEffect(() => {
     void requestJson('/api/system').then(setSystem).catch(() => setSystem(null));
-    void requestJson('/api/gpu').then(setGpu).catch(() => setGpu(null));
+    let mounted = true;
+    let timer: number;
+    const poll = async () => {
+      if (!document.hidden) {
+        const result = await requestJson('/api/gpu').catch(() => ({available:false}));
+        if (mounted) setSample(result);
+      }
+      if (mounted) timer = window.setTimeout(poll, 5000);
+    };
+    void poll();
+    return () => { mounted = false; window.clearTimeout(timer); };
   }, []);
   const unloadAll = async () => {
     setUnloading(true); setUnloadNote('');
@@ -129,6 +142,7 @@ export function SystemSettings() {
   };
   return <section><div className="web-settings-kicker">SYSTEM</div><h2>PC status</h2>{system ? <p>{system.platform} {system.release} · {system.arch}<br />{system.cpu}<br />{(system.freeMemory / 1073741824).toFixed(1)} GB free of {(system.totalMemory / 1073741824).toFixed(1)} GB RAM<br />Tailscale {system.tailscale}</p> : <p>Reading local PC status…</p>}
     <h3>Graphics card</h3>
+    {!gpu && <p>{sample?.name && <>{sample.name}<br /></>}{stale ? 'GPU sample expired' : sample ? 'GPU readings unavailable' : 'Checking GPU…'}</p>}
     {gpu?.available && <p>{gpu.name}<br />{gpu.utilization != null ? gpu.utilization + '% in use' : 'GPU load unavailable'} · {gpu.memoryUsed != null && gpu.memoryTotal != null ? (gpu.memoryUsed / 1024).toFixed(1) + ' of ' + (gpu.memoryTotal / 1024).toFixed(1) + ' GB VRAM (all apps)' : 'VRAM unavailable'} · {gpu.temperature != null ? gpu.temperature + ' °C' : 'Temperature unavailable'}</p>}
     <p>Unload models to free graphics memory.</p>
     <div className="web-inline-actions"><button disabled={unloading} onClick={() => void unloadAll()}>{unloading ? 'Unloading…' : 'Unload all models'}</button></div>

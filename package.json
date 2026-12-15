@@ -7,7 +7,7 @@
     "build": "node tools/build.mjs",
     "check": "tsc --noEmit",
     "test": "node --test tests/*.test.mjs tests/inherited/*.test.cjs",
-    "package": "npm run check && npm run build && node tools/stage.cjs && node tools/verify.cjs",
+    "package": "npm run check && node tools/clean-public-app.cjs && npm run build && node tools/stage.cjs && node tools/verify.cjs",
     "bootstrap": "node tools/bootstrap.cjs"
   },
   "devDependencies": {

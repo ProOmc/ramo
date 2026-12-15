@@ -49,3 +49,23 @@ test('a local first reply sends a fixed prompt and requires answer text', async 
     fetchImpl: async () => { throw new Error('should not reach fetch'); },
   }), /valid Ollama port/);
 });
+
+test('first-run retries only an explicit unsupported-thinking rejection and only once', async () => {
+  const payloads = [];
+  await testLocalModel(11434, 'local-only:local', { fetchImpl: async (_, request) => {
+    const body = JSON.parse(request.body); payloads.push(body);
+    return Object.hasOwn(body, 'think')
+      ? Response.json({error:'"local-only" does not support thinking'}, {status:400})
+      : Response.json({message:{content:'Hello'}});
+  }});
+  const {think, ...plain} = payloads[0];
+  assert.equal(think, false);
+  assert.deepEqual(payloads, [{...plain, think:false}, plain]);
+  for (const [status, message, expected] of [[400,'does not support thinking',2],[400,'model missing',1],[500,'does not support thinking',1]]) {
+    let calls = 0;
+    await assert.rejects(() => testLocalModel(11434,'fixture',{fetchImpl:async()=>{
+      calls++; return Response.json({error:message},{status});
+    }}), /could not answer/);
+    assert.equal(calls, expected);
+  }
+});
