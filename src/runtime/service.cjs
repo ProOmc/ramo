@@ -1,6 +1,7 @@
 'use strict';
 const {EventEmitter}=require('events');
-const {fork,spawn}=require('child_process');
+const {fork}=require('child_process');
+const {childExited,waitForChildExit,bounded}=require('./owned-child.cjs');
 const http=require('http');const fs=require('fs');const path=require('path');const crypto=require('crypto');
 const {Progress}=require('./progress.cjs');
 const METHODS=new Set(['open','state','sessions','prompt','abort','fork','compact','export','import','resources','reload','rename','uiResponse','terminalStart','terminalStop','terminalInput','terminalResize','settings','installPackage','removePackage','tree','navigateTree','deleteTurn','reviseMessage','changes','undo_status','undo','palette','background_jobs','word_notes']);
@@ -59,7 +60,7 @@ class WorkService extends EventEmitter {
  async start(){
   if(this.closed)throw Error('The session service is closed');if(this.starting)return this.starting;if(this.child)return;
   this.starting=(async()=>{
-   await this.gateway();fs.mkdirSync(this.dataDir,{recursive:true});
+   await this.gateway();if(this.closed)throw Error('The session service is closed');fs.mkdirSync(this.dataDir,{recursive:true});
    const nodePath=path.join(this.appDir,'work/node/node.exe');
    const env={...process.env,PI_CODING_AGENT_DIR:path.join(this.dataDir,'agent'),PI_PACKAGE_DIR:path.join(this.appDir,'work/runtime'),PATH:path.dirname(nodePath)+path.delimiter+(process.env.PATH||'')};delete env.ELECTRON_RUN_AS_NODE;delete env.NODE_OPTIONS;
    const child=fork(path.join(this.appDir,'work/worker.mjs'),[],{execPath:nodePath,env,windowsHide:true,stdio:['ignore','pipe','pipe','ipc'],serialization:'json'});this.child=child;
@@ -91,8 +92,14 @@ class WorkService extends EventEmitter {
  async stopWorker(){
   const child=this.child;if(!child)return;
   for(const c of this.controllers)c.abort();
-  try{await Promise.race([this.send('shutdown',{}),new Promise(resolve=>setTimeout(resolve,1500))]);}catch{}
-  if(child.exitCode===null){await new Promise(resolve=>{const timeout=setTimeout(resolve,3000);child.once('exit',()=>{clearTimeout(timeout);resolve();});if(process.platform==='win32'){const killer=spawn('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});killer.on('error',()=>{child.kill();});}else child.kill('SIGTERM');});}
+  try{await bounded(this.send('shutdown',{}),1500);}catch{}
+  if(await waitForChildExit(child,1000))return;
+  if(child.connected){try{child.disconnect();}catch{}}
+  if(await waitForChildExit(child,750))return;
+  // We retain the worker's direct handle. Don't kill other Node processes
+  // or unrelated programs launched from a user session.
+  if(!childExited(child)){try{child.kill('SIGKILL');}catch{}}
+  await waitForChildExit(child,1500);
  }
  async close(){this.closed=true;await this.stopWorker();if(this.server){const server=this.server;this.server=null;server.closeAllConnections?.();await new Promise(resolve=>server.close(resolve));}}
 }

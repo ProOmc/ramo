@@ -30,6 +30,6 @@ test('web: activity groups keep tool arguments out of the default view', () => {
 test('desktop: activity and thinking start closed for each reply', () => {
   const source=read('ui/conversation/ActivityTimeline.tsx');
   assert.ok(source.includes('const [expanded, setExpanded] = useState(false)'));
-  assert.ok(source.includes('open={openReasoning[group.call.id] ?? false}'));
+  assert.ok(source.includes('open={openReasoning[group.index] ?? false}'));
   assert.ok(!source.includes('rememberDetailDefault'));
 });

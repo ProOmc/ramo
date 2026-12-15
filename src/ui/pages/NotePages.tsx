@@ -7,9 +7,10 @@ import { AsterSvg, ASTER_IDLE_VARS } from '../lib/core';
 import { MemoryIsland } from '../memory/MemoryIsland';
 import { useContextUsage } from '../lib/context';
 import { SetupScreen } from '../setup/SetupScreen';
-import { availableModelChoices } from '../lib/models';
+import { availableModelChoices, matchesModelChoice, refreshApiRegistry } from '../lib/models';
 import { ConnectionsSettings } from './ConnectionsSettings';
 import { hasChatContent } from '../lib/conversations';
+import { readableError } from '../lib/local-errors';
 
 function Shell({ title, subtitle, children }: { title: string; subtitle?: string; children: ReactNode }) {
   return (
@@ -135,6 +136,29 @@ export function ResearchPage() {
   );
 }
 
+function AboutDataFolder() {
+  const [folder, setFolder] = useState('');
+  const [note, setNote] = useState('');
+  const computer = window.ramoDesktop?.computer;
+  useEffect(() => {
+    let alive = true;
+    if (computer?.dataFolder) void computer.dataFolder().then((path: string) => {
+      if (alive) setFolder(path);
+    }).catch((error: unknown) => { if (alive) setNote(readableError(error)); });
+    return () => { alive = false; };
+  }, [computer]);
+  return <section aria-label="Ramo data folder">
+    <h2 className="oc-page-h2">Your data</h2>
+    <p className="oc-page-note">Chats, settings, and memory live in Ramo’s data folder on this computer. Removing the downloaded app folder does not remove this data. Export important chats before deleting the data folder.</p>
+    {folder && <p className="oc-page-note"><code>{folder}</code></p>}
+    {computer?.openDataFolder && <button type="button" className="oc-shell-button" onClick={() => {
+      setNote('');
+      void computer.openDataFolder().catch((error: unknown) => setNote(readableError(error)));
+    }}>Open data folder</button>}
+    {note && <p className="oc-page-note" role="status">{note}</p>}
+  </section>;
+}
+
 export function SystemPage() {
   const { confirmAction } = useRamoDialog();
   const { showToast, busy, messages, activeChatId } = useShell();
@@ -145,17 +169,24 @@ export function SystemPage() {
     document.documentElement.dataset.ramoTheme = next;
     try { localStorage.setItem('ramo-theme-v1', next); } catch { /* ignored */ }
   };
-  const [ollama, setOllama] = useState('idle');
-  const checkOllama = async () => {
-    setOllama('checking…');
+  const [ollama, setOllama] = useState('');
+  const [modelChoices, setModelChoices] = useState(availableModelChoices);
+  const [assistantModel, setAssistantModel] = useState(() => String(window.RamoState?.get?.('Assistant Model') ?? ''));
+  const [checkingModels, setCheckingModels] = useState(false);
+  const checkOllama = useCallback(async () => {
+    setCheckingModels(true);setOllama('Checking models…');
     try {
-      const rows = await window.ramoDesktop.ollamaModels();
-      setOllama(Array.isArray(rows) ? `${rows.length} model(s) installed` : 'no answer');
-    } catch (error) {
-      setOllama('unreachable');
-      showToast('Ollama check failed: ' + String(error));
-    }
-  };
+      const setup=await window.ramoDesktop.setup.get() as {ollamaPort?:number};
+      const [result]=await Promise.all([window.ramoDesktop.ollamaModels(setup.ollamaPort),refreshApiRegistry(true)]);
+      const inventory=result as {online?:boolean;port?:number;models?:unknown[]};
+      setModelChoices(availableModelChoices());
+      setOllama(inventory.online
+        ? `${inventory.models?.length || 0} models installed in Ollama (port ${inventory.port}).`
+        : 'Ollama isn’t responding. Open Ollama and check again, or use a configured cloud model.');
+    } catch {
+      setOllama('Could not check your models. Try again or open Setup.');
+    } finally { setCheckingModels(false); }
+  }, []);
   const unloadAllModels = async () => {
     try {
       const result = await window.ramoDesktop.vram?.unloadAll() as { cleared?: { id: string }[] } | undefined;
@@ -166,13 +197,15 @@ export function SystemPage() {
   const modelSet = (key: string) => (event: { target: { value?: string } }) => {
     try {
       (window.RamoState as unknown as { set?: (k: string, v: string) => void } | undefined)?.set?.(key, String(event.target.value));
+      if (key === 'Assistant Model') setAssistantModel(String(event.target.value));
       showToast('Saved.');
     } catch (error) { showToast(String(error)); }
   };
-  const toolAccessValue = String((window.RamoState as unknown as { get?: (k: string) => string } | undefined)?.get?.('Tool Access') ?? 'ask') || 'ask';
+  const [toolAccessValue, setToolAccessValue] = useState(() => String(window.RamoState?.get?.('Tool Access') || 'ask'));
   const setToolAccess = (value: string) => {
     try {
       (window.RamoState as unknown as { set?: (k: string, v: string) => void } | undefined)?.set?.('Tool Access', value);
+      setToolAccessValue(value);
       showToast('Saved.');
     } catch (error) { showToast(String(error)); }
   };
@@ -247,6 +280,7 @@ export function SystemPage() {
       return saved && valid.includes(saved) ? saved : 'general';
     } catch { return 'general'; }
   });
+  useEffect(() => { if (section==='models') void checkOllama(); }, [section,checkOllama]);
   const harnessContext = (() => {
     try {
       const value = Number((api as unknown as { harness?: { settings?: () => { context?: number } } } | undefined)?.harness?.settings?.()?.context);
@@ -295,26 +329,6 @@ export function SystemPage() {
         await ensureChatSession(chat);
       } catch (error) { showToast(error instanceof Error ? error.message : String(error)); }
     })();
-  };
-  // Discord bot (desktop↔web parity): the bot lives in the gateway process;
-  // the main process probes it and spawns the gateway when it is off.
-  const [discordStatus, setDiscordStatus] = useState<{ gateway?: boolean; configured?: boolean; running?: boolean; connected?: boolean; problem?: string | null } | null>(null);
-  const [discordBusy, setDiscordBusy] = useState(false);
-  const [discordNote, setDiscordNote] = useState('');
-  const discordBridge = () => (window as unknown as { ramoDesktop?: { discord?: { status?: () => Promise<unknown>; start?: () => Promise<unknown>; stop?: () => Promise<unknown> } } }).ramoDesktop?.discord;
-  const loadDiscord = useCallback(async () => {
-    try { setDiscordStatus(await discordBridge()?.status?.() as never); }
-    catch { setDiscordStatus({ gateway: false, problem: 'unreachable' }); }
-  }, []);
-  useEffect(() => { if (section === 'discord') void loadDiscord(); }, [section, loadDiscord]);
-  const toggleDiscord = async (start: boolean) => {
-    setDiscordBusy(true); setDiscordNote('');
-    try {
-      const result = await (start ? discordBridge()?.start?.() : discordBridge()?.stop?.()) as { problem?: string | null } | undefined;
-      setDiscordStatus(result as never);
-      setDiscordNote(result?.problem ? `Discord: ${String(result.problem).replace(/-/g, ' ')}.` : (start ? 'Discord bot started.' : 'Discord bot stopped.'));
-    } catch (error) { setDiscordNote(error instanceof Error ? error.message : String(error)); await loadDiscord(); }
-    finally { setDiscordBusy(false); }
   };
   const [undoPoints, setUndoPoints] = useState<{ id: string; label: string; at: number; files: string[] }[]>([]);
   const loadUndo = useCallback(async () => {
@@ -439,29 +453,34 @@ export function SystemPage() {
           {section === 'models' ? (
             <div>
               <label className="oc-page-field">Assistant model
-                <select className="oc-chat-model-select" defaultValue={String(window.RamoState?.get?.('Assistant Model') ?? '')} onChange={modelSet('Assistant Model')} aria-label="Assistant model">
-                  {availableModelChoices().length === 0 ? <option value="">No models reported — manage model servers below</option> : availableModelChoices().map((choice) => <option key={choice.name} value={choice.name}>{choice.label} · {choice.name}</option>)}
+                <select className="oc-chat-model-select" disabled={checkingModels || !modelChoices.length} value={modelChoices.find(choice=>matchesModelChoice(choice,assistantModel))?.name || ''} onChange={modelSet('Assistant Model')} aria-label="Assistant model">
+                  {!modelChoices.some(choice=>matchesModelChoice(choice,assistantModel)) && <option value="" disabled>{assistantModel ? `Unavailable: ${assistantModel}` : 'Choose a model'}</option>}
+                  {modelChoices.map((choice) => <option key={choice.name} value={choice.name}>{choice.label === choice.name ? choice.label : choice.label + ' · ' + choice.name}</option>)}
                 </select>
               </label>
               <div className="oc-page-row">
-                <button type="button" className="oc-shell-button" onClick={() => void checkOllama()}>Check Ollama</button>
+                <button type="button" className="oc-shell-button" disabled={checkingModels} onClick={() => void checkOllama()}>{checkingModels ? 'Checking…' : 'Refresh models'}</button>
                 <span className="oc-page-note-inline" role="status">{ollama}</span>
-                <button type="button" className="oc-shell-button-quiet" onClick={() => window.ramoDesktop.openModelManager()}>Manage model servers</button>
-                <button type="button" className="oc-shell-button-quiet" onClick={() => void unloadAllModels()}>Unload all models</button>
+                <button type="button" className="oc-shell-button-quiet" onClick={() => pickSection('setup')}>Open Setup</button>
               </div>
+              <details><summary>Advanced model settings</summary><div className="oc-page-row">
+                <button type="button" className="oc-shell-button-quiet" onClick={() => window.ramoDesktop.openModelManager()}>Local Model Manager</button>
+                <button type="button" className="oc-shell-button-quiet" onClick={() => void unloadAllModels()}>Unload all models</button>
+              </div></details>
             </div>
           ) : null}
           {section === 'voice' ? (
             <div>
               <div className="oc-settings-row">
-                <span className="oc-settings-row-label">Voice</span>
+                <span className="oc-settings-row-label">Read replies aloud</span>
                 <span className="oc-settings-row-control">
                   <span className="oc-settings-row-value">{!voice ? '—' : voiceBusy ? 'Working…' : voice.enabled ? (voice.installing ? 'Installing…' : 'On') : 'Off'}</span>
-                  <button type="button" role="switch" aria-checked={!!voice?.enabled} aria-label="Toggle voice" className="oc-toggle" disabled={voiceBusy} onClick={() => setVoiceEnabled(!voice?.enabled)}>
+                  <button type="button" role="switch" aria-checked={!!voice?.enabled} aria-label="Read replies aloud" aria-describedby="ramo-voice-help" className="oc-toggle" disabled={voiceBusy || !voice} onClick={() => setVoiceEnabled(!voice?.enabled)}>
                     <span className="oc-toggle-knob" aria-hidden="true" />
                   </button>
                 </span>
               </div>
+              <p id="ramo-voice-help" className="oc-page-note">Read new chat replies aloud. The first use may download a voice for this computer. This doesn’t turn on the microphone; use the mic in chat to dictate.</p>
               {voice?.enabled ? (
                 <label className="oc-page-field">Speaker voice
                   <select value={voice.voice} aria-label="Speaker voice" onChange={(event) => setVoiceName(event.target.value)}>
@@ -477,12 +496,13 @@ export function SystemPage() {
           {section === 'tools' ? (
             <div>
               <label className="oc-page-field">Tool access
-                <select aria-label="Tool access" value={toolAccessValue} onChange={(event) => setToolAccess(event.target.value)}>
-                  <option value="ask">Ask before changes</option>
+                <select aria-label="Tool access" aria-describedby="ramo-tools-help" value={toolAccessValue} onChange={(event) => setToolAccess(event.target.value)}>
+                  <option value="ask">Ask first (recommended)</option>
                   <option value="read">Read only</option>
                   <option value="full">Full access</option>
                 </select>
               </label>
+              <p id="ramo-tools-help" className="oc-page-note">This is the default for new chats. Ask first lets Ramo read but asks before tools change files or run commands. Read only blocks those actions. Full access skips those approval prompts. Chats with their own tool setting keep it.</p>
             </div>
           ) : null}
           {section === 'session' ? (
@@ -513,7 +533,7 @@ export function SystemPage() {
                 <span className="oc-settings-row-control"><span className="oc-settings-row-value">{busy ? 'Working' : 'Idle'}</span></span>
               </div>
               <div className="oc-settings-row">
-                <span className="oc-settings-row-label">Context</span>
+                <span className="oc-settings-row-label" title="How much information this model can consider at once. Tokens are pieces of text.">Context (model’s working space)</span>
                 <span className="oc-settings-row-control"><span className="oc-settings-row-value">{contextInfo.percent}% · {contextInfo.used.toLocaleString()} / {contextInfo.ctxWindow.toLocaleString()} tokens</span></span>
               </div>
               <div className="oc-settings-row">
@@ -548,24 +568,7 @@ export function SystemPage() {
               </div>
             </div>
           ) : null}
-          {section === 'discord' ? (
-            <div>
-              <div className="oc-settings-row">
-                <span className="oc-settings-row-label">Status</span>
-                <span className="oc-settings-row-control"><span className="oc-settings-row-value">{discordStatus === null ? 'Checking…' : !discordStatus.gateway ? 'Gateway off — the bot lives in the Ramo Web gateway process; starting it below launches the gateway too.' : !discordStatus.configured ? 'No Discord token saved yet — add it in Settings → Connections.' : discordStatus.connected ? 'Connected — answers DMs/mentions; feed reports & reminders deliver here.' : discordStatus.running ? 'Running, connecting…' : 'Configured — bot is off.'}</span></span>
-              </div>
-              <div className="oc-settings-row">
-                <span className="oc-settings-row-label">Discord bot</span>
-                <span className="oc-settings-row-control">
-                  {discordStatus?.running
-                    ? <button type="button" className="oc-shell-button" disabled={discordBusy} onClick={() => void toggleDiscord(false)}>{discordBusy ? 'Working…' : 'Stop Discord bot'}</button>
-                    : <button type="button" className="oc-shell-button" disabled={discordBusy || discordStatus?.configured === false} onClick={() => void toggleDiscord(true)}>{discordBusy ? 'Working…' : 'Start Discord bot'}</button>}
-                  <button type="button" className="oc-shell-button-quiet" disabled={discordBusy} onClick={() => void loadDiscord()}>Refresh status</button>
-                </span>
-              </div>
-              {discordNote ? <p className="oc-page-note" role="status">{discordNote}</p> : null}
-            </div>
-          ) : null}
+          {section === 'discord' ? <ConnectionsSettings only="discord" /> : null}
           {section === 'connections' ? (
             <ConnectionsSettings />
           ) : null}
@@ -650,6 +653,7 @@ export function SystemPage() {
                 <div className="oc-hw-row"><span className="oc-hw-key">React</span><span className="oc-hw-val">19</span></div>
                 <div className="oc-hw-row"><span className="oc-hw-key">Engine</span><span className="oc-hw-val">Ramo-owned kernel</span></div>
               </div>
+              <AboutDataFolder />
             </div>
           ) : null}
         </section>

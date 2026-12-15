@@ -1,12 +1,14 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
-const {ensure,connect}=require('./agent-controller.cjs');
+const {connect}=require('./agent-controller.cjs');
+const {createDesktopGateway}=require('./desktop-gateway.cjs');
 const {readRegistry,projectSessions}=require('./shared-chats.cjs');
 function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindow}){
  const root=path.join(app.getPath('userData'),'work'),appDir=path.dirname(__dirname);
- let closing=false,stream,pending,previous,viewer;
+ const desktopGateway=createDesktopGateway(root,appDir);
+ let closing=false,quitReady=false,explicitQuit=false,stream,previous,viewer;
  const contexts=new Map(),requests=new Map();
- function info(){return pending||=ensure(root,appDir).finally(()=>pending=null)}
+ const info=desktopGateway.info;
  const call=async(route,body)=>connect(await info(),route,body);
  const rpc=(method,params={},context=undefined)=>call('/api/desktop',{method,params,owner:context});
  const send=(key,data)=>{const win=getWindow();if(win&&!win.isDestroyed())win.webContents.send('ramo:'+key,data)};
@@ -14,7 +16,9 @@ function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindo
  async function listen(){
   if(closing)return;
   try{
-   stream=await call('/api/events');stream.setEncoding('utf8');
+   const events=await call('/api/events');
+   if(closing){events.destroy();return;}
+   stream=events;stream.setEncoding('utf8');
    let buf='';
    stream.on('data',chunk=>{
     buf+=chunk;const lines=buf.split('\n');buf=lines.pop();
@@ -66,7 +70,7 @@ function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindo
  handle('browser:tool',(tool,args)=>rpc('browser',{tool,args}));
  handle('browser:metrics',()=>({rendererPid:null,rendererWorkingSetMb:null}));
  for(const action of ['pane-open','pane-close','pane-bounds','state','take-control','resume'])handle('browser:'+action,()=>rpc('pane',{action}));
- const models=()=>rpc('models',{api:(apiProviders?.list?.()||[]).map(p=>({id:'api:'+p.id,profileId:p.id,model:p.id,label:p.label||p.id,kind:'api',context:32768,memoryTier:'standard'}))});
+ const models=(options={})=>rpc('models',options);
  const projects=path.join(root,'projects.json');
  const list=()=>{try{const stored=JSON.parse(fs.readFileSync(projects,'utf8'));return Array.isArray(stored)?stored:stored.projects||[]}catch{return []}};
  function prepareOwner(input){
@@ -78,13 +82,14 @@ function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindo
   return {...input,cwd,trusted:true,permission:project?.permission||shared?.permission||input.permission||'full'};
  }
  async function request(method,params={}){
-  if(method==='models')return models();
+  if(method==='models')return models(params);
+  if(method==='selectModel')return rpc('selectModel',params);
   if(method==='memoryScope')return call('/api/settings',params);
   if(method==='coreStatus')return call('/api/core');
   if(method==='tasks')return call('/api/tasks');
   if(method==='taskControl')return call('/api/tasks/'+encodeURIComponent(params.id)+'/'+params.action,{});
   if(method==='health')return call('/api/health');
-  if(method==='quitAgent'){closing=true;await call('/api/service/quit',{});app.quit();return true}
+  if(method==='quitAgent'){explicitQuit=true;app.quit();return true}
   if(method==='webGateway')return call('/api/service/web',params);
   if(method==='assistantHome'){const folder=path.join(root,'assistant');fs.mkdirSync(folder,{recursive:true});return folder}
   if(method==='projects')return list();
@@ -130,7 +135,17 @@ function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindo
   return rpc(method,params,owner);
  }
  handle('work:request',request);
- app.on('before-quit',()=>{closing=true;viewer?.terminate();stream?.destroy()});
+ app.on('before-quit',event=>{
+  if(quitReady)return;
+  event?.preventDefault();
+  if(closing)return;
+  closing=true;viewer?.terminate();stream?.destroy();
+  if(!event)return; // EventEmitter teardown in non-Electron tests.
+  desktopGateway.quit({explicit:explicitQuit})
+   .then(result=>{if(result==='unconfirmed')console.warn('[Ramo shutdown] The desktop service did not confirm it stopped.');})
+   .catch(error=>console.warn('[Ramo shutdown]',error.message))
+   .finally(()=>{quitReady=true;app.quit()});
+ });
  return {models,getService:()=>({request,search:args=>rpc('search',args)})};
 }
 module.exports={install};

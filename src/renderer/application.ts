@@ -96,6 +96,26 @@ export class RamoApplication{
   return (chat.messages||[]).slice(chat.contextStartIndex||0).flatMap((m:LegacyObject)=>[{role:'user',content:String(m.user||''),images:(m.attachments||[]).flatMap((a:LegacyObject)=>a.images||[]).map((i:LegacyObject)=>({data:i.data,mimeType:i.mimeType}))},{role:'assistant',content:String(m.assistant||'')}]);
  }
  clearContext(){if(this.host.session)throw Error('Stop the active task first.');const chat=this.host.engine.store.activeChat();this.host.engine.conversation.reset();chat.contextStartIndex=chat.messages.length;chat.pi={...chat.pi,id:undefined,fingerprint:'',evidence:[]};if(!this.host.engine.store.save())throw Error('Could not save the context boundary.');this.host._restoreChatSurface();}
+ async selectChatModel(chatId:string, model:string) {
+  const store=this.host?.engine?.store,chat=store?.activeChat?.();
+  if(!chat || chat.id!==chatId)throw Error('Open the conversation before changing its model.');
+  if(this.host.session?.chatId===chatId)throw Error('Wait for this response to finish before changing its model.');
+  const unified=(this.desktop.work as LegacyObject).agent===true;
+  const saved=unified
+   ? await this.desktop.work.request('selectModel',{chatId,model,expectedRevision:chat.revision||0}) as {model:string;name:string;revision:number;updated:number}
+   : {model,name:model,revision:chat.revision||0,updated:0};
+  // The server-picked revision makes a send immediately after selection safe
+  // even if the shared-chat event has not reached the renderer yet.
+  if((chat.revision||0)>saved.revision)throw Error('The model changed on another device. Reopen this conversation.');
+  const previous={modelId:chat.modelId,revision:chat.revision,sharedUpdated:chat.sharedUpdated};
+  chat.modelId=saved.model;chat.revision=saved.revision;
+  chat.sharedUpdated=Math.max(chat.sharedUpdated||0,saved.updated);
+  if(!store.save()){
+   if(!unified)Object.assign(chat,previous);
+   throw Error(unified?'The shared model was updated, but this window could not save it locally. Reopen the conversation.':'Could not save the model choice on this PC.');
+  }
+  if(store.activeChat()?.id===chatId)this.host.setVariable('Assistant Model',saved.name);
+ }
  private tools(session:LegacyObject){
   return [...this.host._agentTools(session).map((t:LegacyObject)=>t.function),
    {name:'document_search',description:'Search the saved local document library. Returns actual passages.',parameters:{type:'object',properties:{query:{type:'string'}},required:['query']}},
@@ -158,7 +178,7 @@ export class RamoApplication{
    'Tasks (state, not proof of completion):\n'+JSON.stringify(this.host.harness.tasks()),
    'Available reusable user instructions:\n'+JSON.stringify(this.host.harness.skills())].filter(Boolean).join('\n\n');
  }
- private selectedModel(models:LegacyObject[],selected=this.host.modelName()){const model=models.find(m=>m.id===selected||m.model===selected||m.model?.replace(/:latest$/,'')===selected?.replace(/:latest$/,''));if(!model)throw Error('The selected model is not an available local profile. Choose Fast, Smart, or an installed local model.');return model.id;}
+ private selectedModel(models:LegacyObject[],selected=this.host.modelName()){const model=models.find(m=>m.id===selected||m.model===selected||m.model?.replace(/:latest$/,'')===selected?.replace(/:latest$/,''));if(!model)throw Error('The selected model is not available. Open Chat settings to choose another model.');return model.id;}
  async prompt(host:LegacyObject,text:string,options:{research?:boolean;attachment?:LegacyObject|null;model?:string}={}){
   await this.initialize(host);
   host.engine.retainer.interrupt();host.engine.consolidator.interrupt();
@@ -201,10 +221,15 @@ export class RamoApplication{
    if(!host.engine.store.save())throw Error('Could not checkpoint the Ramo session identity.');
    const result=unified?state:await this.coordinator.prompt(input);
    if(!isSessionState(result))throw Error('The Ramo runtime returned an invalid completion state.');
-   const assistant=(result.messages||[]).filter(m=>m.role==='assistant').at(-1),answer=turn.publishedReport?.content||(assistant?textOf(assistant):'');
+   const messages=result.messages||[];
+   let start=messages.length;
+   while(start>0&&messages[start-1].role!=='user')start--;
+   const assistant=messages.slice(start).filter(m=>m.role==='assistant').at(-1);
+   const answer=turn.publishedReport?.content||(assistant?textOf(assistant):'');
    const stop=assistant?.stopReason;
    turn.turn.completionStatus=turn.controller.signal.aborted||stop==='aborted'?'interrupted':stop==='error'?'failed':stop==='length'?'partial':'complete';
-   if(stop==='error')throw Error(assistant?.errorMessage||'The local model failed.');
+   if(stop==='error')throw Error(assistant?.errorMessage||'The selected model failed. Try again or switch models.');
+   if(!answer.trim())throw Error(turn.controller.signal.aborted||stop==='aborted'?'Reply stopped before the model sent any text.':'The model returned no text. Try again or switch models.');
    host._finishTurnActivity(turn,turn.turn.completionStatus);
     const viewedChatId=host.engine.store.data.activeChatId;
     if(viewedChatId!==chat.id)host.engine.store.switchChat(chat.id);
@@ -413,7 +438,7 @@ export class RamoApplication{
       row.activity={id,index:-1,at:message.timestamp||Date.now(),done:true,status:'complete',revision:1,elapsed_ms:durationMs??0,hiddenSteps:0,hiddenCalls:0,steps:toolCallBlocks.map((b:LegacyObject)=>({kind:'tool',status:'complete',message:String(b.name||'tool'),at:message.timestamp||Date.now()})),calls:[{id:hasUsage?'_'+(((usage?.output??0)+(usage?.input??0))+Date.now()):id+'_call',at:message.timestamp||Date.now(),stage:'chat',model:(message as unknown as {model?:string}).model,status:'done',elapsed_ms:durationMs??0,...(thinkingText?{thinking:thinkingText}:{thinkingOmitted:true}),metrics:hasUsage?{prompt_tokens:usage?.input??0,output_tokens:usage?.output??0,prompt_tps:usage?.promptTps,output_tps:usage?.outputTps,prompt_ms:usage?.promptMs,output_ms:usage?.outputMs,load_ms:undefined,wall_ms:durationMs??0,time_to_first_chunk_ms:usage?.timeToFirstChunkMs}:{}}]};}
     else if(row.activity&&thinkingText){const act=row.activity as {calls?:Array<Record<string,unknown>>};const call=act.calls?.find((c)=>!String(c.thinking||'').trim())||act.calls?.[0];if(call&&!String(call.thinking||'').trim())call.thinking=thinkingText;}
     }else if(message.role==='toolResult'&&row){row.toolResults??=[];const saved={name:message.toolName,result:message.content};if(!row.toolResults.some((t:LegacyObject)=>JSON.stringify(t)===JSON.stringify(saved)))row.toolResults.push(saved);}}
-  const chat=this.host.engine.store.activeChat(),prefix=chat.messages.slice(0,chat.contextStartIndex||0);chat.messages=[...prefix,...rows];for(const record of rows)for(const attachment of record.attachments||[])if(attachment.kind==='images')attachment.content='';const firstUser=(chat.messages||[]).find((m:LegacyObject)=>String(m.user||'').trim());if(firstUser&&['','Main','New chat','New conversation','Saved conversation'].includes(String(chat.title||'')))chat.title=String(firstUser.user).replace(/\s+/g,' ').trim().slice(0,72);chat.pi.fingerprint=fingerprint(chat.messages);this.host.engine.store.save();}finally{if(switched&&store.data.chats.some((cNow:LegacyObject)=>cNow.id===viewedId))store.switchChat(viewedId);}
+  const chat=this.host.engine.store.activeChat(),prefix=chat.messages.slice(0,chat.contextStartIndex||0);chat.messages=[...prefix,...rows.filter(row=> !['failed','interrupted'].includes(row.status)||String(row.assistant||'').trim()||row.files?.length||row.toolResults?.length)];for(const record of rows)for(const attachment of record.attachments||[])if(attachment.kind==='images')attachment.content='';const firstUser=(chat.messages||[]).find((m:LegacyObject)=>String(m.user||'').trim());if(firstUser&&['','Main','New chat','New conversation','Saved conversation'].includes(String(chat.title||'')))chat.title=String(firstUser.user).replace(/\s+/g,' ').trim().slice(0,72);chat.pi.fingerprint=fingerprint(chat.messages);this.host.engine.store.save();}finally{if(switched&&store.data.chats.some((cNow:LegacyObject)=>cNow.id===viewedId))store.switchChat(viewedId);}
   }
   private sharedTitle(chat:LegacyObject):string{
    const title=String(chat.title||'');
@@ -488,7 +513,8 @@ export class RamoApplication{
     }else if(message.role==='assistant'&&row){
      const text=String(message.text||'');
      if(text)row.assistant+=(row.assistant?'\n\n':'')+text;
-     row.status=message.stopReason==='error'?'failed':message.stopReason==='aborted'?'interrupted':'complete';
+     row.status=message.stopReason==='error'?'failed':message.stopReason==='aborted'?'interrupted':message.stopReason==='length'?'partial':'complete';
+     if(message.errorMessage)row.error=message.errorMessage;
      if(message.model)row.model=message.model;
      mergeFiles(row,artifactFiles(message,Number(message.at)||Date.now(),cwd));
      const thinkingText=String((message as {thinking?:unknown}).thinking||'').trim();
@@ -513,7 +539,7 @@ export class RamoApplication{
      if(!row.toolResults.some((t:LegacyObject)=>JSON.stringify(t)===JSON.stringify(saved)))row.toolResults.push(saved);
     }
    }
-   return rows;
+   return rows.filter(row=>!['failed','interrupted'].includes(row.status)||String(row.assistant||'').trim()||row.files?.length||row.toolResults?.length);
   }
   /**
    * Reconcile the renderer store with the shared registry + kernel sessions.
@@ -573,8 +599,11 @@ export class RamoApplication{
       if(entry.title&&chat.title!==entry.title&&!(['Main','New chat','New conversation','Saved conversation'].includes(entry.title)&&!['Main','New chat','New conversation','Saved conversation'].includes(String(chat.title||'')))){chat.title=entry.title;changed=true;}
       if(entry.pinned!==undefined&&!!entry.pinned!==!!chat.pinned){chat.pinned=!!entry.pinned;changed=true;}
       if(entry.archived!==undefined&&!!entry.archived!==!!chat.archived){chat.archived=!!entry.archived;changed=true;}
-      if(entry.model&&chat.modelId!==entry.model){chat.modelId=entry.model;changed=true;}
-      if(entry.memoryIsolation!==undefined&&(entry.memoryIsolation!==chat.memoryIsolation||entry.revision!==chat.revision)){chat.memoryIsolation=entry.memoryIsolation;chat.revision=entry.revision;changed=true;}
+      if((entry.revision||0)>=(chat.revision||0)){
+       if(entry.model&&chat.modelId!==entry.model){chat.modelId=entry.model;changed=true;}
+       if(entry.memoryIsolation!==undefined&&entry.memoryIsolation!==chat.memoryIsolation){chat.memoryIsolation=entry.memoryIsolation;changed=true;}
+       if((entry.revision||0)>(chat.revision||0)){chat.revision=entry.revision;changed=true;}
+      }
       if(entry.thinking&&chat.thinking!==entry.thinking){chat.thinking=entry.thinking;changed=true;}
       if(entry.updated)chat.sharedUpdated=entry.updated;
      }

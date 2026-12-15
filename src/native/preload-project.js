@@ -55,7 +55,11 @@ contextBridge.exposeInMainWorld('ramoDesktop', Object.freeze({
     revealPath:p=>ipcRenderer.invoke('ramo:system:reveal-path',p).catch(error=>{throw Error(String(error?.message??error).replace(/^Error invoking remote method '[^']*':\s*([A-Za-z]*Error:\s*)?/,''));}),
     readText:p=>ipcRenderer.invoke('ramo:system:read-text',p).catch(error=>{throw Error(String(error?.message??error).replace(/^Error invoking remote method '[^']*':\s*([A-Za-z]*Error:\s*)?/,''));}),
   }),
-  computer:Object.freeze({snapshot:()=>ipcRenderer.invoke('ramo:system:snapshot')}),
+  computer:Object.freeze({
+    snapshot:()=>ipcRenderer.invoke('ramo:system:snapshot'),
+    dataFolder:()=>ipcRenderer.invoke('ramo:system:data-folder'),
+    openDataFolder:()=>ipcRenderer.invoke('ramo:system:data-folder',true),
+  }),
   // Typed in-app browser only. No eval and no CDP access cross this bridge.
   browser:Object.freeze({
     stream:action=>ipcRenderer.invoke('ramo:browser:stream',action),
@@ -79,7 +83,16 @@ contextBridge.exposeInMainWorld('ramoDesktop', Object.freeze({
     save:input=>ipcRenderer.invoke('ramo:setup:save',input||{}),
     downloadOllama:()=>ipcRenderer.invoke('ramo:setup:ollama-download'),
     browseOllamaModels:()=>ipcRenderer.invoke('ramo:setup:ollama-library'),
-    startOllama:()=>ipcRenderer.invoke('ramo:setup:ollama-start'),
+    startOllama:port=>ipcRenderer.invoke('ramo:setup:ollama-start',port),
+    pullStarter:port=>ipcRenderer.invoke('ramo:setup:pull-starter',port),
+    cancelPull:()=>ipcRenderer.invoke('ramo:setup:cancel-pull'),
+    testLocal:(port,model)=>ipcRenderer.invoke('ramo:setup:test-local',port,model),
+    onPullProgress:callback=>{
+      if(typeof callback!=='function')return ()=>{};
+      const handler=(_event,packet)=>callback(packet);
+      ipcRenderer.on('ramo:setup:pull-progress',handler);
+      return ()=>ipcRenderer.removeListener('ramo:setup:pull-progress',handler);
+    },
   }),
   apiProviders:Object.freeze({
     list:()=>ipcRenderer.invoke('ramo:api-providers:list'),

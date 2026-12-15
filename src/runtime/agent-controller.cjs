@@ -12,25 +12,29 @@ function connect(info,route,body){
    res.on('aborted',()=>reject(Error('Ramo connection interrupted')));
    res.on('end',()=>{try{const value=JSON.parse(data||'null');if(res.statusCode>=400)throw Error(value?.error||'Agent request failed');resolve(value)}catch(e){reject(e)}});
   });
-  if(route==='/api/health')req.setTimeout(1500,()=>req.destroy(Error('Service unavailable')));
+  if(['/api/health','/api/service/quit'].includes(route))req.setTimeout(1500,()=>req.destroy(Error('Service unavailable')));
   req.on('error',reject);req.end(body===undefined?undefined:JSON.stringify(body));
  });
 }
 async function discover(root){
  let record;
- try{record=JSON.parse(fs.readFileSync(location(root),'utf8'));const h=await connect(record,'/api/health');if(h.pid!==record.pid)return null;if(h.version!==1)throw Error('Restart the old Ramo service');return record}
+ try{record=JSON.parse(fs.readFileSync(location(root),'utf8'));const h=await connect(record,'/api/health');if(h.pid!==record.pid)return null;if(h.version!==1)throw Error('Restart the old Ramo service');return {...record,owner:h.owner||null}}
  catch(e){if(e.message.startsWith('Restart'))throw e;return null}
 }
-async function ensure(root,appDir){
- const current=await discover(root);if(current)return current;
+async function ensure(root,appDir,{desktopOwner,signal,onSpawn}={}){
+ signal?.throwIfAborted();
+ const current=await discover(root);
+ signal?.throwIfAborted();
+ if(current)return current;
  fs.mkdirSync(path.dirname(location(root)),{recursive:true});
  const script=path.join(appDir,'agent/runtime/agent-service.cjs');
  if(!fs.existsSync(script))throw Error('Build Ramo before starting the service.');
  const fd=fs.openSync(path.join(root,'service/startup.log'),'a');
- const env={...process.env,RAMO_DATA_DIR:root,RAMO_APP_DIR:appDir};delete env.ELECTRON_RUN_AS_NODE;
+ const env={...process.env,RAMO_DATA_DIR:root,RAMO_APP_DIR:appDir};delete env.ELECTRON_RUN_AS_NODE;delete env.RAMO_DESKTOP_OWNER;
+ if(desktopOwner)env.RAMO_DESKTOP_OWNER=JSON.stringify(desktopOwner);
  const child=spawn(path.join(appDir,'work/node/node.exe'),[script],{env,detached:true,windowsHide:true,stdio:['ignore',fd,fd],cwd:appDir});
- fs.closeSync(fd);child.unref();let error;child.on('error',e=>error=e);
- for(let i=0;i<120;i++){if(error)throw error;await wait(150);const found=await discover(root);if(found)return found}
+ fs.closeSync(fd);child.unref();let error;child.on('error',e=>error=e);onSpawn?.(child);
+ for(let i=0;i<120;i++){signal?.throwIfAborted();if(error)throw error;await wait(150);signal?.throwIfAborted();const found=await discover(root);if(found)return found}
  throw Error('Agent failed to start. See '+path.join(root,'service/startup.log'));
 }
 function migrate(root){

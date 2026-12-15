@@ -47,12 +47,12 @@ export function CoreReadout({ reading, open, onToggle }: { reading: CoreReading;
   const vram = snapshot?.gpu.available && used != null && total && total > 0
     ? (used / 1024).toFixed(1) + '/' + (total / 1024).toFixed(1) + ' GB' : '';
   const label = snapshot ? taskLabel(task) : connectionLost ? 'Offline' : 'Core';
-  const description = [label, model, vram && vram + ' VRAM'].filter(Boolean).join(' · ');
+  const description = [label, model, vram && vram + ' GPU memory used, including other apps'].filter(Boolean).join(' · ');
   return <button type="button" className="ramo-core-readout" aria-label={'Core · ' + description}
     aria-expanded={open} aria-controls="ramo-inline-core" data-has-vram={!!vram} title={description} onClick={onToggle}>
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeWidth="1.8" strokeDasharray="6 3" fill="none" /><circle cx="12" cy="12" r="2.4" fill="currentColor" /></svg>
     <span className="ramo-core-readout-status">{label}{model && <small>{model}</small>}</span>
-    {vram && <strong>VRAM {vram}</strong>}
+    {vram && <strong>GPU memory {vram}</strong>}
   </button>;
 }
 
@@ -95,7 +95,7 @@ export function Core({ snapshot, connectionLost }: CoreReading) {
     {snapshot && <div className="ramo-core-readouts">
       <div className="ramo-core-hardware">
         <dl className="ramo-core-metrics">
-        <div><dt>VRAM used</dt><dd>{vramLabel}</dd></div>
+        <div><dt>GPU memory used</dt><dd title="Includes memory used by other apps on this GPU">{vramLabel}</dd></div>
         <div><dt>GPU load</dt><dd>{gpu?.utilization != null ? Math.round(gpu.utilization) + '%' : '—'}</dd></div>
         <div><dt>Temperature</dt><dd>{gpu?.temperature != null ? Math.round(gpu.temperature) + ' °C' : '—'}</dd></div>
         </dl>

@@ -15,14 +15,17 @@ async function start(root){
  if(await discover(root))return;
  migrate(root);
  const token=crypto.randomUUID(),{createRamoWeb,tailscaleAddress}=require('../web/server.cjs');
+ let owner=null;
+ try {
+  const claim=JSON.parse(process.env.RAMO_DESKTOP_OWNER||'null');
+  if(typeof claim?.install==='string'&&typeof claim.launchId==='string')owner=claim;
+ } catch {}
  let gateway=null,installGateway=null,closing=false,phoneError=null,installError=null;
- // Env wins; otherwise the saved phone port (Settings → Connections → Phone).
- // With no saved section this stays 8787, exactly as before.
- let savedPhonePort=8787;
- try{savedPhonePort=require('./gateway-control.cjs').webPhoneConfig({configPath:path.join(path.dirname(root),'api-providers.json')}).port||8787}catch{}
- const phonePort=Number(process.env.RAMO_WEB_PORT)||savedPhonePort||8787;
+ // Read the saved port at each enable so Turn off → Turn on applies it.
+ const configPath=path.join(path.dirname(root),'api-providers.json');
+ const phonePort=()=>Number(process.env.RAMO_WEB_PORT)||require('./gateway-control.cjs').webPhoneConfig({configPath}).port||8787;
  const installPort=Number(process.env.RAMO_PHONE_LOOPBACK_PORT)||8789;
- const phoneStatus=()=>({running:!!gateway,port:phonePort,...gateway?.address(),error:phoneError,
+ const phoneStatus=()=>({running:!!gateway,port:phonePort(),...gateway?.address(),error:phoneError,
   installPort:installGateway?.address()?.port||null,installError});
  const listen=(server,port,host)=>new Promise((resolve,reject)=>{
   server.once('error',reject);server.listen(port,host,()=>{server.removeListener('error',reject);resolve(server.address().port)});
@@ -43,7 +46,7 @@ async function start(root){
   if(enabled&&!gateway){
    const host=tailscaleAddress();if(!/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(host))throw Error('Tailscale IPv4 required');
    const g=createPhoneGateway();
-   await listen(g,phonePort,host);gateway=g;
+   await listen(g,phonePort(),host);gateway=g;
   }
   if(enabled&&!installGateway){
    const local=createPhoneGateway();
@@ -59,14 +62,26 @@ async function start(root){
  }
  async function close(){
   if(closing)return;closing=true;
-  agent.tasks.shutdown();await web(false);
-  agent.server.close();agent.server.closeAllConnections();
-  for(const s of agent.wss.clients)s.terminate();
-  try{await agent.service.close();await agent.browserHost.close();agent.unboundLauncher.close();await agent.basaltLifecycle.stop();agent.attachments.cleanup()}finally{
-   fs.rmSync(info,{force:true});process.exit(0)
-  }
+  let exitCode=0;
+  const stop=async fn=>{
+   try{await fn();}
+   catch(e){exitCode=1;console.warn('[Ramo shutdown]',e.message);}
+  };
+  await stop(()=>agent.tasks.shutdown());
+  await stop(()=>web(false));
+  await stop(()=>{
+   agent.server.close();agent.server.closeAllConnections();
+   for(const s of agent.wss.clients)s.terminate();
+  });
+  await stop(()=>agent.service.close());
+  await stop(()=>agent.browserHost.close());
+  await stop(()=>agent.unboundLauncher.close());
+  await stop(()=>agent.basaltLifecycle.stop());
+  await stop(()=>agent.attachments.cleanup());
+  await stop(()=>fs.rmSync(info,{force:true}));
+  process.exit(exitCode);
  }
- const agent=createRamoWeb({dataDir:root,token,web,phoneStatus,shutdown:()=>setTimeout(close,100)});
+ const agent=createRamoWeb({dataDir:root,token,owner,web,phoneStatus,shutdown:close});
  const port=await listen(agent.server,8788,'127.0.0.1').catch(e=>{if(e.code!=='EADDRINUSE')throw e;return listen(agent.server,0,'127.0.0.1')});
  const phone=path.join(path.dirname(info),'phone.json');
  if(fs.existsSync(phone)&&JSON.parse(fs.readFileSync(phone,'utf8')).enabled)await web(true).catch(e=>console.error('Phone offline:',e.message));

@@ -39,11 +39,33 @@
 .oc-shortcut-symbol { display: grid; place-items: center; width: 17px; height: 17px; border: 1px solid currentColor; border-radius: 50%; font: 600 11px/1 "Segoe UI", system-ui, sans-serif; }
 #oc-pet-item[data-pet="on"]::after { content: ""; width: 6px; height: 6px; margin-left: auto; border-radius: 50%; background: var(--oc-accent); }
 
+/* The chat list scrolls independently. Do not let it push Settings offscreen. */
+.oc-studio #ramo-stage-overlay-v180 > #oc-studio-sidebar {
+  display: grid; grid-template-rows: minmax(0, 1fr) auto;
+  max-height: 100dvh; min-height: 0; overflow: hidden; gap: 8px;
+}
+#oc-studio-sidebar > .oc-sidebar-scroll {
+  min-height: 0; min-width: 0; overflow: auto; scrollbar-width: thin;
+  overscroll-behavior: contain; padding: 2px;
+}
+#oc-studio-sidebar .oc-sidebar-scroll:focus-visible { outline-offset: -2px; }
+#oc-studio-sidebar .oc-sidebar-scroll .oc-sidebar-history {
+  min-height: 0; overflow: visible; margin: 0; padding: 2px;
+}
+#oc-studio-sidebar > .oc-sidebar-actions {
+  background: var(--oc-nav); border-top: 1px solid var(--oc-rule); padding-top: 4px;
+}
+#oc-studio-sidebar > .oc-sidebar-actions .oc-nav-footer { min-height: 34px; }
+@media (max-height: 470px) {
+  #oc-studio-sidebar > .oc-sidebar-actions .oc-nav-footer { min-height: 30px; padding-block: 5px; }
+}
+
 /* Conversation find / navigation. */
 .ramo-chat-shell { position: relative; display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
-.oc-transcript-find { position: absolute; top: 4px; right: 12px; z-index: 4; border: 0; border-radius: 7px; background: transparent; color: var(--oc-muted); padding: 4px 9px; font: 500 11.5px/1 "Segoe UI", system-ui, sans-serif; cursor: pointer; }
+.oc-chat-workspace-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.oc-transcript-find { display: grid; place-items: center; box-sizing: border-box; flex: 0 0 32px; min-height: 32px; border: 0; border-radius: 7px; background: transparent; color: var(--oc-muted); cursor: pointer; }
 .oc-transcript-find:hover { background: var(--oc-hover); color: var(--oc-text); }
-.oc-transcript-search { position: absolute; top: 4px; left: 50%; transform: translateX(-50%); z-index: 6; display: flex; align-items: center; gap: 5px; max-width: calc(100% - 32px); padding: 5px 6px; border: 1px solid var(--oc-rule); border-radius: 10px; background: var(--oc-paper); box-shadow: 0 8px 24px rgba(0,0,0,.3); }
+.oc-transcript-search { position: absolute; top: 56px; left: 50%; transform: translateX(-50%); z-index: 6; display: flex; align-items: center; gap: 5px; max-width: calc(100% - 32px); padding: 5px 6px; border: 1px solid var(--oc-rule); border-radius: 10px; background: var(--oc-paper); box-shadow: 0 8px 24px rgba(0,0,0,.3); }
 .oc-transcript-search input { width: min(250px, 38vw); border: 0; background: transparent; color: var(--oc-text); padding: 4px 6px; font: 400 12.5px/1.3 "Segoe UI", system-ui, sans-serif; }
 .oc-transcript-search-count { color: var(--oc-muted); font: 400 10.5px/1 "Segoe UI", system-ui, sans-serif; white-space: nowrap; }
 .oc-transcript-search button { min-width: 25px; height: 25px; border: 0; border-radius: 6px; background: transparent; color: var(--oc-soft); cursor: pointer; }
@@ -70,7 +92,7 @@
 .oc-dialog-footnote { margin: 14px 0 0; color: var(--oc-muted); font: 400 11.5px/1.5 "Segoe UI", system-ui, sans-serif; }
 #ramo-stage-overlay-v180 > .oc-toast { display: flex; align-items: center; gap: 10px; left: var(--oc-content-x); right: auto; bottom: var(--oc-composer-space, 140px); transform: none; width: min(var(--oc-content-w), calc(100vw - var(--oc-content-x) - 16px)); box-sizing: border-box; max-width: none; padding: 8px 12px; border: 1px solid var(--oc-rule); border-left: 3px solid var(--oc-accent); border-radius: 7px; background: var(--oc-paper); box-shadow: none; }
 .oc-toast-mark { display: inline-flex; flex: none; color: var(--oc-accent); }
-.oc-toast-text { flex: 1 1 auto; min-width: 0; }
+.oc-toast-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 #ramo-stage-overlay-v180 > .oc-toast button { flex: none; border: 0; background: transparent; color: var(--oc-muted); cursor: pointer; }
 #ramo-stage-overlay-v180 > .oc-toast button:hover { color: var(--oc-text); }
 #ramo-stage-overlay-v180 > .oc-toast .oc-toast-action { color: var(--oc-accent); font: 600 12px/1 "Segoe UI", system-ui, sans-serif; text-decoration: underline; text-underline-offset: 3px; }
@@ -149,7 +171,6 @@
   .oc-transcript-search { width: calc(100% - 20px); }
   .oc-transcript-search input { flex: 1; width: auto; min-width: 80px; }
   .oc-transcript-search-count { display: none; }
-  .oc-transcript-find { right: 5px; }
 }
 @media (max-width: 360px) {
   #ramo-composer-v180 { gap: 3px; }

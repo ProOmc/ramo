@@ -5,6 +5,7 @@ const https=require('node:https');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const {ReadableStream}=require('node:stream/web');
+const {readSettings,updateSettings}=require(path.basename(__dirname)==='native'?'../runtime/settings-store.cjs':'./work/settings-store.cjs');
 
 const GEMINI_ENDPOINT='https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
 const cleanText=(value,max=160)=>String(value??'').trim().slice(0,max);
@@ -100,45 +101,18 @@ function createElectronFetch(electronNet){
 }
 
 class RamoApiProviders{
-  constructor({filePath,fetchImpl=globalThis.fetch,env=process.env}={}){
+  constructor({filePath,fetchImpl=globalThis.fetch,env=process.env,secretCodec}={}){
     if(!filePath)throw Error('API provider storage path is required.');
     if(typeof fetchImpl!=='function')throw Error('API network transport is unavailable.');
-    this.filePath=filePath;this.fetchImpl=fetchImpl;this.env=env;this._data=null;
+    this.filePath=filePath;this.fetchImpl=fetchImpl;this.env=env;this.settingsOptions={secretCodec};
   }
-  // OpenCode-compatible tradeoff: keys are plain text so external sessions and
-  // scripts can configure Ramo. Anything able to read the user's app-data
-  // folder can read them. The file stays in userData, never in the repo or
-  // package; environment variables take precedence over file values.
+  // Environment variables still take precedence over protected credentials.
   _environmentKey(provider){
     const variable=RamoApiProviders.KNOWN[provider]?.env;
     return variable?String(this.env[variable]||'').trim():'';
   }
-  _read(){
-    if(this._data)return this._data;
-    try{
-      const value=JSON.parse(fs.readFileSync(this.filePath,'utf8'));
-      if(value?.version!==1||!Array.isArray(value.providers))throw Error();
-      this._data=value;
-    }catch(error){
-      if(error?.code==='ENOENT')this._data={version:1,providers:[]};
-      else throw Error('Saved API provider settings could not be read.');
-    }
-    return this._data;
-  }
-  _write(data){
-    fs.mkdirSync(path.dirname(this.filePath),{recursive:true});
-    const temporary=this.filePath+'.tmp-'+process.pid;
-    fs.writeFileSync(temporary,JSON.stringify(data,null,2),{encoding:'utf8',mode:0o600});
-    try{fs.renameSync(temporary,this.filePath);}catch(error){
-      try{fs.copyFileSync(temporary,this.filePath);fs.unlinkSync(temporary);}catch(copyError){try{fs.rmSync(temporary,{force:true});}catch{}throw copyError||error;}
-    }
-    try{fs.chmodSync(this.filePath,0o600);}catch{}
-    this._data=data;
-  }
-  // The web gateway process shares this file (Discord/email/phone sections)
-  // and may write it between our saves; drop the cache so the next read is
-  // fresh and a later _write can never resurrect stale sections over them.
-  reload(){this._data=null;return this._read();}
+  _read(){return readSettings(this.filePath,this.settingsOptions);}
+  _update(change){return updateSettings(this.filePath,change,this.settingsOptions);}
   list(){return this._read().providers.map(safeProfile);}
   setup(){
     const setup=this._read().setup;
@@ -147,12 +121,13 @@ class RamoApiProviders{
     return {tiers:clean,complete:setup?.complete===true,ollamaPort:Number.isInteger(setup?.ollamaPort)?setup.ollamaPort:11434};
   }
   saveSetup(input={}){
-    const current=this._read(),tiers=input?.tiers&&typeof input.tiers==='object'?input.tiers:{},clean={};
+    const tiers=input?.tiers&&typeof input.tiers==='object'?input.tiers:{},clean={};
     for(const tier of ['fast','smart','superSmart']){const name=String(tiers[tier]||'').trim();if(name){if(name.length>180||/[\x00-\x1f\x7f]/.test(name))throw Error('Enter a valid model name.');clean[tier]=name;}}
-    const ollamaPort=input?.ollamaPort===undefined?Number(current.setup?.ollamaPort)||11434:Number(input.ollamaPort);
-    if(!Number.isInteger(ollamaPort)||ollamaPort<1||ollamaPort>65535)throw Error('Enter a valid Ollama port.');
-    this._write({...current,version:1,providers:Array.isArray(current.providers)?current.providers:[],setup:{tiers:clean,complete:input?.complete===true,ollamaPort}});
-    return this.setup();
+    return this._update(current=>{
+      const ollamaPort=input?.ollamaPort===undefined?Number(current.setup?.ollamaPort)||11434:Number(input.ollamaPort);
+      if(!Number.isInteger(ollamaPort)||ollamaPort<1||ollamaPort>65535)throw Error('Enter a valid Ollama port.');
+      return current.setup={tiers:clean,complete:input?.complete===true,ollamaPort};
+    });
   }
   async save(input={}){
     const name=cleanText(input.name,80),requested=String(input.provider||'openai-compatible'),knownProvider=RamoApiProviders.KNOWN[requested]?requested:'',provider=knownProvider||'openai-compatible',model=cleanText(input.model,180);
@@ -161,24 +136,27 @@ class RamoApiProviders{
     const definition=knownProvider?RamoApiProviders.KNOWN[knownProvider]:null;
     const endpoint=definition?definition.endpoint:normalizeEndpoint(input.endpoint);
     const auth=definition?.auth||(['bearer','x-api-key'].includes(input.auth)?input.auth:'bearer');
-    const data=this._read(),id=String(input.id||'');let existing=data.providers.find(row=>row.id===id);
-    if(id&&!existing)throw Error('That API model profile no longer exists.');
-    const apiKey=String(input.apiKey||'').trim(),known=knownProvider&&(Array.isArray(data.known)?data.known:[]).find(row=>row.provider===knownProvider);
-    if(!apiKey&&!existing&&!known&&!this._environmentKey(knownProvider))throw Error('Enter an API key or save one in the provider slot first.');
+    const apiKey=String(input.apiKey||'').trim(),id=String(input.id||'');
     if(apiKey.length>4096||/[\r\n]/.test(apiKey))throw Error('Enter a valid API key.');
-    const row={id:existing?.id||'api-'+randomUUID(),name,provider,model,endpoint,auth};
-    if(apiKey)row.key=apiKey;
-    else if(existing?.key)row.key=existing.key;
-    else if(known?.key)row.key=known.key;
-    if(existing)data.providers[data.providers.indexOf(existing)]=row;else data.providers.push(row);
-    this._write(data);
-    return safeProfile(row);
+    return this._update(data=>{
+      const index=data.providers.findIndex(row=>row?.id===id);
+      const existing=index>=0?data.providers[index]:null;
+      if(id&&!existing)throw Error('That API model profile no longer exists.');
+      const known=knownProvider&&(Array.isArray(data.known)?data.known:[]).find(row=>row?.provider===knownProvider);
+      const ownKey=apiKey||(existing?.provider===provider&&existing.keySource==='profile'?existing.key:'');
+      if(!ownKey&&!known?.key&&!this._environmentKey(knownProvider))throw Error('Enter an API key or save one in the provider slot first.');
+      const row={id:existing?.id||'api-'+randomUUID(),name,provider,model,endpoint,auth,keySource:ownKey?'profile':'provider'};
+      if(ownKey)row.key=ownKey;
+      if(existing)data.providers[index]=row;else data.providers.push(row);
+      return safeProfile(row);
+    });
   }
   async remove(id){
-    const data=this._read(),before=data.providers.length;
-    data.providers=data.providers.filter(row=>row.id!==String(id));
-    if(before!==data.providers.length)this._write(data);
-    return before!==data.providers.length;
+    return this._update(data=>{
+      const before=data.providers.length;
+      data.providers=data.providers.filter(row=>row?.id!==String(id));
+      return before!==data.providers.length;
+    });
   }
   /**
    * Known providers with one key each — the smallest thing that is not a
@@ -195,28 +173,29 @@ class RamoApiProviders{
     agentrouter: { name: 'AgentRouter', endpoint: 'https://agentrouter.org/v1/responses', env: 'AGENTROUTER_API_KEY', responses: true, headers: { 'User-Agent': 'claude-cli/1.0.0 (external, cli)' } },
   };
 
-  /** Store (or replace) one key for a known provider in plain text. */
+  /** Store (or replace) one OS-protected key for a known provider. */
   async setKnown(provider, apiKey) {
     const key = String(apiKey || '').trim();
     const def = RamoApiProviders.KNOWN[provider];
     if (!def) throw Error('Ramo does not know that provider yet.');
     if (!key) throw Error(`Paste your ${def.name} key first.`);
     if (/\s/.test(key) || key.length < 12 || key.length > 4096) throw Error('Enter the full API key — spaces are not allowed and keys are longer than that.');
-    const data = this._read();
-    const known = Array.isArray(data.known) ? data.known.slice(0, 40) : [];
-    const entry = { provider, savedAt: Date.now(), key };
-    const index = known.findIndex((row) => row && row.provider === provider);
-    if (index >= 0) known[index] = entry;
-    else known.push(entry);
-    this._write({ ...data, version: 1, providers: Array.isArray(data.providers) ? data.providers : [], known });
+    this._update(data=>{
+      const known = Array.isArray(data.known) ? data.known.slice(0, 40) : [];
+      const entry = { provider, savedAt: Date.now(), key };
+      const index = known.findIndex((row) => row && row.provider === provider);
+      if (index >= 0) known[index] = entry;
+      else known.push(entry);
+      data.known=known;
+    });
     return this.knownStatus();
   }
 
   /** Remove one provider's key. */
   async clearKnown(provider) {
-    const data = this._read();
-    const known = (Array.isArray(data.known) ? data.known : []).filter((row) => row && row.provider !== provider);
-    this._write({ ...data, version: 1, providers: Array.isArray(data.providers) ? data.providers : [], known });
+    this._update(data=>{
+      data.known=(Array.isArray(data.known)?data.known:[]).filter(row=>row&&row.provider!==provider);
+    });
     return this.knownStatus();
   }
 
@@ -227,7 +206,7 @@ class RamoApiProviders{
     const rows = Object.entries(RamoApiProviders.KNOWN).map(([id, def]) => {
       const row = known.find((item) => item && item.provider === id);
       const key = this._environmentKey(id) || String(row?.key || '');
-      const masked = key ? '••••' + key.slice(-4) : null;
+      const masked = key ? '••••' + (key.length > 4 ? key.slice(-4) : '') : null;
       return { provider: id, name: def.name, saved: !!masked, masked, savedAt: row?.savedAt || null };
     });
     return rows;
@@ -318,10 +297,10 @@ class RamoApiProviders{
       const remote=envelope?.error??envelope;
       const message=typeof remote?.message==='string'?remote.message:typeof remote==='string'?remote:bodyText;
       const secret=Object.values(headers).map(String).find((value)=>value.startsWith('Bearer '));
-      const key=secret?secret.slice(7):null;
+      const key=headers['x-api-key']||(secret?secret.slice(7):'');
       const redact=(value)=>key&&value?String(value).split(key).join('[configured credential]'):String(value??'');
       const detail=redact(message).slice(0,1600);
-      const error=Error('API provider returned HTTP '+response.status+(response.statusText?' '+response.statusText:'')+(detail?': '+detail:''));
+      const error=Error('API provider returned HTTP '+response.status+(response.statusText?' '+redact(response.statusText):'')+(detail?': '+detail:''));
       error.status=response.status;
       error.providerCode=redact(String(remote?.status??remote?.code??'')).slice(0,100);
       throw error;
@@ -362,8 +341,11 @@ class RamoApiProviders{
     }catch(error){try{await reader.cancel();}catch{}if(signal?.aborted||error?.name==='AbortError')throw Error('API request cancelled.');throw error;}
     return {usage,finish_reason:finishReason};
   }
-  async _key(row){
-    const key=this._environmentKey(row.provider)||String(row.key||'');
+  async _key(row,data){
+    const envKey=this._environmentKey(row.provider);
+    if(envKey)return envKey;
+    const known=row.keySource==='provider'?(data||this._read()).known?.find?.(slot=>slot?.provider===row.provider):null;
+    const key=String(row.keySource==='provider'?known?.key||'':row.key||'');
     if(!key)throw Error('The saved API key is unavailable. Re-enter it in API model settings or set the provider environment variable.');
     return key;
   }
@@ -424,7 +406,7 @@ class RamoApiProviders{
     if(response.status<200||response.status>=300){
       let parsed=null;try{parsed=response.text?JSON.parse(response.text):null;}catch{}
       const remote=Array.isArray(parsed)?parsed[0]:parsed,detail=String(remote?.error?.message??remote?.message??response.text).split(key).join('[configured credential]').slice(0,1600);
-      const error=Error('API provider returned HTTP '+response.status+(response.statusText?' '+response.statusText:'')+(detail?': '+detail:''));
+      const error=Error('API provider returned HTTP '+response.status+(response.statusText?' '+redact(response.statusText):'')+(detail?': '+detail:''));
       error.status=response.status;throw error;
     }
     let result;
@@ -448,10 +430,11 @@ class RamoApiProviders{
     return {usage,finish_reason:'stop'};
   }
   async chat(id,payload,{signal,onChunk=()=>{}}={}){
-    const row=this._read().providers.find(item=>item.id===String(id));
+    const data=this._read();
+    const row=data.providers.find(item=>item?.id===String(id));
     if(!row)throw Error('API model profile was not found.');
     if(signal?.aborted)throw Error('API request cancelled.');
-    const key=await this._key(row);
+    const key=await this._key(row,data);
     const definition=RamoApiProviders.KNOWN[row.provider],headers={...(definition?.headers||{})};headers[row.auth==='x-api-key'?'x-api-key':'Authorization']=row.auth==='x-api-key'?key:'Bearer '+key;
     return this._deliver(row.endpoint,headers,{...payload,model:row.model,stream:true},{signal,onChunk});
   }

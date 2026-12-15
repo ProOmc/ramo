@@ -1,0 +1,10 @@
+#ramo-startup{position:fixed;inset:0;z-index:2147483650;display:grid;place-items:center;background:#1f2123;color:#f0f2f3;font:14px/1.5 "Segoe UI",system-ui,sans-serif;text-align:center;padding:24px;box-sizing:border-box}
+#ramo-startup .startup-center{max-width:380px}
+#ramo-startup h1{font-size:25px;letter-spacing:-.02em;margin:13px 0 7px}
+#ramo-startup p{color:#b7c4c3;margin:0}
+#ramo-startup .startup-indicator{margin:0 auto;width:26px;height:26px;border:2px solid #414849;border-top-color:#a9c9b8;border-radius:50%;animation:ramo-startup-spin .9s linear infinite}
+#ramo-startup .startup-indicator[hidden]{display:none}
+#ramo-startup button{margin-top:14px;padding:7px 13px;background:#353d3b;color:#f0f2f3;border:1px solid #596662;border-radius:7px}
+#ramo-startup button:focus-visible{outline:2px solid #a9c9b8;outline-offset:4px}
+@keyframes ramo-startup-spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){#ramo-startup .startup-indicator{animation:none}}

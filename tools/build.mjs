@@ -97,6 +97,10 @@ for(const folder of ['web','discord','feed','runtime']){
   if(/\.(cjs|py|json)$/.test(file))copy(root+'/src/'+folder+'/'+file,root+'/app/agent/'+folder+'/'+file);
  }
 }
+// Credential-storage mode travels with the built modules so the settings
+// store can resolve personal (plain-text) vs public (DPAPI) in every layout.
+copy(root+'/src/config/app-mode.json',root+'/app/work/app-mode.json');
+copy(root+'/src/config/app-mode.json',root+'/app/agent/runtime/app-mode.json');
 copy(root+'/src/compat/domain/helpers.js',root+'/app/agent/compat/domain/helpers.js');
 copy(root+'/src/native/ramo-api-providers.js',root+'/app/agent/native/ramo-api-providers.js');
 copy(root+'/app/work/injection-l1.cjs',root+'/app/agent/runtime/injection-l1.cjs');

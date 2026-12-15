@@ -1377,8 +1377,13 @@ async function handle(method: string, params: Record<string, unknown>): Promise<
 			// has the reply, so a slow extractor must not delay anything. The
 			// isolation and the session are captured now, while this turn is the
 			// one being retained.
-			scheduleRetention(text, { isolated: memoryIsolation, sessionId: host?.store.id ?? null });
-			return snapshot();
+			const result = snapshot();
+			const last = result.messages.at(-1);
+			if (last?.role === "assistant" && last.stopReason !== "error" && last.stopReason !== "aborted"
+				&& last.content.some(block => block.type === "text" && block.text.trim())) {
+				scheduleRetention(text, { isolated: memoryIsolation, sessionId: host?.store.id ?? null });
+			}
+			return result;
 		}
 		case "abort":
 			for (const resolve of pendingUI.values()) resolve(undefined);
@@ -1582,5 +1587,11 @@ process.on("message", (packet: Record<string, unknown>) => {
 });
 
 process.on("disconnect", () => {
-	disposeSession().finally(() => process.exit(0));
+	// The gateway may have crashed or been stopped while an MCP/browser tool
+	// was waiting. A bounded exit frees this worker's executable even then.
+	const deadline = setTimeout(() => process.exit(1), 3500);
+	void disposeSession().then(
+		() => { clearTimeout(deadline); process.exit(0); },
+		() => { clearTimeout(deadline); process.exit(1); },
+	);
 });

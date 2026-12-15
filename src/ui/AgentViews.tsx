@@ -23,13 +23,13 @@ export function TaskList(){
  }).catch((e:any)=>fail(String(e)))},[]);
  async function manage(enabled?:boolean){
    try{
-    if(enabled===undefined){if(await confirmAction({title:'Quit Ramo?',description:'Unfinished tasks will pause. You can choose which ones to resume next time.',accept:'Quit Ramo',danger:true}))await native().request('quitAgent');return}
+    if(enabled===undefined){if(await confirmAction({title:'Quit Ramo?',description:'Phone and Discord access and scheduled work from this app will stop. Unfinished tasks can be resumed when you reopen Ramo.',accept:'Quit Ramo',danger:true}))await native().request('quitAgent');return}
     const result=await native().request('webGateway',{enabled});setStatus(result.address?'Phone · http://'+result.address+':'+result.port:'Phone access off')
    }catch(e){fail(String(e))}
  }
  return <section className="ramo-jobs"><h2>Tasks</h2>
  {native()&&<details><summary>Phone access and background service</summary>
- <button onClick={()=>void manage(true)}>Enable phone</button><button onClick={()=>void manage(false)}>Disable phone</button><button onClick={()=>void manage()}>Quit Ramo service</button><p>{status}</p></details>}{error&&<p role="alert">{error}</p>}{loadError&&<p role="alert">Could not load tasks. {loadError}</p>}{!rows&&!loadError&&<p role="status">Loading tasks…</p>}{rows?.length===0&&!loadError&&<p>No assignments yet. Ask Ramo in chat to get started.</p>}
+ <button onClick={()=>void manage(true)}>Enable phone</button><button onClick={()=>void manage(false)}>Disable phone</button><button onClick={()=>void manage()}>Quit Ramo</button><p>{status}</p></details>}{error&&<p role="alert">{error}</p>}{loadError&&<p role="alert">Could not load tasks. {loadError}</p>}{!rows&&!loadError&&<p role="status">Loading tasks…</p>}{rows?.length===0&&!loadError&&<p>No assignments yet. Ask Ramo in chat to get started.</p>}
  {rows?.map(r=><article key={r.id}><strong>{r.continuation?'Continuation requested':taskLabels[r.status]||r.status}</strong> <time>{new Date(r.created).toLocaleString()}</time>
  <div>{String(r.text||'Assignment').slice(0,180)}</div>
  {(r.summary||r.reason)&&<p>{String(r.summary||r.reason).split('\n').find(Boolean)?.replace(/\*\*/g,'').slice(0,180)}</p>}

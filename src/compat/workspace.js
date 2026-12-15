@@ -735,22 +735,29 @@ _sendComposer(){const input=document.getElementById('ramo-command-input-v180');c
    if(profile){Promise.resolve(api.setLiveThinking(profile.thinking)).then(()=>this._syncThinkingButton()).catch(e=>this._showSmallStatus('Thinking default not applied: '+e.message));}
  }
  _availableModelChoices(current,chatPicker=false){
-   // The three local tiers plus every API profile saved under Settings → API
-   // keys. `name` is both the value the toolbar select stores and the id the
-   // runtime resolves, so the composer menu and the select cannot disagree.
-   const choices=this._chatModelProfiles().map(p=>({...p,group:'profiles'}));
-   const seen=new Set(choices.map(c=>c.name));
-   for(const p of globalThis.__ramoModelRegistry||[]){
-     if(!p||p.kind!=='api'||typeof p.model!=='string'||!p.model||seen.has(p.model))continue;
-     seen.add(p.model);
-     choices.push({name:p.model,label:p.label||p.name||p.model,details:[p.provider,p.providerModel].filter(Boolean).join(' · ')||'Cloud provider model',group:'api',kind:'api'});
+   const seen=new Set(),choices=[];
+   const add=choice=>{if(choice.name&&!seen.has(choice.name)){seen.add(choice.name);choices.push(choice);}};
+   for(const row of this._chatModelProfiles())add({...row,group:'profiles'});
+   // The native select and React popover share the authoritative registry,
+   // not just the three Setup tiers. A refresh can temporarily omit a model;
+   // display the old pick as unavailable instead of silently switching it.
+   for(const row of globalThis.__ramoModelRegistry||[]){
+     if(!row||typeof row.model!=='string'||!row.model||['bonsai-2-2b','bonsai-2-4b'].includes(row.id))continue;
+     if(row.kind!=='ollama'&&row.kind!=='api'&&/bonsai/i.test(row.id||''))continue;
+     const cloud=row.kind==='api';
+     add({name:row.model,label:row.label||row.title||row.model,details:row.detail||(cloud?'Cloud provider model':'Local model'),group:cloud?'api':'other',kind:row.kind});
+   }
+   if(current&&!seen.has(current)){
+     const matching=(globalThis.__ramoModelRegistry||[]).find(row=>row?.model&&(row.id===current||row.id?.startsWith('ollama:')&&row.model.replace(/:latest$/,'')===current.replace(/^ollama:/,'').replace(/:latest$/,'')));
+     add({name:current,label:matching?.label||current,details:matching?.detail||'Previously selected model',group:'selected',unavailable:!matching});
+     if(!matching)choices.at(-1).label+=' (unavailable)';
    }
    return choices;
  }
  _wireModelPickers(root){
    for(const name of ['Assistant Model','Research Report Model']){
      try{const saved=localStorage.getItem('ramo-model-choice-v288-'+name);
-       if(this._chatModelProfiles().some(p=>p.name===saved)){const variable=this._findVarByName(name);if(variable)variable.value=saved;}
+       if(!String(this._getNamed(name,'')||'').trim()&&this._availableModelChoices().some(p=>p.name===saved)){const variable=this._findVarByName(name);if(variable)variable.value=saved;}
      }catch(_){}
    }
    this._applyInitialProfileThinking();
@@ -760,16 +767,20 @@ _sendComposer(){const input=document.getElementById('ramo-command-input-v180');c
      select.addEventListener('focus',()=>{this._refreshOllamaInventory(false);});
      select.addEventListener('blur',()=>{this._syncModelPickers();});
      select.addEventListener('pointerdown',()=>{this._refreshOllamaInventory(false);});
-     select.addEventListener('change',()=>{
+     select.addEventListener('change',async()=>{
        const value=select.value,chatPicker=varName==='Assistant Model';
        if(chatPicker&&(value==='__ramo_more_models__'||value==='__ramo_less_models__')){
          this._chatModelsExpanded=value==='__ramo_more_models__';
          this._syncModelPickers(true);return;
        }
        const choices=this._availableModelChoices(String(this._getNamed(varName,'')||''),chatPicker);
-       if(!choices.some(c=>c.name===value)){this._syncModelPickers(true);return;}
+       if(!choices.some(c=>c.name===value&&!c.unavailable)){this._syncModelPickers(true);return;}
        if(this._chatAPI()?.session){this._syncModelPickers(true);this._showSmallStatus('Model busy — switch after the current task.');return;}
-       const current=this._findVarByName(varName);if(current)current.value=value;
+       try{
+         const app=globalThis.RamoApplication,chat=this._chatAPI()?.engine?.store?.activeChat?.();
+         if(chatPicker&&chat&&app?.selectChatModel)await app.selectChatModel(chat.id,value);
+         else {const current=this._findVarByName(varName);if(current)current.value=value;}
+       }catch(error){this._syncModelPickers(true);this._showSmallStatus(error?.message||'Could not save the model choice.');return;}
        try{localStorage.setItem('ramo-model-choice-v288-'+varName,value);}catch(_){}
        if(chatPicker){
          const profile=this._chatModelProfiles().find(p=>p.name===value);
@@ -791,7 +802,7 @@ _sendComposer(){const input=document.getElementById('ramo-command-input-v180');c
    this._applyInitialProfileThinking();
    for(const [cls,varName,def] of [['.oc-chat-model','Assistant Model',this._chatModelProfiles().find(p=>p.label==='Fast')?.name||''],['.oc-research-model','Research Report Model',this._chatModelProfiles().find(p=>p.label==='Smart')?.name||this._chatModelProfiles()[0]?.name||'']]){
      const sel=this.workspacePane?.querySelector(cls)||this.composer?.querySelector(cls);if(!sel)continue;
-     let current=String(this._getNamed(varName,def)||def).trim();const chatPicker=varName==='Assistant Model';if(!this._availableModelChoices().some(p=>p.name===current)){current=def;const variable=this._findVarByName(varName);if(variable)variable.value=def;try{localStorage.setItem('ramo-model-choice-v288-'+varName,def);}catch{}}
+     const current=String(this._getNamed(varName,'')||def).trim(),chatPicker=varName==='Assistant Model';
      const choices=this._availableModelChoices(current,chatPicker);
      const key=choices.map(c=>c.name+'\t'+c.label).join('|');
      if(sel.dataset.choices!==key){
@@ -802,7 +813,7 @@ _sendComposer(){const input=document.getElementById('ramo-command-input-v180');c
        for(const c of choices){
          if(c.group!==group){group=c.group;container=document.createElement('optgroup');container.label=({profiles:'Everyday · three profiles',api:'API models · your keys',preferred:'Recommended · installed',other:'Other installed Ollama models',external:'External llama.cpp',selected:'Previously selected',advanced_action:'More choices'})[group]||'Other';sel.appendChild(container);}
          const option=document.createElement('option');option.value=c.name;
-         option.textContent=c.label;option.title=c.details||c.name;container.appendChild(option);
+         option.textContent=c.label;option.title=c.details||c.name;option.disabled=!!c.unavailable;container.appendChild(option);
        }
        sel.dataset.choices=key;
      }

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-const app = fs.readFileSync(path.join(root, 'src/web/ui/app.tsx'), 'utf8');
+const app = fs.readFileSync(path.join(root, 'src/web/ui/app.tsx'), 'utf8').replace(/\r\n/g, '\n');
 const css = fs.readFileSync(path.join(root, 'src/web/ui/web.css'), 'utf8');
 
 test('web transcript pinning is instant, not a per-token smooth animation', () => {

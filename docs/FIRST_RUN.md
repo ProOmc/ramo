@@ -1,16 +1,18 @@
-# First run
+# First run on Windows
 
-1. Extract the complete ZIP on Windows x64, keeping the `Ramo` folder together.
-2. Run `Ramo.exe`. The app is unsigned; compare the ZIP's published SHA-256 if Windows shows a SmartScreen warning.
-3. In Setup, choose **Start Ollama** or **Download Ollama** if needed. If its API uses another loopback port, edit the port and refresh. Install models from the Ollama library with `ollama pull <model-id>`.
-4. Choose **Refresh detection**. Ramo suggests Fast (smallest), Smart (mid-size), and Super Smart (largest); change any assignment before finishing.
-5. Cloud models are another option. Save a provider key and add the exact model ID in Setup. Local and cloud models can be assigned to any tier.
-6. AnySearch can be tried without an account. Add an AnySearch key if you have one, or configure Tavily as a backup.
-7. Optional **Connections** (section 4 of Setup, or **Settings → Connections** any time) — each card has a step-by-step guide built in, and nothing needs a terminal or file editing:
-   - **Phone access:** install Tailscale on this PC and your phone (same account), then turn phone access on and open the shown address on your phone.
-   - **Discord bot:** create a free bot at discord.dev, paste its token and Application ID, allow your own user ID, test, then start it.
-   - **Email:** pick your provider (Gmail works with an App Password), enter the address and password, test the sign-in.
+1. On [Ramo Releases](https://github.com/ProOmc/ramo/releases), open the build you want and choose the file ending in **-windows-x64.zip** under **Assets**. Don't choose either **Source code** download.
+2. In Downloads, right-click the ZIP and choose **Extract All**, then **Extract**. Open the extracted **Ramo** folder and double-click **Ramo.exe**. Keep the folder together. Pin the app to the taskbar or create a shortcut instead of moving the executable by itself.
+3. Ramo is unsigned. If Windows warns about it, stop if you aren't sure the ZIP came from the official release. The release also publishes a SHA-256 checksum for verifying the downloaded ZIP.
+4. In **Welcome to Ramo**, choose one way to chat:
+   - **Use this PC:** Choose **Get Ollama** if you need to install it. Finish the Windows installer, return to Ramo, and choose **Check again**. If Ramo offers **Start Ollama**, choose it. Ramo checks for models automatically when Ollama starts. If you have no installed model, choose **Download starter model** (about 1.4 GB); otherwise select an installed model.
+   - **Use a cloud provider:** Pick a provider and paste its API key. Choose **Show available models** where offered, or enter an exact model ID from the provider. A regular chat subscription is not necessarily an API account.
+5. Choose **Test and open chat**. Ramo sends one short test prompt before opening the main chat; cloud tests may use a small amount of provider credit. You only need one model to start.
 
-Chats, settings, and keys are stored in your Windows application-data profile rather than the ZIP folder. Export chats before deleting that profile.
+## Add extras later
 
-Document tools create a local Python environment on first use. Scanned documents use OCRia-nano-1.5 through LiteParse on your CPU. Voice output and speech recognition are optional and can be enabled in Settings.
+- **Settings → Setup:** set different models for Fast, Smart, and Super Smart, add a provider or search key, or configure a different Ollama port. AnySearch can be tried without an account; Tavily needs its own key.
+- **Settings → Connections → Phone:** install Tailscale on this PC and your phone and sign into both with the same account. Turn on phone access on the PC. Open the address shown on your phone, and enter your access code there if you set one. Keep this PC awake while you use Ramo from your phone.
+- **Settings → Discord:** follow the step-by-step guide to create a bot, save its token and your user ID, and check it with a real message. You can also find the same controls in **Settings → Connections**.
+- **Settings → Connections → Email:** select a supported account and test the saved sign-in. Gmail uses an app password, not your regular password. Accounts that require OAuth are not supported by the password-based connection.
+
+Chats and settings live in your Windows application-data profile, not the ZIP folder. Find the exact folder in **Settings → About → Open data folder**. Export important chats before deleting that folder. Document tools set up a local Python environment on first use; OCR, voice output, and speech recognition are optional.

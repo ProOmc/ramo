@@ -3,7 +3,7 @@
  * Connections configuration service (Settings → Connections, desktop and web).
  *
  * Owns exactly three sections of the existing local config file
- * (%APPDATA%\Ramo\api-providers.json — the same plain-text key store the
+ * (%APPDATA%\Ramo\api-providers.json — the OS-protected credential store the
  * cloud providers use): `discord`, `email`, and `webPhone`. Nothing else in
  * the file is read for writing, reordered conceptually, or removed: every
  * save re-reads the file fresh, mutates only the named section, and writes
@@ -17,8 +17,7 @@
  * ({ defaultAccount, accounts }) is still read by email-host.cjs.
  */
 
-const fs = require('node:fs');
-const path = require('node:path');
+const {readSettings: readConfig,updateSettings} = require('./settings-store.cjs');
 const { execFile } = require('node:child_process');
 const { NativeImapClient, createNativeSmtpTransport, loadEmailConfig, IMAP_HOST, SMTP_HOST } = require('./email-host.cjs');
 
@@ -33,32 +32,7 @@ const EMAIL_PRESETS = Object.freeze({
 
 function maskSecret(value) {
   const text = String(value || '');
-  return text ? '••••' + text.slice(-4) : null;
-}
-
-function readConfig(configPath) {
-  if (!configPath) return {};
-  let raw;
-  try { raw = fs.readFileSync(configPath, 'utf8'); }
-  catch (error) { if (error && error.code === 'ENOENT') return {}; throw error; }
-  let data;
-  try { data = JSON.parse(raw); }
-  catch { throw new Error('Your saved settings file could not be read (it is not valid JSON). Fix or remove that file, then try again — nothing was overwritten.'); }
-  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Your saved settings file is not a JSON object. Nothing was overwritten.');
-  return data;
-}
-
-function writeConfig(configPath, data) {
-  if (!configPath) throw new Error('No settings file path is available.');
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  const temporary = `${configPath}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
-  fs.writeFileSync(temporary, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.renameSync(temporary, configPath); }
-  catch (error) {
-    try { fs.copyFileSync(temporary, configPath); fs.unlinkSync(temporary); }
-    catch (copyError) { try { fs.rmSync(temporary, { force: true }); } catch { /* best-effort */ } throw copyError || error; }
-  }
-  try { fs.chmodSync(configPath, 0o600); } catch { /* Windows ignores POSIX modes */ }
+  return text ? '••••' + (text.length > 4 ? text.slice(-4) : '') : null;
 }
 
 function cleanHost(value, field) {
@@ -198,23 +172,28 @@ function applyIntegrationsPatch(data, patch = {}) {
   return next;
 }
 
-function loadIntegrationsStatus(configPath) {
-  return statusFromData(readConfig(configPath));
+function loadIntegrationsStatus(configPath, options) {
+  return statusFromData(readConfig(configPath, options));
 }
 
-function saveIntegrations(configPath, patch = {}) {
-  const data = readConfig(configPath);
-  const next = applyIntegrationsPatch(data, patch);
-  writeConfig(configPath, next);
-  return statusFromData(next);
+function saveIntegrations(configPath, patch = {}, options) {
+  return updateSettings(configPath, (data) => {
+    const next = applyIntegrationsPatch(data, patch);
+    // applyIntegrationsPatch only touches its own sections. Apply deletions
+    // explicitly so clearing the last token cannot leave a stale section.
+    for (const key of ['discord', 'email', 'webPhone']) {
+      if (Object.hasOwn(next, key)) data[key] = next[key]; else delete data[key];
+    }
+    return statusFromData(next);
+  }, options);
 }
 
-function resolveDiscordToken({ token = '', configPath = '', env = process.env } = {}) {
+function resolveDiscordToken({ token = '', configPath = '', env = process.env, secretCodec } = {}) {
   const fromEnv = String(env.RAMO_DISCORD_TOKEN || '').trim();
   if (fromEnv) return fromEnv;
   const provided = String(token || '').trim();
   if (provided) return provided;
-  try { return String(readConfig(configPath).discord?.token || '').trim(); } catch { return ''; }
+  return String(readConfig(configPath, {secretCodec}).discord?.token || '').trim();
 }
 
 async function testDiscordConnection(options = {}) {
@@ -234,7 +213,7 @@ async function testDiscordConnection(options = {}) {
 }
 
 async function testEmailConnection(options = {}) {
-  const creds = options.creds || loadEmailConfig(options.configPath || '');
+  const creds = options.creds || loadEmailConfig(options.configPath || '', options);
   const imapFactory = options.imapFactory || ((c) => new NativeImapClient({
     host: c.imap?.host || IMAP_HOST, port: c.imap?.port || 993, secure: c.imap ? c.imap.secure !== false : true,
     user: c.account, pass: c.password,

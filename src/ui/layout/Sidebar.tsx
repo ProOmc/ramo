@@ -2,7 +2,7 @@ import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { useShell } from '../lib/hooks';
 import { assistantApi, type ChatRecord } from '../lib/chat';
 import {
-  chatExportFilename, chatStamp, chatTitle, filterAndSortChats,
+  chatExportFilename, chatMessageCount, chatStamp, chatTitle, filterAndSortChats,
   markdownForChat, relativeChatDate, type ChatVisibility,
 } from '../lib/conversations';
 import { ShortcutsDialog } from '../dialogs/ShortcutsDialog';
@@ -44,7 +44,7 @@ type ConversationApi = {
 };
 
 export function Sidebar({ hidden = false }: { hidden?: boolean }) {
-  const { page, setPage, chatVersion, showToast, bumpChat, busy, pendingUser, draftChat, startDraftChat, endDraftChat } = useShell();
+  const { page, setPage, chatVersion, showToast, bumpChat, busy, pendingUser, pendingChatId, draftChat, startDraftChat, endDraftChat } = useShell();
   const [query, setQuery] = useState('');
   const [visibility, setVisibility] = useState<ChatVisibility>('active');
   const [menuId, setMenuId] = useState<string | null>(null);
@@ -176,6 +176,7 @@ export function Sidebar({ hidden = false }: { hidden?: boolean }) {
 
   return (
     <aside id="oc-studio-sidebar" aria-label="Ramo navigation" inert={hidden ? true : undefined}>
+      <div className="oc-sidebar-scroll" role="region" aria-label="Chat navigation and history" tabIndex={0}>
       <div className="oc-brand"><span className="oc-brand-name">Ramo <small>LOCAL</small></span><button type="button" className="oc-sidebar-close" aria-label="Close navigation" onClick={() => document.getElementById('oc-mobile-nav')?.click()}>×</button></div>
       <button type="button" className="oc-nav-item oc-new-chat" onClick={newChat} title="Start a new conversation (Ctrl+N)">
         <span dangerouslySetInnerHTML={{ __html: '<svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true">' + PLUS + '</svg>' }} />
@@ -205,8 +206,8 @@ export function Sidebar({ hidden = false }: { hidden?: boolean }) {
           </div>
         )}
         {filtered.map((chat) => {
-          const pendingHere = chat.id === activeId && !!pendingUser;
-          const storedCount = chat.messages?.length ?? 0;
+          const pendingHere = chat.id === (pendingChatId || activeId) && !!pendingUser;
+          const storedCount = chatMessageCount(chat.messages);
           const title = pendingHere && storedCount === 0
             ? String(pendingUser).replace(/\s+/g, ' ').trim().slice(0, 72) || chatTitle(chat)
             : chatTitle(chat);
@@ -251,7 +252,8 @@ export function Sidebar({ hidden = false }: { hidden?: boolean }) {
           );
         })}
       </div>
-      <div className="oc-nav-spacer" />
+      </div>
+      <nav className="oc-sidebar-actions" aria-label="App controls">
       <button type="button" id="oc-pet-item" className="oc-nav-item oc-nav-footer" data-pet={petOn ? 'on' : 'off'} aria-pressed={petOn} aria-label={petOn ? 'Hide Ramo Pet — right-click for settings' : 'Show Ramo Pet — right-click for settings'} title={petOn ? 'Pet is on — click to hide; right-click for settings' : 'Pet is off — click to show; right-click for settings'} onClick={() => void togglePet()} onContextMenu={(event) => { event.preventDefault(); (window as unknown as { RamoPet?: { openSettings?: () => void } }).RamoPet?.openSettings?.(); }}>
         <span dangerouslySetInnerHTML={{ __html: '<svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8.2" cy="9.2" r="1.7" stroke="currentColor" stroke-width="1.6" fill="none"/><circle cx="15.8" cy="9.2" r="1.7" stroke="currentColor" stroke-width="1.6" fill="none"/><circle cx="5" cy="13" r="1.5" stroke="currentColor" stroke-width="1.6" fill="none"/><circle cx="19" cy="13" r="1.5" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="M12 13.2c-2.6 0-4.6 2-4.6 4.3 0 1.5 1.1 2.5 2.5 2.5 1 0 1.4-.5 2.1-.5s1.1.5 2.1.5c1.4 0 2.5-1 2.5-2.5 0-2.3-2-4.3-4.6-4.3z" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linejoin="round"/></svg>' }} />
         <span>Pet</span>
@@ -259,9 +261,10 @@ export function Sidebar({ hidden = false }: { hidden?: boolean }) {
       <button ref={shortcutsRef} type="button" className="oc-nav-item oc-nav-footer" onClick={() => setShortcutsOpen(true)} title="Keyboard shortcuts (Ctrl+/)">
         <span className="oc-shortcut-symbol" aria-hidden="true">?</span><span>Shortcuts</span>
       </button>
-      <button type="button" className="oc-nav-item oc-nav-footer" onClick={() => setPage('system')}>
+      <button type="button" className="oc-nav-item oc-nav-footer" aria-current={page === 'system' ? 'page' : undefined} onClick={() => setPage('system')}>
         <span dangerouslySetInnerHTML={{ __html: navIcon('settings') }} /><span>Settings</span>
       </button>
+      </nav>
       {shortcutsOpen ? <ShortcutsDialog onClose={() => setShortcutsOpen(false)} returnFocus={shortcutsRef} /> : null}
     </aside>
   );

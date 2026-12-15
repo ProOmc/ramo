@@ -6,7 +6,7 @@ import { useContextUsage } from '../lib/context';
 import {
   MAX_FILES, prepare, source, type RamoImage,
 } from '../lib/image-core';
-import { availableModelChoices, pickDefaultModelChoice, refreshApiRegistry, type ModelChoice } from '../lib/models';
+import { availableModelChoices, matchesModelChoice, pickDefaultModelChoice, refreshApiRegistry, type ModelChoice } from '../lib/models';
 import { useChatDraft } from '../lib/useChatDraft';
 import { useDialogFocus } from '../lib/useDialogFocus';
 import { WorkspacePicker } from './WorkspacePicker';
@@ -24,16 +24,20 @@ import { ApiModelDialog } from '../dialogs/ApiModelDialog';
 
 export function Composer() {
   const {
-    busy, showToast, chatVersion, bumpChat, submitPendingUser,
+    busy, showToast, clearToast, chatVersion, bumpChat, submitPendingUser,
     messages, setPage, activeChatId, draftChat, endDraftChat,
   } = useShell();
   const [isolateDraft,isolate]=useState(false);
   const [draftCwd, setDraftCwd] = useState('');
-  const draftModel = useRef<string | undefined>(undefined);
+  const [draftModel, setDraftModel] = useState<string | undefined>(() => {
+    try { return localStorage.getItem('ramo-draft-model') || undefined; } catch { return undefined; }
+  });
   useEffect(() => {
-    if (!draftChat) { draftModel.current = undefined; setDraftCwd(''); isolate(false); }
+    if (!draftChat) { setDraftCwd(''); isolate(false); }
   }, [draftChat]);
   const targetId = draftChat ? '__draft' : String(activeChatId);
+  const activeTarget = useRef(targetId);
+  activeTarget.current=targetId;
   const { draft: value, setDraft: setValue, beginSend } = useChatDraft(targetId);
   // What a message sent while Ramo works does: wait for the turn (queue) or
   // join it now (steer).
@@ -46,6 +50,12 @@ export function Composer() {
   const [imageError, setImageError] = useState('');
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelQuery, setModelQuery] = useState('');
+  const [modelRecovery, setModelRecovery] = useState('');
+  const [modelLoading, setModelLoading] = useState(false);
+  const [modelSaving, setModelSaving] = useState(false);
+  const [modelSaveFailed, setModelSaveFailed] = useState(false);
+  const modelCheckPending = useRef(false);
+  useEffect(() => { setModelQuery('');setModelRecovery('');setModelSaveFailed(false);setModelMenuOpen(false); }, [targetId]);
   const [apiDialogOpen, setApiDialogOpen] = useState(false);
   const [registryVersion, setRegistryVersion] = useState(0);
   type PaletteItem = { name: string; description: string; argumentHint?: string; kind: 'prompt' | 'skill' };
@@ -98,7 +108,7 @@ export function Composer() {
           if (pick) (window.RamoState as unknown as { set?: (k: string, v: string) => void } | undefined)?.set?.('Assistant Model', pick.name);
         }
       } catch { /* non-fatal: the picker still works with its defaults */ }
-    });
+    }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -233,7 +243,7 @@ export function Composer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [busy, images, processing]);
 
-  const onSubmit = (event?: FormEvent) => {
+  const onSubmit = async (event?: FormEvent) => {
     event?.preventDefault?.();
     const text = value.trim();
     setSttNote(null);
@@ -265,18 +275,24 @@ export function Composer() {
       return;
     }
     if (!text && images.length === 0 && !api?.pendingDocument) return;
-    const currentModel = (draftChat ? draftModel.current : undefined) ?? api?.modelName?.() ?? String(window.RamoState?.get?.('Assistant Model') ?? '');
-    if (/bonsai/i.test(currentModel)) {
-      showToast('Bonsai2 is the Pet model, not a main chat model. Choose a chat model in Chat settings.');
-      setModelMenuOpen(true);
-      return;
-    }
-    const registryRows = (globalThis as unknown as { __ramoModelRegistry?: Array<{ model?: string; id?: string }> }).__ramoModelRegistry ?? [];
-    const modelKnown = !!currentModel && (registryRows.some((p) => p?.model === currentModel || p?.id === currentModel) || availableModelChoices().some((choice) => choice.name === currentModel));
-    if (!modelKnown) {
-      showToast(currentModel ? `The selected model (“${currentModel}”) is not available. Choose a model in Chat settings.` : 'Choose a model in Chat settings first.');
-      setModelMenuOpen(true);
-      return;
+    const currentModel = (draftChat ? draftModel : undefined) ?? api?.modelName?.() ?? String(window.RamoState?.get?.('Assistant Model') ?? '');
+    if (modelCheckPending.current || modelSaving) return;
+    if (modelSaveFailed) { setModelMenuOpen(true);setModelRecovery('Choose and save a model before sending. Your message is still here.');return; }
+    let choicesNow = availableModelChoices();
+    if (!choicesNow.some(choice=>matchesModelChoice(choice,currentModel))) {
+      modelCheckPending.current=true;setModelLoading(true);
+      try { await refreshApiRegistry(true);choicesNow=availableModelChoices();setRegistryVersion(v=>v+1); }
+      catch { /* Keep the draft and any last-known list. */ }
+      finally { modelCheckPending.current=false;setModelLoading(false); }
+      if (activeTarget.current!==targetId) return;
+      if (!choicesNow.some(choice=>matchesModelChoice(choice,currentModel))) {
+        setModelQuery('');
+        setModelRecovery(currentModel
+          ? `“${currentModel}” is unavailable. Pick another model below, then send again. Your message is still here.`
+          : 'Choose a model below, then send again. Your message is still here.');
+        setModelMenuOpen(true);
+        return;
+      }
     }
     // Attachments belong to THIS message: clear them as it is sent so they can
     // never ride along on the next one, and restore them only if sending failed.
@@ -286,6 +302,7 @@ export function Composer() {
       ...sentImages.map((image) => ({ kind: 'image', name: image.name })),
       ...(sentDocument ? [{ kind: String(sentDocument.kind || 'file'), name: String(sentDocument.name || 'Attachment') }] : []),
     ];
+    clearToast();
     let destination=targetId;
     let finishDraft = beginSend();
     const payload = { TEXT: text, attachment: sentDocument, model: currentModel };
@@ -296,19 +313,21 @@ export function Composer() {
       if (draftChat) {
         await api?.createChatSession?.();
         const created=(api as any)?.engine?.store?.activeChat();
-        if (created) {
-          destination = created.id;
-          if (value) {
-            setValue(value, destination);
-            setValue(current => current === value ? '' : current, targetId);
-            finishDraft = beginSend(destination);
-          }
-          created.memoryIsolation = isolateDraft;
-          created.modelId = currentModel;
-          created.thinking = thinking;
-          if (draftCwd) created.pi = { ...created.pi, mode: 'project', cwd: draftCwd };
-          (api as any).engine.store.save();
+        if (!created || activeTarget.current!==targetId) throw Error('Reopen your draft before sending.');
+        destination=created.id;
+        created.memoryIsolation = isolateDraft;
+        created.thinking = thinking;
+        if (draftCwd) created.pi = { ...created.pi, mode: 'project', cwd: draftCwd };
+        // Keep text in the draft until its model is authoritative. A failed
+        // selection should not leave an empty composer or send on the old model.
+        await window.RamoApplication.selectChatModel(created.id,currentModel);
+        if (value) {
+          setValue(value, destination);
+          setValue(current => current === value ? '' : current, targetId);
+          finishDraft=beginSend(destination);
         }
+        setDraftModel(undefined);
+        try { localStorage.removeItem('ramo-draft-model'); } catch { /* this session still cleared */ }
         isolate(false);
         endDraftChat();
         bumpChat();
@@ -332,7 +351,12 @@ export function Composer() {
           if(chat&&!chat.pendingDocument){chat.pendingDocument=sentDocument;store.save()}
         }
         submitPendingUser('');
-        showToast(error instanceof Error ? error.message : String(error));
+        const note=error instanceof Error ? error.message : String(error);
+        if (activeTarget.current===destination && /selected model is not available|choose an available ramo model|model unavailable:/i.test(note)) {
+          setModelQuery('');setModelMenuOpen(true);
+          setModelRecovery('That model is unavailable. Choose another below. Your message is still here.');
+          void refreshApiRegistry(true).then(() => setRegistryVersion(v=>v+1)).catch(() => {});
+        } else showToast(note);
       })
       .finally(() => bumpChat());
   };
@@ -447,42 +471,27 @@ export function Composer() {
     return () => { observer.disconnect(); mutations.disconnect(); window.removeEventListener('resize', measure); };
   }, []);
 
-  // Anchor either popover above the scope row, with a bounded scroll area.
-  // Re-clamp on resize and as filtering changes its height.
+  // The picker is position:fixed: use viewport coordinates here, not
+  // offsets inside the composer. CSS keeps the panel above the measured
+  // composer and notification, even as either grows.
   useLayoutEffect(() => {
     if (!modelMenuOpen && !paletteOpen) return undefined;
+    const menu = modelMenuOpen ? modelMenuRef.current : paletteMenuRef.current;
+    const chip = modelMenuOpen ? modelChipRef.current : inputRef.current;
+    if (!menu || !chip) return undefined;
     const position = () => {
-      const menu = modelMenuOpen ? modelMenuRef.current : paletteMenuRef.current;
-      const wrap = composerRef.current;
-      const chip = modelMenuOpen ? modelChipRef.current : (wrap?.querySelector<HTMLElement>('.oc-command-chip') ?? inputRef.current);
-      const scope = wrap?.querySelector<HTMLElement>('.oc-scope-chips');
-      if (!menu || !chip || !wrap || !scope) return;
-      const chipRect = chip.getBoundingClientRect();
-      const wrapRect = wrap.getBoundingClientRect();
-      const scopeRect = scope.getBoundingClientRect();
-      const width = menu.getBoundingClientRect().width;
-      // Never cover the welcome Services block (bottom-right) or the core
-      // temperature readout: clamp the right edge left of Services and cap
-      // the height above the temperature readout when either is on screen.
-      const servicesRect = wrap.ownerDocument.querySelector('.oc-welcome-services')?.getBoundingClientRect();
-      const rightLimit = servicesRect && servicesRect.width > 0 ? servicesRect.left - 8 : window.innerWidth - 8;
-      const left = Math.max(8, Math.min(chipRect.right - width, rightLimit - width, window.innerWidth - width - 8));
-      menu.style.left = `${Math.round(left - wrapRect.left)}px`;
+      const anchor = chip.getBoundingClientRect();
+      const { width } = menu.getBoundingClientRect();
+      const left = Math.max(8, Math.min(modelMenuOpen ? anchor.right - width : anchor.left, window.innerWidth - width - 8));
+      menu.style.left = `${Math.round(left)}px`;
       menu.style.right = 'auto';
-      // The scope row hides when it has no buttons; its zero rect must not
-      // become the anchor (that parks the menu a full window height up).
-      const anchorTop = scopeRect.height > 0 ? scopeRect.top : wrapRect.top;
-      const available = Math.max(120, anchorTop - 16);
-      const tempRect = wrap.ownerDocument.querySelector('.oc-core-gpu-temperature')?.getBoundingClientRect();
-      const tempCap = tempRect && tempRect.height > 0 ? anchorTop - tempRect.bottom - 16 : available;
-      const capped = Math.min(480, available, tempCap);
-      menu.style.maxHeight = `${Math.floor(capped >= 120 ? capped : available)}px`;
-      menu.style.bottom = `${Math.round(wrapRect.bottom - anchorTop + 8)}px`;
     };
     position();
+    const resize = new ResizeObserver(position);
+    resize.observe(chip);
     window.addEventListener('resize', position);
-    return () => window.removeEventListener('resize', position);
-  }, [modelMenuOpen, paletteOpen, modelQuery, paletteQuery, palette.length]);
+    return () => { resize.disconnect(); window.removeEventListener('resize', position); };
+  }, [modelMenuOpen, paletteOpen]);
 
   useLayoutEffect(() => { if (inputRef.current) autoGrow(inputRef.current); }, [value]);
 
@@ -493,11 +502,11 @@ export function Composer() {
     node.style.overflowY = node.scrollHeight > 140 ? 'auto' : 'hidden';
   };
 
-  const model = (draftChat ? draftModel.current : undefined) ?? api?.modelName?.() ?? '';
+  const model = (draftChat ? draftModel : undefined) ?? api?.modelName?.() ?? '';
   const registry = (globalThis as unknown as { __ramoModelRegistry?: Array<{ model?: string; id?: string; label?: string; kind?: string; ready?: boolean }> }).__ramoModelRegistry ?? [];
   const registryMatch = registry.find((entry) => entry?.model === model || entry?.id === model);
   const choices = useMemo(() => availableModelChoices(), [registryVersion]);
-  const activeChoice = choices.find((choice) => choice.name === model || choice.id === model);
+  const activeChoice = choices.find(choice => matchesModelChoice(choice,model));
   const modelLabel = activeChoice?.label ?? registryMatch?.label ?? activeChoice?.label ?? (model ? String(model).split('/').pop() : 'Model');
   const thinking = !!api?.liveThinking;
   const ready = value.trim().length > 0 || images.length > 0 || busy;
@@ -532,19 +541,29 @@ export function Composer() {
 
   const toggleModelMenu = () => {
     setPaletteOpen(false);
-    setModelMenuOpen((open) => {
-      if (open) setModelQuery('');
-      return !open;
-    });
-  };
-  const pickModel = (choice: ModelChoice) => {
-    setModelMenuOpen(false);
     setModelQuery('');
-    const apiAny = assistantApi() as unknown as { setVariable?: (name: string, value: string) => void };
-    apiAny.setVariable?.('Assistant Model', choice.name);
-    const chat=(api as any)?.engine?.store?.activeChat();if (draftChat) draftModel.current = choice.name;
-    else if (chat) chat.modelId = choice.name;
-    bumpChat();
+    setModelRecovery('');
+    if (modelMenuOpen) { setModelMenuOpen(false); return; }
+    setModelMenuOpen(true);setModelLoading(true);
+    void refreshApiRegistry(true).then(() => setRegistryVersion(v=>v+1))
+      .catch(() => setModelRecovery('Could not refresh the model list. Reopen Chat settings to try again.'))
+      .finally(() => setModelLoading(false));
+  };
+  const pickModel = async (choice: ModelChoice) => {
+    if (modelSaving) return;
+    const target=targetId;
+    setModelRecovery('');setModelSaving(true);
+    try {
+      if (draftChat) {
+        const selected=choice.id || choice.name;
+        setDraftModel(selected);
+        try { localStorage.setItem('ramo-draft-model',selected); } catch { /* remains selected this session */ }
+      } else await window.RamoApplication.selectChatModel(activeChatId,choice.id || choice.name);
+      if(activeTarget.current===target){setModelSaveFailed(false);setModelMenuOpen(false);setModelQuery('');}
+      bumpChat();
+    } catch(error) {
+      if(activeTarget.current===target){setModelSaveFailed(true);setModelRecovery(error instanceof Error ? error.message : 'Could not save that model. Try again.');}
+    } finally { setModelSaving(false); }
   };
   const openModelSettings = () => {
     setModelMenuOpen(false);
@@ -605,7 +624,10 @@ export function Composer() {
       <button type="button" id="ramo-composer-attach" aria-label="Attach files or images" title="Attach images, video or text files — photos, .txt, .md, .json, .csv, code, logs… (up to 4 images)" onClick={() => filePickerRef.current?.click()} disabled={processing || busy} dangerouslySetInnerHTML={{ __html: ICON_PAPERCLIP }} />
       <button type="button" id="ramo-composer-mic" aria-pressed={sttActive} aria-label={sttActive ? 'Stop speech recognition' : 'Start speech recognition'} onClick={() => void toggleStt()} dangerouslySetInnerHTML={{ __html: ICON_MIC }} />
       <textarea id="ramo-command-input-v180" ref={inputRef} rows={1} placeholder="Ask Ramo…" aria-label="Ask Ramo" spellCheck autoCorrect="on" title="Enter to send · Shift+Enter for a new line · Type / for commands and skills" value={value} onChange={(event) => { const next = event.target.value; setValue(next); autoGrow(event.target); if (/^\/[^\s]*$/.test(next)) { setModelMenuOpen(false); setPaletteOpen(true); setPaletteQuery(next.slice(1)); } else if (paletteOpen && !next.startsWith('/')) setPaletteOpen(false); }} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); onSubmit(); } }} />
-      <button ref={modelChipRef} type="button" className="oc-model-chip oc-chat-settings-button" aria-label="Chat settings" aria-haspopup="dialog" aria-expanded={modelMenuOpen} onClick={toggleModelMenu} dangerouslySetInnerHTML={{ __html: ICON_MORE }} />
+      <button ref={modelChipRef} type="button" className="oc-model-chip oc-chat-settings-button" aria-label="Chat settings" aria-description={model ? `Current model: ${modelLabel}` : 'Choose a model'} title={model ? `Model: ${modelLabel}` : 'Choose a model'} aria-haspopup="dialog" aria-expanded={modelMenuOpen} onClick={toggleModelMenu}>
+        <span className="oc-current-model-label">{model ? modelLabel : 'Choose model'}</span>
+        <span className="oc-chat-settings-icon" aria-hidden="true" dangerouslySetInnerHTML={{ __html: ICON_MORE }} />
+      </button>
       {modelMenuOpen && (() => {
         const q = modelQuery.trim().toLowerCase();
         const filtered = choices.filter((choice) => !q
@@ -614,33 +636,40 @@ export function Composer() {
           || String(choice.details ?? '').toLowerCase().includes(q));
         const local = filtered.filter((choice) => choice.group !== 'api');
         const apiGroup = filtered.filter((choice) => choice.group === 'api');
+        const suggested = modelRecovery ? pickDefaultModelChoice(filtered.filter(choice=>choice.kind!=='api')) : undefined;
         const renderRow = (choice: ModelChoice) => (
-          <div key={choice.name} className={`oc-model-row${(choice.name === model || choice.id === model) ? ' active' : ''}`}>
-            <button type="button" className="oc-model-pick" aria-pressed={choice.name === model || choice.id === model} onClick={() => pickModel(choice)}>
+          <div key={choice.name} className={`oc-model-row${matchesModelChoice(choice,model) ? ' active' : ''}`}>
+            <button type="button" className="oc-model-pick" aria-pressed={matchesModelChoice(choice,model)} disabled={modelSaving} onClick={() => void pickModel(choice)}>
               <strong>{choice.label}</strong>
-              <span>{choice.details || choice.name}</span>
+              <span>{suggested === choice ? 'Suggested · ' : ''}{choice.details || choice.name}</span>
             </button>
             <button type="button" className="oc-model-gear" aria-label={`Model settings — ${choice.label}`} title="Model settings" onClick={openModelSettings} dangerouslySetInnerHTML={{ __html: ICON_GEAR }} />
           </div>
         );
         return (
-          <div ref={modelMenuRef} tabIndex={-1} className="oc-model-choices" role="dialog" aria-label="Chat settings">
-            <WorkspacePicker key={targetId} draftCwd={draftCwd} onDraftChange={setDraftCwd} />
-            {draftChat && <label className="oc-page-field"><input type="checkbox" checked={isolateDraft} onChange={e=>isolate(e.target.checked)}/> Isolate memory</label>}
-            <div className="oc-model-group">Model · {modelLabel}</div>
-            <div className="oc-model-searchwrap">
-              <span className="oc-model-search-icon" dangerouslySetInnerHTML={{ __html: ICON_SEARCH }} />
-              <input className="oc-model-search" autoFocus type="text" spellCheck={false} placeholder="Search models…" aria-label="Search models" value={modelQuery} onChange={(event) => setModelQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setModelMenuOpen(false); } }} />
+          <div ref={modelMenuRef} tabIndex={-1} className="oc-model-choices oc-model-picker" role="dialog" aria-label="Chat settings">
+            <div className="oc-model-picker-scroll" role="region" aria-label="Model options" tabIndex={0}>
+              <WorkspacePicker key={targetId} draftCwd={draftCwd} onDraftChange={setDraftCwd} />
+              {draftChat && <label className="oc-page-field"><input type="checkbox" checked={isolateDraft} onChange={e=>isolate(e.target.checked)}/> Isolate memory</label>}
+              <div className="oc-model-group">Model · {modelLabel}</div>
+              <div className="oc-model-searchwrap">
+                <span className="oc-model-search-icon" dangerouslySetInnerHTML={{ __html: ICON_SEARCH }} />
+                <input className="oc-model-search" autoFocus type="text" spellCheck={false} placeholder="Search models…" aria-label="Search models" value={modelQuery} onChange={(event) => setModelQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setModelMenuOpen(false); } }} />
+              </div>
+              <div className="oc-model-compact-context">
+                <button type="button" onClick={toggleThinking} aria-pressed={thinking}>Thinking {thinking ? 'on' : 'off'}</button>
+                <details><summary>Context {contextInfo.percent}%</summary><p>{contextTitle}</p></details>
+              </div>
+              {local.length > 0 && <div className="oc-model-group">Local</div>}
+              {local.map(renderRow)}
+              {apiGroup.length > 0 && <div className="oc-model-group">API</div>}
+              {apiGroup.map(renderRow)}
+              {modelRecovery && <p className="oc-model-empty" role="status">{modelRecovery}</p>}
+              {modelSaving && <p className="oc-model-empty" role="status">Saving model…</p>}
+              {modelLoading && <p className="oc-model-empty" role="status">Checking models…</p>}
+              {!modelLoading && filtered.length === 0 && <p className="oc-model-empty">{choices.length ? 'No models match that search.' : 'No models found. Open Settings → Setup to connect Ollama or add a cloud model.'}</p>}
+              {!modelLoading && choices.length === 0 && <button type="button" className="oc-model-row" onClick={() => { setModelMenuOpen(false);localStorage.setItem('ramo-settings-section-v1','setup');setPage('system'); }}>Open Setup</button>}
             </div>
-            <div className="oc-model-compact-context">
-              <button type="button" onClick={toggleThinking} aria-pressed={thinking}>Thinking {thinking ? 'on' : 'off'}</button>
-              <details><summary>Context {contextInfo.percent}%</summary><p>{contextTitle}</p></details>
-            </div>
-            {local.length > 0 && <div className="oc-model-group">Local</div>}
-            {local.map(renderRow)}
-            {apiGroup.length > 0 && <div className="oc-model-group">API</div>}
-            {apiGroup.map(renderRow)}
-            {filtered.length === 0 && <p className="oc-model-empty">No matching models</p>}
             <button type="button" className="oc-model-row oc-model-add" onClick={openApiStudio}>
               <strong>Add an API model…</strong>
               <span>A model from a provider you have a key for</span>
@@ -676,14 +705,14 @@ export function Composer() {
         );
       })()}
        {generatingHere && value.trim() && <button type="button" className="oc-shell-button" onClick={()=>onSubmit()}>{queueMode==='steer'?'Steer':'Queue'}</button>}
-      <button type="button" id="ramo-composer-send"  aria-label={generatingHere ? 'Stop' : 'Send'} title={generatingHere ? 'Stop response (Ctrl+Shift+X)' : busy ? 'Send (queues behind the running answer)' : 'Send (Enter)'} onClick={() => generatingHere ? void api?.cancel?.() : onSubmit()} dangerouslySetInnerHTML={{ __html: generatingHere ? ICON_STOP : ICON_SEND }} />
+      <button type="button" id="ramo-composer-send"  aria-label={generatingHere ? 'Stop' : 'Send'} data-action-tip={generatingHere ? 'Stop response (Ctrl+Shift+X)' : busy ? 'Queue for after this answer' : 'Send (Enter)'} aria-description={busy && !generatingHere ? 'Queues behind the running answer' : undefined} aria-keyshortcuts={generatingHere ? 'Control+Shift+X' : 'Enter'} onClick={() => generatingHere ? void api?.cancel?.() : onSubmit()} dangerouslySetInnerHTML={{ __html: generatingHere ? ICON_STOP : ICON_SEND }} />
       <div className="oc-stt-status" data-phase={sttPhase} role="status" hidden={!sttNote}>
         <span className="oc-stt-dot" aria-hidden="true" />
         <span className="oc-stt-message">{sttNote}</span>
         {sttActive ? <button type="button" className="oc-stt-stop" onClick={() => void stopStt()}>Stop</button> : null}
       </div>
       {apiDialogOpen && createPortal(
-        <ApiModelDialog onClose={() => { setApiDialogOpen(false); void refreshApiRegistry(true).then(() => setRegistryVersion((v) => v + 1)); }} />,
+        <ApiModelDialog onClose={() => { setApiDialogOpen(false); void refreshApiRegistry(true).then(() => setRegistryVersion((v) => v + 1)).catch(() => {}); }} />,
         document.body,
       )}
     </div>

@@ -1,6 +1,8 @@
+import { modelPresets } from './fixtures/model-presets.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -82,7 +84,7 @@ class TestWorker extends EventEmitter{
  }
 }
 test('100 interleaved HTTP turns, selection, stale settings, targeting, steering and abort',async()=>{
- const worker=new TestWorker(),root=temp(),token=randomUUID(),gateway=createRamoWeb({dataDir:root,token,service:worker});
+ const worker=new TestWorker(),root=temp(),token=randomUUID(),gateway=createRamoWeb({modelPresets,dataDir:root,token,service:worker});
  const {server,tasks}=gateway;
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  const info={port:server.address().port,token};
@@ -138,7 +140,7 @@ test('manual recovery resumes the original chat once, leaving unrelated work int
  upsertEntries(root,[{id,title:'original',model:'fast',cwd:root,mode:'project'},{id:B,title:'other',model:'fast',cwd:root}]);
  for(const chatId of [id,B])q.submit({source:'web',text:'resume this',model:'fast',cwd:root,chatId,payload:{text:'resume this'}},()=>new Promise(()=>{}));
  await wait(2);q.shutdown();
- const gateway=createRamoWeb({dataDir:root,token,service:worker}),{server,tasks}=gateway;
+ const gateway=createRamoWeb({modelPresets,dataDir:root,token,service:worker}),{server,tasks}=gateway;
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  try{
   const task=tasks.list().find(t=>t.chatId===id),route='/api/tasks/'+task.id+'/resume';
@@ -188,7 +190,7 @@ test('Feed starts Basalt inside its queued job and shares the loading stage', as
   requireReady(){assert.fail('The report must start Basalt rather than require it upfront')},
   close(){},
  };
- const gateway=createRamoWeb({dataDir:root,token,service:new TestWorker(),basaltLifecycle});
+ const gateway=createRamoWeb({modelPresets,dataDir:root,token,service:new TestWorker(),basaltLifecycle});
  const {server,tasks}=gateway;
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  const info={port:server.address().port,token};
@@ -206,4 +208,81 @@ test('Feed starts Basalt inside its queued job and shares the loading stage', as
   assert.equal(result.status,'error');
   assert.equal(tasks.get(id).status,'cancelled');
  }finally{server.closeAllConnections();server.close();gateway.attachments.cleanup();gateway.unboundLauncher.close()}
+});
+
+
+test('public gateway uses saved arbitrary Ollama tag and port, then reconciles one accepted phone turn', async () => {
+  const root=temp(), dataDir=path.join(root,'work'), token=randomUUID(), worker=new TestWorker();
+  const config=path.join(root,'api-providers.json');
+  const localTag='example-model:1b';
+  const ollama=http.createServer((_req,res)=>{
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({models:[{name:localTag}]}));
+  });
+  await new Promise(resolve=>ollama.listen(0,'127.0.0.1',resolve));
+  const port=ollama.address().port;
+  const code='test-pairing-code-only';
+  fs.writeFileSync(config,JSON.stringify({version:1,providers:[],setup:{tiers:{fast:localTag},complete:true,ollamaPort:port},webPhone:{token:code}}));
+  const gateway=createRamoWeb({dataDir,token,service:worker});
+  const phone=http.createServer((req,res)=>{req.phone=true;gateway.server.emit('request',req,res);});
+  await Promise.all([new Promise(resolve=>gateway.server.listen(0,'127.0.0.1',resolve)),new Promise(resolve=>phone.listen(0,'127.0.0.1',resolve))]);
+  const desktop={port:gateway.server.address().port,token};
+  const url='http://127.0.0.1:'+phone.address().port;
+  const request=(route,body,cookie,origin)=>fetch(url+'/api/'+route,{
+    headers:{...(body?{'Content-Type':'application/json'}:{}),...(cookie?{Cookie:cookie}:{}),...(origin?{Origin:origin}:{})},
+    ...(body?{method:'POST',body:JSON.stringify(body)}:{})
+  });
+  try {
+    const models=await connect(desktop,'/api/desktop',{method:'models'});
+    // The configured tag is always first/resolved. Personal builds also
+    // append their preset engine rows after configured models; public
+    // builds (no private bench table) expose configured models only.
+    const {fileURLToPath}=await import('node:url');
+    const hasPresets=fs.existsSync(path.join(path.dirname(fileURLToPath(import.meta.url)),'..','src','runtime','self-eval-pc-models.cjs'));
+    if(hasPresets) assert.deepEqual([models[0].id,models[0].port],['ollama:'+localTag,port]);
+    else assert.deepEqual(models.map(m=>[m.id,m.port]),[['ollama:'+localTag,port]]);
+    assert.ok(models.every(m=>m.endpoint.startsWith('http://127.0.0.1:')));
+    assert.equal((await request('bootstrap')).status,401);
+    assert.equal((await request('bootstrap?token='+code)).status,401);
+    assert.equal((await request('phone/session',{code},null,'https://example.com')).status,403);
+    const login=await request('phone/session',{code});
+    assert.equal(login.status,200);
+    const issued=login.headers.get('set-cookie');
+    assert.match(issued,/HttpOnly; SameSite=Strict/);
+    assert.ok(!issued.includes(code));
+    const cookie=issued.split(';')[0];
+    const boot=await (await request('bootstrap',undefined,cookie)).json();
+    assert.equal(boot.models[0].ready,true);
+    assert.equal(boot.chats.find(c=>c.id===boot.activeId).model,models[0].id);
+    const created=await (await request('chat/new',{model:models[0].id},cookie)).json();
+    const payload={requestId:'phone-message-1',chatId:created.chat.id,text:'hold'};
+    const controller=new AbortController();
+    const losing=fetch(url+'/api/chat',{method:'POST',body:JSON.stringify(payload),headers:{'Content-Type':'application/json',Cookie:cookie},signal:controller.signal});
+    const rejected=assert.rejects(losing,/abort/i);
+    for(let i=0;i<100&&!worker.release;i++)await wait(5);
+    assert.ok(worker.release);
+    controller.abort();await rejected;
+    const delivery=()=>request('chat/delivery?'+new URLSearchParams({chatId:payload.chatId,requestId:payload.requestId}),undefined,cookie).then(r=>r.json());
+    assert.equal((await delivery()).task.status,'running');
+    worker.release();
+    const response=await request('chat',payload,cookie);
+    assert.equal(response.status,200);
+    const result=await response.json();
+    assert.equal((await delivery()).task.id,result.taskId);
+    assert.equal(worker.calls.filter(([,text])=>text==='hold').length,1);
+    fs.writeFileSync(config,JSON.stringify({version:1,providers:[{id:'cloud',name:'Cloud test',model:'test-model',provider:'openai'}],setup:{tiers:{fast:'api:cloud'},complete:true},webPhone:{token:'changed-code'}}));
+    assert.equal((await request('bootstrap',undefined,cookie)).status,401);
+    const cloud=await connect(desktop,'/api/desktop',{method:'models'});
+    assert.equal(cloud[0].id,'api:cloud');
+    assert.equal(cloud[0].tier,'fast');
+    const phoneCloud=await request('phone/session',{code:'changed-code'});
+    const nextCookie=phoneCloud.headers.get('set-cookie').split(';')[0];
+    const cloudChat=await (await request('chat/new',{model:'api:cloud'},nextCookie)).json();
+    const cloudReply=await (await request('chat',{chatId:cloudChat.chat.id,text:'Cloud works as a model profile'},nextCookie)).json();
+    assert.equal(cloudReply.messages[0].text,cloudChat.chat.id);
+  } finally {
+    worker.release?.();
+    for (const server of [phone,gateway.server,ollama]) { server.closeAllConnections();server.close(); }
+    gateway.attachments.cleanup();gateway.unboundLauncher.close();
+  }
 });

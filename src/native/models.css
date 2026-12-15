@@ -42,3 +42,9 @@ button.secondary:hover{background:#3a4245}
 .logs{background:#202326;color:#c2cbd0}
 button:focus-visible,input:focus-visible,select:focus-visible{outline-color:#9bbdb9}
 a{color:#a4c9c7}
+
+.header-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}
+.new{display:block}
+.new summary{cursor:pointer;font-weight:600}
+.new .addrow{margin-top:10px;flex-wrap:wrap}
+@media(max-width:630px){header{flex-wrap:wrap;gap:12px}.header-actions{width:100%}}

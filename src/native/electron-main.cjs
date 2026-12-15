@@ -2,6 +2,7 @@
 
 const {app, BrowserWindow, Menu, session, shell, screen, dialog, ipcMain, net} = require('electron');
 const {configureSpellcheck, attachSpellcheckContextMenu} = require('./spellcheck.cjs');
+const {managerBounds} = require('./desktop-window-ui.cjs');
 
 // Spellcheck diagnostics: one line per startup so a missing underline can be
 // traced from the session's real state after a restart instead of guessed at.
@@ -250,11 +251,20 @@ const createProjectWindow = (url) => {
 
   }
 
-  window.loadURL(url);
-
-  window.show();
-
+  if (url) {
+    window.loadURL(url).catch((error) => reportProjectLoadFailure(error));
+    window.show();
+  }
+  return window;
 };
+
+function reportProjectLoadFailure(error) {
+  // Normal navigation can cancel an earlier load; only real failures need a dialog.
+  if (error?.code === 'ERR_ABORTED') return;
+  console.error('[Ramo startup]', error);
+  dialog.showErrorBox('Ramo couldn’t open', 'Make sure you extracted the entire Ramo folder before opening Ramo.exe, then try again.');
+}
+
 
 
 
@@ -482,27 +492,41 @@ function openModelManager() {
 
   if (modelWindow && !modelWindow.isDestroyed()) { modelWindow.show(); modelWindow.focus(); return; }
 
-  modelWindow = new BrowserWindow({
-
-    title:'Ramo — Local Models', width:980, height:820, minWidth:650, minHeight:500,
-
-    backgroundColor:'#1f2123', show:false, parent:projectWindow||undefined,
-
-    webPreferences: {sandbox:true,contextIsolation:true,nodeIntegration:false,
-
-      preload:path.resolve(__dirname,'preload-models.js')}
-
+  const parent = projectWindow && !projectWindow.isDestroyed() ? projectWindow : undefined;
+  const bounds = parent?.getBounds();
+  const display = bounds ? screen.getDisplayMatching(bounds) : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const win = modelWindow = new BrowserWindow({
+    title: 'Ramo · Advanced model settings', ...managerBounds(display.workArea, bounds),
+    backgroundColor: '#1f2123', show: false, parent,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false,
+      preload: path.resolve(__dirname, 'preload-models.js') }
   });
-
-  installWindowLinkPolicy(modelWindow.webContents);
-
-  modelWindow.removeMenu();
-
-  modelWindow.loadFile(path.resolve(__dirname,'models.html'));
-
-  modelWindow.once('ready-to-show',()=>{if(modelWindow && !modelWindow.isDestroyed())modelWindow.show();});
-
-  modelWindow.on('closed',()=>{modelWindow=null;});
+  installWindowLinkPolicy(win.webContents);
+  win.removeMenu();
+  const dismiss = () => { if (!win.isDestroyed()) win.close(); };
+  const parentFocused = () => { if (!win.isDestroyed() && win.isVisible()) dismiss(); };
+  // Focusing the main app dismisses the tool window. Unlike a blur handler,
+  // this won't close it during Alt+Tab or while a Windows file picker is open.
+  win.once('ready-to-show', () => {
+    if (win.isDestroyed()) return;
+    win.show();
+    parent?.on('focus', parentFocused);
+  });
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown' && input.key === 'Escape') {
+      event.preventDefault();
+      dismiss();
+    }
+  });
+  win.on('closed', () => {
+    parent?.removeListener('focus', parentFocused);
+    if (modelWindow === win) modelWindow = null;
+  });
+  win.loadFile(path.resolve(__dirname, 'models.html')).catch((error) => {
+    console.error('[Ramo model settings]', error);
+    dismiss();
+    dialog.showErrorBox('Model settings couldn’t open', 'You can still select a model in Settings → Setup. If the problem keeps happening, extract the full Ramo download again.');
+  });
 
 }
 
@@ -521,6 +545,15 @@ function isManagerSender(event) {
     event.sender.getURL()===new URL('./models.html',resourcesURL).href;
 
 }
+
+ipcMain.handle('ramo:system:data-folder', async (event, open = false) => {
+  if (!isProjectSender(event)) throw Error('Not authorized');
+  const folder = app.getPath('userData');
+  if (open === true && await shell.openPath(folder)) {
+    throw Error('Ramo couldn’t open the data folder. Copy the path into File Explorer instead.');
+  }
+  return folder;
+});
 
 ipcMain.handle('ramo:system:snapshot', async event=>{
 
@@ -635,22 +668,7 @@ ipcMain.handle('ramo:models:summary', async event=>{
 
   if(!isProjectSender(event)) throw Error('Not authorized');
 
-  const profiles=await manager.status();
-  const rows=profiles.map(({id,title,model,kind,port,online,ownership,canStop,endpoint,ready,state,modelState,context,startup,detail})=>({id,title,model,kind,port,online,ownership,canStop,endpoint,ready,state,modelState,context,startup,detail}));
-  // Pinned local tiers are visible even when Ollama is stopped: no discovery.
-  const tiers=(()=>{try{return apiProviders?.setup?.()?.tiers||{};}catch{return {};}})();
-  for(const [tier,label] of [['fast','Fast'],['smart','Smart']]){
-    const name=String(tiers[tier]||'').trim();
-    if(!name||name.startsWith('api:'))continue;
-    if(rows.some(row=>row.model===name))continue;
-    rows.push({id:'ollama:'+name,title:label,label,tier,model:name,kind:'ollama',port:11434,online:false,ownership:'Pinned',canStop:false,endpoint:'http://127.0.0.1:11434',ready:false,state:'Pinned',modelState:'',context:65536,startup:null,detail:'Pinned local model'});
-  }
-  const superName=String(tiers.superSmart||'').trim();
-  if(superName&&!superName.startsWith('api:')){
-    const configured=rows.find(row=>row.id===superName||row.model===superName);
-    if(configured){if(configured.id!=='qwen4'){configured.title='Super Smart';configured.label='Super Smart';}configured.tier='superSmart';}
-  }
-  return rows;
+  return petWorkApi?.models?.() ?? manager.status();
 
 });
 
@@ -680,12 +698,54 @@ ipcMain.handle('ramo:setup:ollama-library',event=>{
   return shell.openExternal('https://ollama.com/library');
 });
 
-ipcMain.handle('ramo:setup:ollama-start',async event=>{
+let starterDownload = null;
+ipcMain.handle('ramo:setup:pull-starter', async (event, port) => {
+  if (!isProjectSender(event)) throw Error('Not authorized');
+  if (starterDownload) throw Error('A starter model download is already running.');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Enter a valid Ollama port.');
+  const controller = new AbortController();
+  starterDownload = { controller, sender: event.sender };
+  try {
+    if (!(await manager.listOllamaModels(port)).online) throw Error('Start Ollama before downloading a model.');
+    const { pullStarterModel, STARTER_MODEL } = require('./quick-start.cjs');
+    await pullStarterModel(port, {
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30 * 60 * 1000)]),
+      onProgress: (progress) => {
+        if (!event.sender.isDestroyed()) event.sender.send('ramo:setup:pull-progress', progress);
+      },
+    });
+    return STARTER_MODEL;
+  } catch (error) {
+    if (controller.signal.aborted) throw Error('Download cancelled. You can download again.');
+    throw error;
+  } finally {
+    starterDownload = null;
+  }
+});
+ipcMain.handle('ramo:setup:cancel-pull', (event) => {
+  if (!isProjectSender(event)) throw Error('Not authorized');
+  if (starterDownload?.sender === event.sender) starterDownload.controller.abort();
+});
+ipcMain.handle('ramo:setup:test-local', async (event, port, model) => {
+  if (!isProjectSender(event)) throw Error('Not authorized');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Enter a valid Ollama port.');
+  const inventory = await manager.listOllamaModels(port);
+  if (!inventory.online || !inventory.models.some((row) => row.name === model)) {
+    throw Error('Ollama is not running or this model is not installed. Check again, then try the test.');
+  }
+  await require('./quick-start.cjs').testLocalModel(port, model);
+});
+
+ipcMain.handle('ramo:setup:ollama-start',async (event, requestedPort)=>{
   if(!isProjectSender(event))throw Error('Not authorized');
-  await manager.start('ollama');
+  const port=requestedPort??apiProviders?.setup?.().ollamaPort??11434;
+  if(!Number.isInteger(port)||port<1||port>65535)throw Error('Enter a port number from 1 to 65535.');
+  const existing=await manager.listOllamaModels(port);
+  if(existing.online)return existing;
+  await manager.start('ollama',{port});
   const deadline=Date.now()+30000;
-  while(Date.now()<deadline){const status=await manager.listOllamaModels();if(status.online)return status;await new Promise(resolve=>setTimeout(resolve,400));}
-  throw Error('Ollama was launched but its API did not answer on 127.0.0.1:11434. Check its host/port settings.');
+  while(Date.now()<deadline){const status=await manager.listOllamaModels(port);if(status.online)return status;await new Promise(resolve=>setTimeout(resolve,400));}
+  throw Error('Ollama did not respond on port '+port+'. Open Ollama from the Windows Start menu and check again.');
 });
 
 ipcMain.handle('ramo:api-providers:save',async(event,profile)=>{
@@ -734,10 +794,7 @@ ipcMain.handle('ramo:api-providers:known-clear',async(event,provider)=>{
   return apiProviders.knownStatus();
 });
 
-// Settings → Connections: Discord / Email / Phone sections of the same
-// local config file. Saves re-read the file fresh and touch only the named
-// section; the provider cache is reloaded around the write so neither side
-// can clobber the other. Status never carries secret values.
+// Connection and provider writes share one fresh, serialized settings transaction.
 ipcMain.handle('ramo:integrations:status',event=>{
   if(!isProjectSender(event))throw Error('Not authorized');
   if(!apiProviders)throw Error('Settings storage is not ready.');
@@ -747,10 +804,7 @@ ipcMain.handle('ramo:integrations:status',event=>{
 ipcMain.handle('ramo:integrations:save',async(event,patch)=>{
   if(!isProjectSender(event))throw Error('Not authorized');
   if(!apiProviders)throw Error('Settings storage is not ready.');
-  apiProviders.reload();
-  const status=integrations.saveIntegrations(apiProviders.filePath,patch||{});
-  apiProviders.reload();
-  return status;
+  return integrations.saveIntegrations(apiProviders.filePath,patch||{});
 });
 
 ipcMain.handle('ramo:integrations:test-discord',async event=>{
@@ -810,6 +864,10 @@ ipcMain.handle('ramo:open-manager', event=>{
 
 });
 
+ipcMain.on('ramo:close-model-manager', (event) => {
+  if (isManagerSender(event) && event.senderFrame === event.sender.mainFrame) modelWindow.close();
+});
+
 const actions={
 
   status:()=>manager.status(),
@@ -822,7 +880,7 @@ const actions={
 
   stop:id=>manager.stop(id),
 
-  wake:id=>manager.wake(id),
+  wake:(id,model)=>manager.wake(id,model),
 
   choose:(id,type)=>manager.choose(id,type,modelWindow),
 
@@ -2385,9 +2443,21 @@ app.on('window-all-closed', () => {
     }
   }
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
   configureSpellcheck(session.defaultSession, spellLog);
-  manager = new ModelManager();
+  const mainWindow = createProjectWindow();
+  try { await mainWindow.loadFile(path.resolve(__dirname, 'startup.html')); }
+  catch (error) { if (mainWindow.isDestroyed()) return; console.error('[Ramo startup screen]', error.message); }
+  if (mainWindow.isDestroyed()) return;
+  mainWindow.show();
+
+  manager = new ModelManager({
+    getOllamaPort: () => apiProviders?.setup?.().ollamaPort,
+    getOllamaModel: () => {
+      const tiers=apiProviders?.setup?.().tiers || {};
+      return [tiers.fast,tiers.smart,tiers.superSmart].find(name=>name&&!name.startsWith('api:')) || '';
+    },
+  });
 
   apiProviders = new RamoApiProviders({filePath:path.join(app.getPath('userData'),'api-providers.json'),fetchImpl:createElectronFetch(net)});
 
@@ -2746,8 +2816,8 @@ app.on('window-all-closed', () => {
     if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('pet:settings', { ...petSettings });
     return { ...petSettings, voices: [...VOICES], languages: [...LANGUAGES], currentVoice: pocketVoice ? pocketVoice.config.voice : (petSettings.voice || 'michael') };
   });
-  createProjectWindow(defaultProjectURL);
-  if (projectWindow) projectWindow.on('closed', () => { try { petStopTrigger(); petStopKeepHot(false); destroyPetWindow(); } catch (_) {} });
+  void mainWindow.loadURL(defaultProjectURL).catch((error) => { if (!mainWindow.isDestroyed()) reportProjectLoadFailure(error); });
+  mainWindow.on('closed', () => { try { petStopTrigger(); petStopKeepHot(false); destroyPetWindow(); } catch (_) {} });
   // Tray for manual control.
   try {
     const { Tray, Menu } = require('electron');
@@ -2766,5 +2836,5 @@ app.on('window-all-closed', () => {
 
   if(pocketVoice.config.enabled)pocketVoice.ensure().catch(error=>console.warn("[Ramo Pocket]",error.message));
 
-});
+}).catch(reportProjectLoadFailure);
 

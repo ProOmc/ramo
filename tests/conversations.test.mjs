@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  attemptPartialText, chatExportFilename, chatStamp, chatTitle, filterAndSortChats,
+  attemptPartialText, chatExportFilename, chatMessageCount, chatStamp, chatTitle, filterAndSortChats,
   hasChatContent, markdownForChat, relativeChatDate, sameText, transcriptMatches,
   messageStamp, messageTimestamp,
 } from '../build/conversations.js';
@@ -132,4 +132,13 @@ test('the partial matches saved text even when separators differ', () => {
   assert.equal(sameText('first.\n\nSecond paragraph.', 'first.Second paragraph.'), true);
   assert.equal(sameText('', 'anything'), false);
   assert.equal(sameText('unrelated', 'text'), false);
+});
+
+test('sidebar message count counts visible sides of each completed or partial turn', () => {
+  const first = { user: 'Hello', assistant: 'Hi!' };
+  assert.equal(chatMessageCount([first]), 2);
+  assert.equal(chatMessageCount([first, { user: 'Again', assistant: 'Sure' }]), 4);
+  assert.equal(chatMessageCount([first, { user: 'Another question' }]), 3);
+  assert.equal(chatMessageCount([{ attachments: [{kind:'images'}] }, { assistant: 'A note' }, {}]), 2);
+  assert.equal(chatMessageCount([]), 0);
 });

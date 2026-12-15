@@ -9,6 +9,7 @@ const { spawn } = require('child_process');
 const { app, dialog, BrowserWindow } = require('electron');
 const {contextPlan,inspectMemory}=require('./work/context.cjs');
 const {findProjector,findQwenModel,projectorArgs,tunedQwenOptions}=require('./work/vision.cjs');
+const {ollamaPort,modelNameKey,readOllamaInventory}=require('./work/ollama-inventory.cjs');
 const {writePreset}=require('./work/llama-preset.cjs');
 const {llamaLaunchArgs}=require('./work/llama-args.cjs');
 const {matchesModelRow}=require('./model-alias.js');
@@ -70,6 +71,8 @@ function request(port, urlPath, opts={}) {
 
 class ModelManager {
   constructor(options={}){
+    this.getOllamaPort = options.getOllamaPort || (() => 11434);
+    this.getOllamaModel = options.getOllamaModel || (() => '');
     this.configFile = path.join(app.getPath('userData'), 'ramo-models.json');
     this.managed = new Map();
     this.logs = new Map();
@@ -143,6 +146,7 @@ class ModelManager {
     const o=this.overrides[id]||{};
     // Only specifically configurable fields may be changed.
     const p={...raw,...(id==='qwen36'?tunedQwenOptions(o.exe||raw.exe):{}),...o};
+    if(p.kind==='ollama'){p.port=ollamaPort(this.getOllamaPort());p.model=readText(this.getOllamaModel());}
     if(this.runtimeContexts.has(id))p.context=this.runtimeContexts.get(id);
     if(id==='qwen36'&&!p.modelPath)p.modelPath=existingQwenBlob()||findQwenModel();
     if(id==='qwen36'){p.mmprojPath=p.mmprojPath||findProjector(p.modelPath);p.vision=!!p.mmprojPath&&isGGUF(p.mmprojPath);}
@@ -180,32 +184,15 @@ class ModelManager {
     }
   }
   async listOllamaModels(port){
-    const profile=this.get('ollama'),selectedPort=clampInt(port,1,65535,profile.port);
-    try{
-      const response=await request(selectedPort,'/api/tags',{timeout:4500});
-      if(response.status!==200||!Array.isArray(response.body?.models))throw Error('Ollama did not return a model list');
-      const found=new Map();
-      for(const m of response.body.models.slice(0,512)){
-        const name=readText(m?.name||m?.model);
-        if(!name||name.length>180||/[\x00-\x1f\x7f\s]/.test(name))continue;
-        if(!found.has(name))found.set(name,{
-          name,
-          family:readText(m?.details?.family).slice(0,80),
-          parameters:readText(m?.details?.parameter_size).slice(0,40),
-          quantization:readText(m?.details?.quantization_level).slice(0,40),
-          size:Number.isFinite(Number(m?.size))?Math.max(0,Number(m.size)):null
-        });
-      }
-      return {online:true,port:selectedPort,models:[...found.values()].sort((x,y)=>x.name.localeCompare(y.name,undefined,{numeric:true})),error:''};
-    }catch(err){
-      const detail=readText(err?.message).slice(0,180);
-      return {online:false,port:selectedPort,installed:fs.existsSync(profile.exe),models:[],error:'No Ollama API response on 127.0.0.1:'+selectedPort+'. Start Ollama or check its host/port. '+(detail?'('+detail+')':'')};
-    }
+    const profile=this.get('ollama');
+    const result=await readOllamaInventory(port ?? profile.port);
+    return {...result,installed:fs.existsSync(profile.exe)};
   }
   async status(){
     return Promise.all(this.profiles().map(async p=>{
       const running=this.managed.get(p.id);
-      const probe=await this.probe(p);
+      const inventory=p.kind==='ollama'?await this.listOllamaModels(p.port):null;
+      const probe=inventory?{online:inventory.online,ready:inventory.online,detail:inventory.error||inventory.models.length+' installed'}:await this.probe(p);
       // A fitted launch may have chosen a different context than the profile asks for.
       if(probe.context&&probe.online)this.runtimeContexts.set(p.id,probe.context);
       const active=!!running&&running.exitCode===null&&!running.killed;
@@ -213,7 +200,7 @@ class ModelManager {
       const unavailable=probe.online&&probe.ready&&!ready;
       const state=probe.online?(probe.ready?(modelState==='loaded'?'Model loaded':unavailable?'Model '+modelState:'API ready'):'Alias mismatch'):active?'Loading':fs.existsSync(p.exe)&&(p.kind==='ollama'||isGGUF(p.modelPath)||fs.existsSync(p.preset||'')||(p.kind==='basalt'&&fs.existsSync(p.config||'')))?'Installed · stopped':'Needs configuration';
       const detail=unavailable?'Configured alias '+p.model+' reports '+modelState+'. '+(['failed','error'].includes(modelState)?'Inspect server logs in Local Models, then retry Start model.':'Use Start model to load it or wait for loading to finish.'):probe.detail;
-      return {id:p.id,title:p.title,kind:p.kind,port:p.port,model:p.model,context:probe.context||p.context||null,gpu:p.gpu||'all',cpuMoe:!!p.cpuMoe,flash:p.flash!==false,kv:p.kv||'q8_0',threads:p.threads||8,preset:p.preset||'',
+      return {id:p.id,title:p.title,kind:p.kind,port:p.port,model:p.model,installedModels:inventory?.models.map(m=>m.name),context:probe.context||p.context||null,gpu:p.gpu||'all',cpuMoe:!!p.cpuMoe,flash:p.flash!==false,kv:p.kv||'q8_0',threads:p.threads||8,preset:p.preset||'',
         startup:this.startups.get(p.id)?.summary||null,
         online:probe.online,occupied:!!probe.occupied,detail,
         ready,modelState,aliases:probe.aliases||[],state,
@@ -248,6 +235,7 @@ class ModelManager {
     const p=this.get(id);
     const changes={};
     if('model' in values){
+      if(p.kind==='ollama')throw new Error('Choose your Ollama models in Settings → Setup.');
       if(p.kind==='bonsai')throw new Error('Bonsai alias is fixed by its router preset');
       const model=readText(values.model);
       if(!modelSlug.test(model))throw new Error('Invalid model alias');
@@ -319,6 +307,7 @@ class ModelManager {
   }
   async _startProcess(id,options={}){
     const p=this.get(id);
+    if(p.kind==='ollama' && options.port !== undefined) p.port=ollamaPort(options.port);
     const probe=await this.probe(p);
     if(options.signal?.aborted)throw new Error('Model startup cancelled');
     if(probe.online){this.log(id,'Using existing server on port '+p.port+'; not spawning another.');return {message:'Already running; Ramo will use the existing service.'};}
@@ -358,7 +347,7 @@ class ModelManager {
     }
     let exe=p.exe,args=[];
     if(p.kind==='ollama'){
-      if(!fs.existsSync(exe))throw new Error('Ollama not detected at '+exe+'. Launch Ollama normally first.');
+      if(!fs.existsSync(exe))throw new Error('Ollama isn’t installed in the expected location. Open Ollama from the Windows Start menu, or install it in Settings → Setup.');
       args=['serve'];
     } else if(p.kind==='bonsai'){
       if(!fs.existsSync(exe))throw new Error('PrismML llama-server.exe is missing: '+exe);
@@ -396,7 +385,7 @@ class ModelManager {
         args=launchArgs;
       }
     }
-    const child=spawn(exe,args,{cwd:p.kind==='script'?path.dirname(p.loaderPath):p.kind==='basalt'?path.dirname(p.config):path.dirname(exe),windowsHide:true,shell:false,stdio:['ignore','pipe','pipe'],...(p.kind==='basalt'?{env:{...process.env,PATH:path.dirname(p.python)+path.delimiter+(process.env.PATH||'')}}:{})});
+    const child=spawn(exe,args,{cwd:p.kind==='script'?path.dirname(p.loaderPath):p.kind==='basalt'?path.dirname(p.config):path.dirname(exe),windowsHide:true,shell:false,stdio:['ignore','pipe','pipe'],...(p.kind==='basalt'?{env:{...process.env,PATH:path.dirname(p.python)+path.delimiter+(process.env.PATH||'')}}:p.kind==='ollama'?{env:{...process.env,OLLAMA_HOST:'127.0.0.1:'+p.port}}:{})});
     this.managed.set(id,child);
     this.log(id,'Starting '+path.basename(exe)+' on 127.0.0.1:'+p.port+' (PID '+child.pid+')');
     for(const stream of [child.stdout,child.stderr]){
@@ -488,14 +477,20 @@ class ModelManager {
     try{endProcess(child);}catch(e){throw new Error('Could not stop process: '+e.message);}
     return {message:'Stop requested'};
   }
-  async wake(id){
+  async wake(id, requestedModel){
     const p=this.get(id);
-    if(!(await this.probe(p)).online)throw new Error('Start the server first.');
     if(p.kind==='ollama'){
-      const r=await request(p.port,'/api/generate',{method:'POST',timeout:300000,body:{model:p.model,prompt:'',stream:false,keep_alive:'10m'}});
-      if(r.status>=400)throw new Error(`Ollama returned HTTP ${r.status}: ${JSON.stringify(r.body).slice(0,200)}`);
-      return {message:'Ollama model loaded: '+p.model};
+      const selected=readText(requestedModel || p.model);
+      if(!selected)throw new Error('Choose an installed model to load, or select one in Settings → Setup.');
+      const inventory=await this.listOllamaModels(p.port);
+      if(!inventory.online)throw new Error('Open Ollama first, then choose a model to load.');
+      const installed=inventory.models.find(row=>modelNameKey(row.name)===modelNameKey(selected));
+      if(!installed)throw new Error('That model is not installed. Choose another from the list.');
+      const r=await request(p.port,'/api/generate',{method:'POST',timeout:300000,body:{model:installed.name,prompt:'',stream:false,keep_alive:'10m'}});
+      if(r.status>=400)throw new Error('Ollama could not load '+installed.name+'. Try a smaller model or close other apps.');
+      return {message:'Loaded '+installed.name+'.'};
     }
+    if(!(await this.probe(p)).online)throw new Error('Start the server first.');
     if(p.kind==='bonsai'){
       const r=await request(p.port,'/v1/chat/completions',{method:'POST',timeout:300000,body:{model:'bonsai2',messages:[{role:'user',content:'Reply READY.'}],stream:false,max_tokens:48,reasoning_effort:'none'}});
       if(r.status>=400)throw new Error(`Bonsai returned HTTP ${r.status}: ${JSON.stringify(r.body).slice(0,250)}`);

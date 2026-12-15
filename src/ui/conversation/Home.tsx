@@ -173,6 +173,7 @@ export function HomePage() {
   // without separators, so the answer check and the text match live in one
   // tested helper (attemptPartialText).
   const attemptPartial = attemptPartialText(messages, attempt);
+  const attemptError = attemptState === 'failed' ? String(attempt?.error || 'The model couldn’t answer. Try again or switch models.') : '';
   const empty = messages.length === 0 && !(busy && liveHere) && !(inFlightUser && (!sessionChatId || liveHere)) && !(liveHere && (liveText || liveThinking));
   const liveRun = (assistantApi() as { session?: { turn?: { activity?: ActivityRun } } } | undefined)?.session?.turn?.activity;
   const liveRows = liveRun ? gatherInlineRuns(activeChatId, messages, liveRun) : [];
@@ -182,9 +183,18 @@ export function HomePage() {
 
   return (
     <div className="ramo-chat-shell">
-      <div className="oc-chat-workspace-bar"><div className="ramo-chat-title"><strong>{(chat && chat.title && messages.length) ? chatTitle(chat) : 'Ramo'}</strong></div><CoreReadout reading={core} open={coreOpen} onToggle={() => setCoreOpen(!coreOpen)} /></div>
+      <div className="oc-chat-workspace-bar">
+        <div className="ramo-chat-title"><strong>{(chat && chat.title && messages.length) ? chatTitle(chat) : 'Ramo'}</strong></div>
+        <div className="oc-chat-workspace-actions">
+          {messages.length > 0 ? (
+            <button type="button" className="oc-transcript-find" title="Search this conversation (Ctrl+F)" aria-label="Search this conversation" aria-expanded={searchOpen} onClick={() => { setSearchOpen((open) => !open); if (!searchOpen) window.setTimeout(() => searchRef.current?.focus(), 0); }}>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="10.6" cy="10.6" r="6.4"/><path d="m15.2 15.2 5 5"/></svg>
+            </button>
+          ) : null}
+          <CoreReadout reading={core} open={coreOpen} onToggle={() => setCoreOpen(!coreOpen)} />
+        </div>
+      </div>
       {coreOpen && <Core {...core} />}
-      {messages.length > 0 ? <button type="button" className="oc-transcript-find" title="Search this conversation (Ctrl+F)" aria-label="Search this conversation" aria-expanded={searchOpen} onClick={() => { setSearchOpen((open) => !open); if (!searchOpen) window.setTimeout(() => searchRef.current?.focus(), 0); }}>Find</button> : null}
       {searchOpen ? (
         <div className="oc-transcript-search" role="search">
           <input ref={searchRef} spellCheck={false} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} onKeyDown={(event) => {
@@ -213,10 +223,13 @@ export function HomePage() {
               {pendingHere && pendingAttachments.length ? <div className="oc-pending-attachments">{pendingAttachments.map((file, at) => <span key={at} className="oc-pending-attachment" data-kind={file.kind}>{file.name}</span>)}</div> : null}
             </article>
           ) : null}
-          {attemptPartial ? (
+          {attemptPartial || attemptError ? (
             <article className="ramo-w-chat assistant ramo-w-attempt" data-attempt="true">
               <div className="oc-speaker">{attemptState === 'failed' ? 'Reply failed' : 'Reply stopped'}</div>
-              <div className="oc-response-body"><div dangerouslySetInnerHTML={{ __html: renderMarkdown(attemptPartial) }} /></div>
+              <div className="oc-response-body">
+                {attemptError && <p role="alert">{attemptError}</p>}
+                {attemptPartial && <div dangerouslySetInnerHTML={{ __html: renderMarkdown(attemptPartial) }} />}
+              </div>
             </article>
           ) : null}
           {busy && liveHere && !streaming && !showActivity ? (
