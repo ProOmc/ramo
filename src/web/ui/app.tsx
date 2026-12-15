@@ -8,6 +8,7 @@ import { ChatWelcome } from '../../ui/conversation/ChatWelcome';
 import { RamoDialogProvider, useRamoDialog } from '../../ui/dialogs/RamoDialog';
 import { useChatDraft } from '../../ui/lib/useChatDraft';
 import { readDraftRoute, savedDraftText, saveDraftRoute, discardDraftRoute, type DraftRoute } from './draft-route';
+import { clearPendingSend, pendingSendKey, readPendingSend, rememberPendingSend, replayTextSend, type Delivery, type PendingSend } from './pending-send';
 import { copyText } from '../../ui/lib/clipboard';
 import '../../ui/design/tokens.css';
 import './web.css';
@@ -372,6 +373,13 @@ function App({ authorized }: { authorized: boolean }) {
   const [showArchived, setShowArchived] = useState(false);
   const [error, setError] = useState('');
   const [retries, setRetry] = usePerChat<(() => Promise<void>) | null>(activeId, null);
+  const [deliveryEpoch, bumpDelivery] = useState(0);
+  const activeSends = useRef(new Set<string>());
+  const [deliveryNote, setDeliveryNote] = useState('');
+  let pendingSend: PendingSend | null = null;
+  let deliveryStorageError = '';
+  try { pendingSend = readPendingSend(activeId); }
+  catch (error) { deliveryStorageError = errorText(error); }
   const [loading, setLoading] = useState(true);
   const [images, setImages] = usePerChat<ImageAttachment[]>(activeId,[]);
   const [videos, setVideos] = usePerChat<ImageAttachment[]>(activeId,[]);
@@ -479,6 +487,16 @@ function App({ authorized }: { authorized: boolean }) {
       if(event.type==='task_changed'){
         const t=event.task;
         if(t.source==='control')return;
+        if(t.source==='web'&&t.chatId&&t.requestId){
+          try {
+            const record=readPendingSend(t.chatId);
+            if(record&&record.requestId===t.requestId){
+              setDraft(current=>current===record.draftText?'':current,record.chatId);
+              forgetDelivery(record);setRetry(null,record.chatId);
+              if(activeIdRef.current===record.chatId)setDeliveryNote('');
+            }
+          }catch{ /* keep a durable marker if this storage read fails */ }
+        }
         if(t.chatId===activeIdRef.current&&['queued','preparing','running'].includes(t.status)){
           if(!taskId.current||t.status!=='queued')taskId.current=t.id;
           if(t.status==='queued'&&taskId.current===t.id){setActivity('Queued');setBusy(true);setLiveChatId(t.chatId)}
@@ -675,11 +693,92 @@ function App({ authorized }: { authorized: boolean }) {
     if (data.context) setContext(data.context);
     setCompactionCount(data.compaction?.count || 0);
   };
+  function forgetDelivery(record:PendingSend){
+    try { clearPendingSend(record); }
+    catch { if(activeIdRef.current===record.chatId)setDeliveryNote('Delivery was resolved, but this browser could not clear its saved marker.'); }
+    bumpDelivery(n=>n+1);
+  }
+  async function lookupDelivery(record:PendingSend):Promise<Delivery|null>{
+    const response=await fetch('/api/chat/delivery?'+new URLSearchParams({chatId:record.chatId,requestId:record.requestId}),{cache:'no-store'});
+    if(!response.ok)throw new Error('Could not check whether the message arrived.');
+    const result=await response.json();
+    if(!result||!Object.hasOwn(result,'task'))throw new Error('The PC did not confirm delivery status.');
+    return result.task;
+  }
+  async function receivedRestored(record:PendingSend, task:Delivery){
+    // Do not clear text the user edited while this message was outstanding.
+    setDraft(current=>current===record.draftText?'':current,record.chatId);
+    forgetDelivery(record);
+    if(activeIdRef.current!==record.chatId)return;
+    const running=['queued','preparing','running','cancelling'].includes(task.status);
+    setDeliveryNote('');
+    taskId.current=running?task.id:'';
+    setBusy(running);setLiveChatId(running?record.chatId:'');setActivity(running?'Message received':'');
+    if(!running){
+      await refreshFromServer();
+      if(activeIdRef.current===record.chatId&&['failed','interrupted','cancelled'].includes(task.status))
+        setError(task.reason||'The previous turn did not finish. Review the conversation before sending again.');
+    }
+  }
+  async function recoverDelivery(record:PendingSend, action:'check'|'retry'|'discard'='check'){
+    if(activeSends.current.has(record.requestId))return;
+    activeSends.current.add(record.requestId);
+    if(activeIdRef.current===record.chatId)setDeliveryNote('Checking delivery…');
+    try{
+      if (record.queue==='steer') {
+        if(action==='discard'){
+          // Steering modifies an existing turn; it has no separate receipt.
+          // It is never replayed. Preserve any text entered after the send.
+          setDraft(current=>current===record.draftText?'':current,record.chatId);
+          forgetDelivery(record);setDeliveryNote('');
+        }else setDeliveryNote('The steering instruction may already have reached the running turn. Check the response; it won’t be sent again automatically.');
+        return;
+      }
+      const prior=await lookupDelivery(record);
+      if(prior){await receivedRestored(record,prior);return;}
+      if(action==='discard'){
+        const outcome=await post('/api/chat/discard-unreceived',{chatId:record.chatId,requestId:record.requestId});
+        if(outcome.task){await receivedRestored(record,outcome.task);return;}
+        if(outcome.discarded!==true)throw new Error('The PC did not confirm the old send was discarded.');
+        forgetDelivery(record);setDeliveryNote('');
+        if(activeIdRef.current===record.chatId&&record.attached)setError('The old send was not received. Reattach the files before sending again.');
+        return;
+      }
+      const replay=replayTextSend(record);
+      if(action==='retry'&&replay){
+        const result=await post('/api/chat',replay);
+        await receivedRestored(record,{id:'',status:'completed'});
+        if(result.chat&&activeIdRef.current===record.chatId){
+          setMessages(result.messages||[]);if(result.context)setContext(result.context);
+          setChats(old=>old.map(c=>c.id===result.chat.id?result.chat:c));
+        }
+        return;
+      }
+      if(activeIdRef.current===record.chatId)setDeliveryNote(record.attached
+        ? 'No receipt yet. Files are not saved across a refresh. Check again or discard this attempt before reattaching.'
+        : 'No receipt yet. You can retry this same send, or discard the attempt before starting a new one.');
+    }catch(reason){
+      if(activeIdRef.current===record.chatId)setDeliveryNote(errorText(reason)+' The send is still saved.');
+    }finally{activeSends.current.delete(record.requestId);}
+  }
+  useEffect(()=>{
+    const onStorage=(e:StorageEvent)=>{if(e.key===null||e.key===pendingSendKey(activeIdRef.current))bumpDelivery(n=>n+1);};
+    window.addEventListener('storage',onStorage);
+    return ()=>window.removeEventListener('storage',onStorage);
+  },[]);
+  useEffect(()=>{
+    setDeliveryNote('');
+    if(authorized&&!loading&&pendingSend&&!retries&&!activeSends.current.has(pendingSend.requestId))void recoverDelivery(pendingSend);
+    // Reconcile the saved ID on reload, selection, reauthorization or a cross-tab update.
+  },[activeId, authorized, loading, deliveryEpoch]);
   const send = async () => {
     const destinationChat = active;
     const rawDraft = draft;
     const text = rawDraft.trim(); if ((!text && !images.length && !videos.length && !documentFile) || preparing) return;
     if(!destinationChat||pendingNew.current||retries)return;
+    if(deliveryStorageError){setError('This browser could not safely record a send. No message was sent.');return;}
+    try { if(readPendingSend(destinationChat.id))return; }
+    catch { setError('This browser could not safely record a send. No message was sent.');return; }
     const queued=busy&&liveChatId===destinationChat.id;
     if(queued&&queue==='steer'&&(images.length||videos.length||documentFile))return setError('Steering accepts text only.');
     let materializedId = '';
@@ -701,26 +800,31 @@ function App({ authorized }: { authorized: boolean }) {
       setDraft(rawDraft, destination);
       setDraft(current => current === rawDraft ? '' : current, '__draft');
     }
-    const finishDraft = beginSend(destination);
     const requestId=Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
     const sentImages=images, sentDocument=documentFile,sentVideos=videos;
+    const record:PendingSend={chatId:destination,requestId,draftText:rawDraft,expectedRevision:destinationChat.revision||0,
+      attached:!!(sentImages.length||sentVideos.length||sentDocument),...(queued?{queue}:{})};
+    try {
+      if(!rememberPendingSend(record)){ bumpDelivery(n=>n+1);return; }
+    }catch{
+      setError('This browser could not safely record a send. No message was sent.');return;
+    }
+    activeSends.current.add(requestId);
+    // Synchronous journal write must precede both the HTTP request and UI changes.
+    bumpDelivery(n=>n+1);
+    const finishDraft = beginSend(destination);
     const optimistic: Message = { role: 'user', text: text || (documentFile ? `Read ${documentFile.name}` : videos.length ? 'Describe the attached video.' : 'Describe the attached image.'), at: Date.now(), images:sentImages, attachments: sentDocument ? [{ name: sentDocument.name, originalCharacters: 0, truncated: false, convertedBy: '', ocrUsed: false }] : sentVideos.map((video) => ({ name: video.name, originalCharacters: 0, truncated: false, convertedBy: '', ocrUsed: false })) };
     if (!queued) setMessages((old) => [...old, optimistic]);
-    setDocumentFile(null);setImages([]);setVideos([])
+    setDocumentFile(null,destinationChat.id);setImages([],destinationChat.id);setVideos([],destinationChat.id);
     if (!queued) { setBusy(true); setLiveText(''); setLiveThinking(''); setLiveTools([]); setLiveSegments([]); setLiveChatId(destination); }
     setActivity(queued ? 'Queuing follow-up…' : 'Connecting to the selected model…'); setError('');
     if (queued) setQueuedSends(old=>[...old,{mode:queue,text}]);
     // Keep the same payload and request ID until acceptance is known. A
     // response can be lost after the gateway has already started the turn.
     const payload = { chatId:destination,taskId:taskId.current,requestId,expectedRevision:destinationChat.revision||0,text, images: sentImages.map(({ data, mimeType }) => ({ data, mimeType })), videos: sentVideos.map(({ data, mimeType, name }) => ({ data, mimeType, name })), document: sentDocument, queue: queued ? queue : undefined };
-    const reconcile = async () => {
-      if (payload.queue === 'steer') return null; // a steer is not a separate turn
-      const response = await fetch('/api/chat/delivery?' + new URLSearchParams({ chatId:destination, requestId }), {cache:'no-store'});
-      if (!response.ok) throw new Error('Could not check whether the message arrived.');
-      return (await response.json()).task as {id:string;status:string;reason?:string} | null;
-    };
+    const reconcile = () => payload.queue === 'steer' ? Promise.resolve(null) : lookupDelivery(record);
     const recovered = async (task: {id:string;status:string;reason?:string}) => {
-      finishDraft(true);setRetry(null,destination);
+      finishDraft(true);forgetDelivery(record);setRetry(null,destination);
       if (activeIdRef.current!==destination)return;
       const inProgress = ['queued','preparing','running','cancelling'].includes(task.status);
       taskId.current = inProgress ? task.id : '';
@@ -731,7 +835,7 @@ function App({ authorized }: { authorized: boolean }) {
       if (!inProgress) await refreshFromServer();
     };
     const definitiveFailure = (reason:unknown) => {
-      setRetry(null,destination);
+      forgetDelivery(record);setRetry(null,destination);
       if (queued && activeIdRef.current===destination) setQueuedSends(items=>items.filter(item=>item.text!==text || item.mode!==queue));
       finishDraft(false);setDocumentFile(old=>old||sentDocument,destination);setImages(old=>old.length?old:sentImages,destination);setVideos(old=>old.length?old:sentVideos,destination);
       if(activeIdRef.current===destination){setError(errorText(reason));setMessages(old=>old.filter(m=>m!==optimistic))}
@@ -739,30 +843,30 @@ function App({ authorized }: { authorized: boolean }) {
     let sending = false;
     const deliver = async (retry = false) => {
       if (sending) return;
-      sending = true;
+      sending = true;activeSends.current.add(requestId);
       try {
         if (retry) { const prior = await reconcile(); if (prior) { await recovered(prior); return; } }
         const data = await post('/api/chat', payload);
-        finishDraft(true);setRetry(null,destination);
+        finishDraft(true);forgetDelivery(record);setRetry(null,destination);
         if(activeIdRef.current!==destination)return;
         if (data.messages) {setMessages(data.messages);if(data.context)setContext(data.context);setCompactionCount(data.compaction?.count||0)}
         setChats(old=>old.map(c=>c.id===data.chat.id?data.chat:c));
         setError('');
       } catch(reason) {
-        if (reason instanceof ApiResponseError) definitiveFailure(reason);
-        else {
-          const prior = await reconcile().catch(() => null);
-          if (prior) await recovered(prior);
-          else if (payload.queue === 'steer') {
-            finishDraft(true); // no automatic replay for an unacknowledged steer
-            if(activeIdRef.current===destination)setError('Connection lost while steering. Check the running response before sending that instruction again.');
-          } else {
-            setRetry(() => () => deliver(true),destination);
-            if(activeIdRef.current===destination)setError('Connection lost. Check delivery before sending again.');
-          }
+        try{if(readPendingSend(destination)?.requestId!==record.requestId)return;}catch{ /* retain visible recovery on storage failure */ }
+        let checked=false;let prior:Delivery|null=null;
+        try{prior=await reconcile();checked=true;}catch{ /* an unavailable receipt is not an absent receipt */ }
+        if(prior)await recovered(prior);
+        else if(reason instanceof ApiResponseError&&checked)definitiveFailure(reason);
+        else if(payload.queue==='steer'){
+          finishDraft(false);
+          if(activeIdRef.current===destination)setDeliveryNote('The steering instruction may have arrived. Check the running response; Ramo will not replay it.');
+        }else{
+          setRetry(() => () => deliver(true),destination);
+          if(activeIdRef.current===destination)setError('Connection lost. Check delivery before sending again.');
         }
       } finally {
-        sending = false;
+        sending = false;activeSends.current.delete(requestId);
         if(activeIdRef.current===destination&&!queued&&!taskId.current){setBusy(false);setLiveText('');setLiveThinking('');setLiveTools([]);setLiveSegments([]);setActivity('')}
       }
     };
@@ -892,6 +996,12 @@ function App({ authorized }: { authorized: boolean }) {
       </main>
       <footer className="web-composer-wrap">
         {retries && <button className="web-action-link" onClick={() => void retries()}>Check delivery and retry</button>}
+        {pendingSend&&!retries&&!activeSends.current.has(pendingSend.requestId)&&<div className="web-delivery-recovery">
+          <button className="web-action-link" onClick={()=>void recoverDelivery(pendingSend)}>Check delivery</button>
+          {replayTextSend(pendingSend)&&<button className="web-action-link" onClick={()=>void recoverDelivery(pendingSend,'retry')}>Retry same send</button>}
+          <button className="web-action-link" onClick={()=>void recoverDelivery(pendingSend,'discard')}>{pendingSend.queue==='steer'?'Dismiss steering notice':'Discard unreceived attempt'}</button>
+        </div>}
+        {(deliveryNote||deliveryStorageError)&&<p className="web-notice" role="status">{deliveryNote||deliveryStorageError}</p>}
         {queuedSends.length > 0 && <div className="web-queued-list" aria-label="Queued messages">
           <span className="web-queued-head">{queuedSends.length} queued</span>
           {queuedSends.map((item, index) => <span key={`${index}-${item.text.slice(0, 16)}`} className={`web-queued-item ${item.mode}`} title={item.text}>{item.mode === 'steer' ? 'Steer' : 'Queue'} · {item.text}</span>)}
@@ -902,10 +1012,10 @@ function App({ authorized }: { authorized: boolean }) {
         {preparing && <div className="web-document-draft">Reading attachment…</div>}
         <div className="web-composer">
           <input ref={fileRef} hidden type="file" multiple onChange={(event) => attach(event.target.files)} />
-          <button className="web-tool-button" aria-label="Attach files" disabled={busy || preparing} onClick={() => fileRef.current?.click()}><Icon name="plus" /></button>
-          <textarea ref={inputRef} rows={1} value={draft} onChange={(event) => { const text=event.target.value; setDraft(text); if(newChatDraft) saveDraftRoute(text,routeRef.current); }} placeholder="Ask Ramo…" aria-label="Ask Ramo" enterKeyHint="send" onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } }} />
+          <button className="web-tool-button" aria-label="Attach files" disabled={loading || !active || busy || preparing} onClick={() => fileRef.current?.click()}><Icon name="plus" /></button>
+          <textarea ref={inputRef} rows={1} disabled={loading || !active} value={draft} onChange={(event) => { const text=event.target.value; setDraft(text); if(newChatDraft) saveDraftRoute(text,routeRef.current); }} placeholder="Ask Ramo…" aria-label="Ask Ramo" enterKeyHint="send" onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } }} />
           {busy && (!liveChatId || liveChatId === active?.id) && <button className="web-send stop" aria-label="Stop response" onClick={abort}><Icon name="stop" /></button>}
-          <button className="web-send" aria-label={busy ? 'Send follow-up' : 'Send'} disabled={!!retries || preparing || (!draft.trim() && !images.length && !videos.length && !documentFile)} onClick={() => send()}><Icon name="up" /></button>
+          <button className="web-send" aria-label={busy ? 'Send follow-up' : 'Send'} disabled={loading || !active || !!pendingSend || !!deliveryStorageError || !!retries || preparing || (!draft.trim() && !images.length && !videos.length && !documentFile)} onClick={() => send()}><Icon name="up" /></button>
         </div>
         {busy && <div className="web-composer-tools"><select className="web-queue" aria-label="Follow-up mode" value={queue} onChange={event=>setQueue(event.target.value as 'follow'|'steer')}><option value="follow">Queue</option><option value="steer">Steer</option></select></div>}
         {model?.starting && <p className="web-composer-caption" role="status">Loading the model…</p>}

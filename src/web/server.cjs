@@ -2382,8 +2382,15 @@ function createRamoWeb(options = {}) {
       const id = url.searchParams.get('requestId');
       const chatId = url.searchParams.get('chatId');
       if (!id || !chatId) return json(res, 400, { error: 'A chat and message ID are required.' });
-      const task = tasks.list().find(t => t.source === 'web' && t.chatId === chatId && t.requestId === id);
+      const task = tasks.findWebSend(chatId,id);
       return json(res, 200, { task: task ? { id: task.id, status: task.status, reason: task.reason } : null });
+    }
+    if (req.method === 'POST' && route === '/api/chat/discard-unreceived') {
+      const {chatId,requestId}=await readJson(req,8192);
+      if(typeof chatId!=='string'||!chatId||chatId.length>512||typeof requestId!=='string'||!/^[A-Za-z0-9_-]{1,180}$/.test(requestId))
+        return json(res,400,{error:'A valid conversation and message ID are required.'});
+      const {task,discarded}=tasks.discardUnreceivedWebSend(chatId,requestId);
+      return json(res,200,task?{task:{id:task.id,status:task.status,reason:task.reason}}:{discarded});
     }
     if (req.method === 'POST' && url.pathname === '/api/chat') {
       // Raised limit: attached videos travel as base64 (~34 MB chars per 25 MB file).

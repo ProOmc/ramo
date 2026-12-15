@@ -1,5 +1,5 @@
 'use strict';
-const fs=require('node:fs'),path=require('node:path'),{randomUUID}=require('node:crypto');
+const fs=require('node:fs'),path=require('node:path'),{randomUUID,createHash}=require('node:crypto');
 const terminal=new Set(['completed','partial','failed','cancelled','interrupted']);
 function atomic(file,value){
  const tmp=file+'.'+randomUUID()+'.tmp';
@@ -55,8 +55,23 @@ function createTasks(root,notify=()=>{}){
    item.reject(e);
   }finally{running.delete(t.id);current=null;queueMicrotask(pump)}
  }
+ function findWebSend(chatId,requestId){
+  return [...jobs.values()].find(task=>task.source==='web'&&task.chatId===chatId&&task.requestId===requestId);
+ }
+ const discardedPath=(chatId,requestId)=>path.join(dir,'discarded-web-sends',createHash('sha256').update(JSON.stringify([chatId,requestId])).digest('hex'));
+ function discardUnreceivedWebSend(chatId,requestId){
+  const received=findWebSend(chatId,requestId);
+  if(received)return {task:received};
+  // Reserve the old request ID before the browser can start a new send.
+  // A delayed copy of the original request may still arrive after a check.
+  const marker=discardedPath(chatId,requestId);
+  fs.mkdirSync(path.dirname(marker),{recursive:true});
+  try{fs.closeSync(fs.openSync(marker,'wx',0o600));}catch(error){if(error.code!=='EEXIST')throw error;}
+  return {discarded:true};
+ }
  function submit(spec,run){
   if(closing)throw Error('Ramo is shutting down.');
+  if(spec.source==='web'&&spec.requestId&&fs.existsSync(discardedPath(spec.chatId,spec.requestId)))throw Error('This unreceived send was discarded.');
   const prior=spec.requestId&&[...jobs.values()].find(j=>j.requestId===spec.requestId);
   if(prior){
    if(prior.chatId!==spec.chatId)throw Error('Request belongs to another chat.');
@@ -96,7 +111,7 @@ function createTasks(root,notify=()=>{}){
   if(action==='stop')save(t,{status:'cancelling'});
   return t;
  }
- return {submit,observe,control,get,save,list:()=>[...jobs.values()].sort((a,b)=>b.created-a.created),get active(){return current},
+ return {submit,observe,control,get,save,findWebSend,discardUnreceivedWebSend,list:()=>[...jobs.values()].sort((a,b)=>b.created-a.created),get active(){return current},
   payload:id=>JSON.parse(fs.readFileSync(file(get(id),'request.json'),'utf8')),
   shutdown(){closing=true;for(const t of jobs.values())if(!terminal.has(t.status))save(t,{status:'interrupted',interruptedAt:t.status,reason:'Agent shut down'})}};
 }
