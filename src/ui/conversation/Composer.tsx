@@ -24,7 +24,7 @@ import { ApiModelDialog } from '../dialogs/ApiModelDialog';
 
 export function Composer() {
   const {
-    busy, showToast, chatVersion, bumpChat, submitPendingUser,
+    busy, showToast, clearToast, chatVersion, bumpChat, submitPendingUser,
     messages, setPage, activeChatId, draftChat, endDraftChat,
   } = useShell();
   const [isolateDraft,isolate]=useState(false);
@@ -302,6 +302,7 @@ export function Composer() {
       ...sentImages.map((image) => ({ kind: 'image', name: image.name })),
       ...(sentDocument ? [{ kind: String(sentDocument.kind || 'file'), name: String(sentDocument.name || 'Attachment') }] : []),
     ];
+    clearToast();
     let destination=targetId;
     let finishDraft = beginSend();
     const payload = { TEXT: text, attachment: sentDocument, model: currentModel };
@@ -646,27 +647,29 @@ export function Composer() {
           </div>
         );
         return (
-          <div ref={modelMenuRef} tabIndex={-1} className="oc-model-choices" role="dialog" aria-label="Chat settings">
-            <WorkspacePicker key={targetId} draftCwd={draftCwd} onDraftChange={setDraftCwd} />
-            {draftChat && <label className="oc-page-field"><input type="checkbox" checked={isolateDraft} onChange={e=>isolate(e.target.checked)}/> Isolate memory</label>}
-            <div className="oc-model-group">Model · {modelLabel}</div>
-            <div className="oc-model-searchwrap">
-              <span className="oc-model-search-icon" dangerouslySetInnerHTML={{ __html: ICON_SEARCH }} />
-              <input className="oc-model-search" autoFocus type="text" spellCheck={false} placeholder="Search models…" aria-label="Search models" value={modelQuery} onChange={(event) => setModelQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setModelMenuOpen(false); } }} />
+          <div ref={modelMenuRef} tabIndex={-1} className="oc-model-choices oc-model-picker" role="dialog" aria-label="Chat settings">
+            <div className="oc-model-picker-scroll" role="region" aria-label="Model options" tabIndex={0}>
+              <WorkspacePicker key={targetId} draftCwd={draftCwd} onDraftChange={setDraftCwd} />
+              {draftChat && <label className="oc-page-field"><input type="checkbox" checked={isolateDraft} onChange={e=>isolate(e.target.checked)}/> Isolate memory</label>}
+              <div className="oc-model-group">Model · {modelLabel}</div>
+              <div className="oc-model-searchwrap">
+                <span className="oc-model-search-icon" dangerouslySetInnerHTML={{ __html: ICON_SEARCH }} />
+                <input className="oc-model-search" autoFocus type="text" spellCheck={false} placeholder="Search models…" aria-label="Search models" value={modelQuery} onChange={(event) => setModelQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setModelMenuOpen(false); } }} />
+              </div>
+              <div className="oc-model-compact-context">
+                <button type="button" onClick={toggleThinking} aria-pressed={thinking}>Thinking {thinking ? 'on' : 'off'}</button>
+                <details><summary>Context {contextInfo.percent}%</summary><p>{contextTitle}</p></details>
+              </div>
+              {local.length > 0 && <div className="oc-model-group">Local</div>}
+              {local.map(renderRow)}
+              {apiGroup.length > 0 && <div className="oc-model-group">API</div>}
+              {apiGroup.map(renderRow)}
+              {modelRecovery && <p className="oc-model-empty" role="status">{modelRecovery}</p>}
+              {modelSaving && <p className="oc-model-empty" role="status">Saving model…</p>}
+              {modelLoading && <p className="oc-model-empty" role="status">Checking models…</p>}
+              {!modelLoading && filtered.length === 0 && <p className="oc-model-empty">{choices.length ? 'No models match that search.' : 'No models found. Open Settings → Setup to connect Ollama or add a cloud model.'}</p>}
+              {!modelLoading && choices.length === 0 && <button type="button" className="oc-model-row" onClick={() => { setModelMenuOpen(false);localStorage.setItem('ramo-settings-section-v1','setup');setPage('system'); }}>Open Setup</button>}
             </div>
-            <div className="oc-model-compact-context">
-              <button type="button" onClick={toggleThinking} aria-pressed={thinking}>Thinking {thinking ? 'on' : 'off'}</button>
-              <details><summary>Context {contextInfo.percent}%</summary><p>{contextTitle}</p></details>
-            </div>
-            {local.length > 0 && <div className="oc-model-group">Local</div>}
-            {local.map(renderRow)}
-            {apiGroup.length > 0 && <div className="oc-model-group">API</div>}
-            {apiGroup.map(renderRow)}
-            {modelRecovery && <p className="oc-model-empty" role="status">{modelRecovery}</p>}
-            {modelSaving && <p className="oc-model-empty" role="status">Saving model…</p>}
-            {modelLoading && <p className="oc-model-empty" role="status">Checking models…</p>}
-            {!modelLoading && filtered.length === 0 && <p className="oc-model-empty">{choices.length ? 'No models match that search.' : 'No models found. Open Settings → Setup to connect Ollama or add a cloud model.'}</p>}
-            {!modelLoading && choices.length === 0 && <button type="button" className="oc-model-row" onClick={() => { setModelMenuOpen(false);localStorage.setItem('ramo-settings-section-v1','setup');setPage('system'); }}>Open Setup</button>}
             <button type="button" className="oc-model-row oc-model-add" onClick={openApiStudio}>
               <strong>Add an API model…</strong>
               <span>A model from a provider you have a key for</span>

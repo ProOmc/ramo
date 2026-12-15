@@ -31,6 +31,8 @@ Return to **Settings → Setup** to change models, tiers, endpoints, or keys. Se
 
 Saved Discord, email, and phone secrets are encrypted for the current Windows account. After updating, Ramo migrates credentials saved by earlier versions when it first reads the settings. Backups made before that update may still contain the old plaintext values. Secret fields are write-only: Ramo shows only a masked hint of what is saved, leaves the saved value untouched when a field is blank, and never puts keys in chats or exports. The same **Connections** page is available from the phone web client (**Settings → Connections**).
 
+Closing the last Ramo window normally stops its background process. If phone access, the Discord bot, or your own scheduled automations are active, Ramo keeps running for them. Use **Tasks → Phone access and background service → Quit Ramo** to stop them and pause unfinished work before replacing the Ramo folder. Services started independently are not stopped.
+
 ## Documents, voice, and speech
 
 Document tools set up a local Python environment on first use. Scanned documents use **OCRia-nano-1** through LiteParse on your CPU; the first OCR setup downloads about 60–75 MB. Its [model license and usage terms](https://huggingface.co/llamaindex/OCRia-nano-1/blob/main/LICENSE) are separate from Ramo's license. Voice output and speech recognition are optional and can be enabled in Settings.

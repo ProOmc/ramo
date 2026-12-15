@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isLikelyChatModel, parameterBillions, pickOllamaDefaults } from '../src/runtime/ollama-tier-defaults.cjs';
+import { isLikelyChatModel, parameterBillions, pickOllamaDefaults, pickOllamaStarter } from '../src/runtime/ollama-tier-defaults.cjs';
 
 test('normalizes Ollama billion and million parameter sizes', () => {
   assert.equal(parameterBillions('smollm2:360m'), 0.36);
@@ -70,4 +70,22 @@ test('ignores a previously selected specialist model and leaves no defaults if n
   assert.deepEqual(pickOllamaDefaults([embedding, ocr, chat]), expected);
   assert.deepEqual(pickOllamaDefaults([embedding, ocr, chat], { fast: embedding.name }), expected);
   assert.deepEqual(pickOllamaDefaults([embedding, ocr], { fast: embedding.name }), { fast: '', smart: '', superSmart: '' });
+});
+
+test('Quick Start prefers the smallest chat model of at least one billion parameters; Fast remains configurable for tiny models', () => {
+  const models = [{ name: 'smollm2:135m', parameters: '135M' }, { name: 'qwen3.5:9b' }, { name: 'qwen3.5:4b' }];
+  assert.equal(pickOllamaStarter(models), 'qwen3.5:4b');
+  assert.equal(pickOllamaDefaults(models).fast, 'smollm2:135m');
+  assert.equal(pickOllamaStarter([...models, { name: 'a-chat:1000m' }]), 'a-chat:1000m');
+  assert.equal(pickOllamaStarter([...models, { name: 'qwen3-embedding:1b' }]), 'qwen3.5:4b');
+});
+
+test('Quick Start falls back to the largest known chat model when only sub-billion sizes are known', () => {
+  const a = { name: 'smollm2:135m' };
+  const b = { name: 'smollm2:360m' };
+  const specialist = { name: 'all-minilm:latest', family: 'bert', parameters: '600M' };
+  assert.equal(pickOllamaStarter([a, b, specialist, { name: 'custom-chat', size: 1e9 }]), b.name);
+  assert.equal(pickOllamaStarter([a, specialist]), a.name);
+  assert.equal(pickOllamaStarter([specialist]), '');
+  assert.equal(pickOllamaStarter([{ name: 'unknown-large', size: 2e9 }, { name: 'unknown-small', size: 1e9 }]), 'unknown-small');
 });

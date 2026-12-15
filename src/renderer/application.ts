@@ -221,10 +221,15 @@ export class RamoApplication{
    if(!host.engine.store.save())throw Error('Could not checkpoint the Ramo session identity.');
    const result=unified?state:await this.coordinator.prompt(input);
    if(!isSessionState(result))throw Error('The Ramo runtime returned an invalid completion state.');
-   const assistant=(result.messages||[]).filter(m=>m.role==='assistant').at(-1),answer=turn.publishedReport?.content||(assistant?textOf(assistant):'');
+   const messages=result.messages||[];
+   let start=messages.length;
+   while(start>0&&messages[start-1].role!=='user')start--;
+   const assistant=messages.slice(start).filter(m=>m.role==='assistant').at(-1);
+   const answer=turn.publishedReport?.content||(assistant?textOf(assistant):'');
    const stop=assistant?.stopReason;
    turn.turn.completionStatus=turn.controller.signal.aborted||stop==='aborted'?'interrupted':stop==='error'?'failed':stop==='length'?'partial':'complete';
-   if(stop==='error')throw Error(assistant?.errorMessage||'The local model failed.');
+   if(stop==='error')throw Error(assistant?.errorMessage||'The selected model failed. Try again or switch models.');
+   if(!answer.trim())throw Error(turn.controller.signal.aborted||stop==='aborted'?'Reply stopped before the model sent any text.':'The model returned no text. Try again or switch models.');
    host._finishTurnActivity(turn,turn.turn.completionStatus);
     const viewedChatId=host.engine.store.data.activeChatId;
     if(viewedChatId!==chat.id)host.engine.store.switchChat(chat.id);
@@ -433,7 +438,7 @@ export class RamoApplication{
       row.activity={id,index:-1,at:message.timestamp||Date.now(),done:true,status:'complete',revision:1,elapsed_ms:durationMs??0,hiddenSteps:0,hiddenCalls:0,steps:toolCallBlocks.map((b:LegacyObject)=>({kind:'tool',status:'complete',message:String(b.name||'tool'),at:message.timestamp||Date.now()})),calls:[{id:hasUsage?'_'+(((usage?.output??0)+(usage?.input??0))+Date.now()):id+'_call',at:message.timestamp||Date.now(),stage:'chat',model:(message as unknown as {model?:string}).model,status:'done',elapsed_ms:durationMs??0,...(thinkingText?{thinking:thinkingText}:{thinkingOmitted:true}),metrics:hasUsage?{prompt_tokens:usage?.input??0,output_tokens:usage?.output??0,prompt_tps:usage?.promptTps,output_tps:usage?.outputTps,prompt_ms:usage?.promptMs,output_ms:usage?.outputMs,load_ms:undefined,wall_ms:durationMs??0,time_to_first_chunk_ms:usage?.timeToFirstChunkMs}:{}}]};}
     else if(row.activity&&thinkingText){const act=row.activity as {calls?:Array<Record<string,unknown>>};const call=act.calls?.find((c)=>!String(c.thinking||'').trim())||act.calls?.[0];if(call&&!String(call.thinking||'').trim())call.thinking=thinkingText;}
     }else if(message.role==='toolResult'&&row){row.toolResults??=[];const saved={name:message.toolName,result:message.content};if(!row.toolResults.some((t:LegacyObject)=>JSON.stringify(t)===JSON.stringify(saved)))row.toolResults.push(saved);}}
-  const chat=this.host.engine.store.activeChat(),prefix=chat.messages.slice(0,chat.contextStartIndex||0);chat.messages=[...prefix,...rows];for(const record of rows)for(const attachment of record.attachments||[])if(attachment.kind==='images')attachment.content='';const firstUser=(chat.messages||[]).find((m:LegacyObject)=>String(m.user||'').trim());if(firstUser&&['','Main','New chat','New conversation','Saved conversation'].includes(String(chat.title||'')))chat.title=String(firstUser.user).replace(/\s+/g,' ').trim().slice(0,72);chat.pi.fingerprint=fingerprint(chat.messages);this.host.engine.store.save();}finally{if(switched&&store.data.chats.some((cNow:LegacyObject)=>cNow.id===viewedId))store.switchChat(viewedId);}
+  const chat=this.host.engine.store.activeChat(),prefix=chat.messages.slice(0,chat.contextStartIndex||0);chat.messages=[...prefix,...rows.filter(row=> !['failed','interrupted'].includes(row.status)||String(row.assistant||'').trim()||row.files?.length||row.toolResults?.length)];for(const record of rows)for(const attachment of record.attachments||[])if(attachment.kind==='images')attachment.content='';const firstUser=(chat.messages||[]).find((m:LegacyObject)=>String(m.user||'').trim());if(firstUser&&['','Main','New chat','New conversation','Saved conversation'].includes(String(chat.title||'')))chat.title=String(firstUser.user).replace(/\s+/g,' ').trim().slice(0,72);chat.pi.fingerprint=fingerprint(chat.messages);this.host.engine.store.save();}finally{if(switched&&store.data.chats.some((cNow:LegacyObject)=>cNow.id===viewedId))store.switchChat(viewedId);}
   }
   private sharedTitle(chat:LegacyObject):string{
    const title=String(chat.title||'');
@@ -508,7 +513,8 @@ export class RamoApplication{
     }else if(message.role==='assistant'&&row){
      const text=String(message.text||'');
      if(text)row.assistant+=(row.assistant?'\n\n':'')+text;
-     row.status=message.stopReason==='error'?'failed':message.stopReason==='aborted'?'interrupted':'complete';
+     row.status=message.stopReason==='error'?'failed':message.stopReason==='aborted'?'interrupted':message.stopReason==='length'?'partial':'complete';
+     if(message.errorMessage)row.error=message.errorMessage;
      if(message.model)row.model=message.model;
      mergeFiles(row,artifactFiles(message,Number(message.at)||Date.now(),cwd));
      const thinkingText=String((message as {thinking?:unknown}).thinking||'').trim();
@@ -533,7 +539,7 @@ export class RamoApplication{
      if(!row.toolResults.some((t:LegacyObject)=>JSON.stringify(t)===JSON.stringify(saved)))row.toolResults.push(saved);
     }
    }
-   return rows;
+   return rows.filter(row=>!['failed','interrupted'].includes(row.status)||String(row.assistant||'').trim()||row.files?.length||row.toolResults?.length);
   }
   /**
    * Reconcile the renderer store with the shared registry + kernel sessions.

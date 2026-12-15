@@ -173,6 +173,7 @@ export function HomePage() {
   // without separators, so the answer check and the text match live in one
   // tested helper (attemptPartialText).
   const attemptPartial = attemptPartialText(messages, attempt);
+  const attemptError = attemptState === 'failed' ? String(attempt?.error || 'The model couldn’t answer. Try again or switch models.') : '';
   const empty = messages.length === 0 && !(busy && liveHere) && !(inFlightUser && (!sessionChatId || liveHere)) && !(liveHere && (liveText || liveThinking));
   const liveRun = (assistantApi() as { session?: { turn?: { activity?: ActivityRun } } } | undefined)?.session?.turn?.activity;
   const liveRows = liveRun ? gatherInlineRuns(activeChatId, messages, liveRun) : [];
@@ -222,10 +223,13 @@ export function HomePage() {
               {pendingHere && pendingAttachments.length ? <div className="oc-pending-attachments">{pendingAttachments.map((file, at) => <span key={at} className="oc-pending-attachment" data-kind={file.kind}>{file.name}</span>)}</div> : null}
             </article>
           ) : null}
-          {attemptPartial ? (
+          {attemptPartial || attemptError ? (
             <article className="ramo-w-chat assistant ramo-w-attempt" data-attempt="true">
               <div className="oc-speaker">{attemptState === 'failed' ? 'Reply failed' : 'Reply stopped'}</div>
-              <div className="oc-response-body"><div dangerouslySetInnerHTML={{ __html: renderMarkdown(attemptPartial) }} /></div>
+              <div className="oc-response-body">
+                {attemptError && <p role="alert">{attemptError}</p>}
+                {attemptPartial && <div dangerouslySetInnerHTML={{ __html: renderMarkdown(attemptPartial) }} />}
+              </div>
             </article>
           ) : null}
           {busy && liveHere && !streaming && !showActivity ? (

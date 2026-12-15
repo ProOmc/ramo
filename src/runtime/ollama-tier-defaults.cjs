@@ -25,19 +25,25 @@ function isLikelyChatModel(row) {
   return !SPECIALISTS.some((pattern) => pattern.test(modelName) || pattern.test(family));
 }
 
-function pickOllamaDefaults(models = [], assigned = {}) {
+function rankOllamaChatModels(models) {
   const rows = [...new Map(models.filter(isLikelyChatModel).map((row) => [row.name.trim(), {
     name: row.name.trim(),
     parameters: parameterBillions(row.parameters) ?? parameterBillions(row.name),
     size: Number(row.size) > 0 ? Number(row.size) : null,
   }])).values()];
-  const known = rows.filter((row) => row.parameters !== null);
   const sized = rows.filter((row) => row.size !== null);
   const bySize = (a, b) => (a.size ?? Infinity) - (b.size ?? Infinity) || a.name.localeCompare(b.name);
+  const known = rows.filter((row) => row.parameters !== null)
+    .sort((a, b) => a.parameters - b.parameters || bySize(a, b));
   // Do not rank a model as largest because its size could not be parsed.
   // If all parameter sizes are unknown, disk size is only a fallback estimate.
-  const ranked = known.length ? [...known].sort((a, b) => a.parameters - b.parameters || bySize(a, b))
+  const ranked = known.length ? known
     : sized.length ? [...sized].sort(bySize) : [...rows].sort(bySize).slice(0, 1);
+  return { rows, ranked, known };
+}
+
+function pickOllamaDefaults(models = [], assigned = {}) {
+  const { rows, ranked } = rankOllamaChatModels(models);
   const installed = new Set(rows.map((row) => row.name));
   const prefer = (name, fallback) => installed.has(name) ? name : (fallback ?? '');
   return {
@@ -47,4 +53,12 @@ function pickOllamaDefaults(models = [], assigned = {}) {
   };
 }
 
-module.exports = { parameterBillions, isLikelyChatModel, pickOllamaDefaults };
+// Quick Start chooses a first conversational model, not the fastest tier in
+// a tuned setup. Extremely small models can pass a hello test but struggle
+// with a real conversation, so avoid them as an automatic preference.
+function pickOllamaStarter(models = []) {
+  const { known, ranked } = rankOllamaChatModels(models);
+  return (known.find((row) => row.parameters >= 1) || known.at(-1) || ranked[0])?.name || '';
+}
+
+module.exports = { parameterBillions, isLikelyChatModel, pickOllamaDefaults, pickOllamaStarter };

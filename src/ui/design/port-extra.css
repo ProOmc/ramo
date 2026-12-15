@@ -209,6 +209,9 @@
 #ramo-composer-v180 .oc-model-choices{--oc-popover-floor:calc(var(--oc-composer-space, 140px) + var(--oc-toast-space, 0px) + 4px);position:fixed;right:max(8px,calc(100vw - var(--oc-content-x, 0px) - var(--oc-content-w, 100vw) + 8px));bottom:var(--oc-popover-floor);width:min(340px,calc(100vw - 16px));max-height:min(480px,calc(100vh - var(--oc-popover-floor) - 12px));overflow-y:auto;overscroll-behavior:contain;background:var(--oc-paper,#282b2d);border:1px solid var(--oc-rule,#393e41);border-radius:12px;box-shadow:0 16px 42px rgba(0,0,0,.5);z-index:2147483250;padding:6px;box-sizing:border-box;display:flex;flex-direction:column;gap:2px}
 
 
+#ramo-composer-v180 .oc-model-picker{overflow:hidden}
+#ramo-composer-v180 .oc-model-picker-scroll{min-height:0;overflow-y:auto;overscroll-behavior:contain;scroll-padding-block:4px}
+#ramo-composer-v180 .oc-model-picker-scroll:focus-visible{outline:1px solid var(--oc-accent,#a0c4b0);outline-offset:-1px;border-radius:8px}
 #ramo-composer-v180 .oc-model-row{display:flex;flex-direction:column;gap:1px;text-align:left;border:0;background:transparent;border-radius:9px;padding:9px 11px;cursor:pointer;color:var(--oc-text,#eef0ef)}
 
 

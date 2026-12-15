@@ -532,7 +532,7 @@ export function streamResponse(
 			}
 			if (buffer.trim()) consumeLine(buffer);
 
-			if (streamError && !sawFinishReason) throw new Error(streamError);
+			if (streamError) throw new Error(streamError);
 			if (options.signal?.aborted) throw new Error("Request was aborted");
 
 			// llama.cpp's OpenAI-compatible endpoint reports token counts in usage
@@ -602,6 +602,12 @@ export function streamResponse(
 					stopReason: output.stopReason,
 				});
 			}
+			if (callBlocks.size === 0 && !blocks.some(block => block.type === "text" && block.text.trim())) {
+				throw new Error(output.stopReason === "length"
+					? "The model ran out of room before writing a reply. Try a shorter chat or another model."
+					: "The model returned no text. Try again or switch models.");
+			}
+
 			output.durationMs = Date.now() - startedAt;
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();

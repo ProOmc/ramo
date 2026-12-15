@@ -15,6 +15,11 @@ async function start(root){
  if(await discover(root))return;
  migrate(root);
  const token=crypto.randomUUID(),{createRamoWeb,tailscaleAddress}=require('../web/server.cjs');
+ let owner=null;
+ try {
+  const claim=JSON.parse(process.env.RAMO_DESKTOP_OWNER||'null');
+  if(typeof claim?.install==='string'&&typeof claim.launchId==='string')owner=claim;
+ } catch {}
  let gateway=null,installGateway=null,closing=false,phoneError=null,installError=null;
  // Read the saved port at each enable so Turn off → Turn on applies it.
  const configPath=path.join(path.dirname(root),'api-providers.json');
@@ -57,14 +62,26 @@ async function start(root){
  }
  async function close(){
   if(closing)return;closing=true;
-  agent.tasks.shutdown();await web(false);
-  agent.server.close();agent.server.closeAllConnections();
-  for(const s of agent.wss.clients)s.terminate();
-  try{await agent.service.close();await agent.browserHost.close();agent.unboundLauncher.close();await agent.basaltLifecycle.stop();agent.attachments.cleanup()}finally{
-   fs.rmSync(info,{force:true});process.exit(0)
-  }
+  let exitCode=0;
+  const stop=async fn=>{
+   try{await fn();}
+   catch(e){exitCode=1;console.warn('[Ramo shutdown]',e.message);}
+  };
+  await stop(()=>agent.tasks.shutdown());
+  await stop(()=>web(false));
+  await stop(()=>{
+   agent.server.close();agent.server.closeAllConnections();
+   for(const s of agent.wss.clients)s.terminate();
+  });
+  await stop(()=>agent.service.close());
+  await stop(()=>agent.browserHost.close());
+  await stop(()=>agent.unboundLauncher.close());
+  await stop(()=>agent.basaltLifecycle.stop());
+  await stop(()=>agent.attachments.cleanup());
+  await stop(()=>fs.rmSync(info,{force:true}));
+  process.exit(exitCode);
  }
- const agent=createRamoWeb({dataDir:root,token,web,phoneStatus,shutdown:()=>setTimeout(close,100)});
+ const agent=createRamoWeb({dataDir:root,token,owner,web,phoneStatus,shutdown:close});
  const port=await listen(agent.server,8788,'127.0.0.1').catch(e=>{if(e.code!=='EADDRINUSE')throw e;return listen(agent.server,0,'127.0.0.1')});
  const phone=path.join(path.dirname(info),'phone.json');
  if(fs.existsSync(phone)&&JSON.parse(fs.readFileSync(phone,'utf8')).enabled)await web(true).catch(e=>console.error('Phone offline:',e.message));

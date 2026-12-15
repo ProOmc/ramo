@@ -2006,9 +2006,20 @@ function createRamoWeb(options = {}) {
   async function api(req, res, url) {
     const route=url.pathname;
     if(!req.phone&&options.token){
-      if(route==='/api/health')return json(res,200,{pid:process.pid,version:1,local:server.address(),phone:options.phoneStatus?.()||{running:false}});
+      if(route==='/api/health')return json(res,200,{pid:process.pid,version:1,owner:options.owner||null,local:server.address(),phone:options.phoneStatus?.()||{running:false}});
       if(route==='/api/service/web'&&req.method==='POST')return json(res,200,await options.web((await readJson(req)).enabled));
-      if(route==='/api/service/quit'&&req.method==='POST'){options.shutdown();return json(res,200,{ok:true})}
+      if(route==='/api/service/quit'&&req.method==='POST'){
+        const request=await readJson(req,4096);
+        // The nightly Feed is installed automatically and doesn't by itself
+        // opt fresh desktop users into a process that survives closing Ramo.
+        const keepsBackground=()=>Boolean(options.phoneStatus?.().running || discordRunning
+          || automations.list().some(job=>job.id!==FEED_NIGHT_AUTOMATION.id&&job.enabled&&job.runtime?.status!=='done'));
+        if(request?.desktopClose===true&&keepsBackground())return json(res,200,{ok:true,kept:true});
+        res.once('finish',()=>{
+          Promise.resolve().then(()=>options.shutdown?.()).catch(error=>console.warn('[Ramo shutdown]',error.message));
+        });
+        return json(res,200,{ok:true,kept:false});
+      }
       if(route==='/api/desktop')return json(res,200,await desktop(await readJson(req,128*1024*1024)));
     }
     if(route==='/api/core')return json(res,200,await coreStatus());

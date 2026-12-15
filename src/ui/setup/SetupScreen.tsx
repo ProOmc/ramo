@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { refreshApiRegistry } from '../lib/models';
 import { readableError, ollamaStartError } from '../lib/local-errors';
 import { ConnectionsSettings } from '../pages/ConnectionsSettings';
-import { isLikelyChatModel, pickOllamaDefaults } from '../../runtime/ollama-tier-defaults.cjs';
+import { isLikelyChatModel, pickOllamaDefaults, pickOllamaStarter } from '../../runtime/ollama-tier-defaults.cjs';
 import appMode from '../../config/app-mode.json';
 
 interface OllamaModel { name: string; family?: string; parameters?: string; size?: number | null }
@@ -214,7 +214,7 @@ function QuickStart({ onComplete }: { onComplete: () => void }) {
   const applyOllamaInventory = useCallback((found: OllamaInventory, preferred?: string) => {
     setInventory(found);
     const chatModels = found.models.filter(isLikelyChatModel);
-    setLocalModel((current) => [preferred, current].find((name) => chatModels.some((row) => row.name === name)) || defaults(chatModels).fast || '');
+    setLocalModel((current) => [preferred, current].find((name) => chatModels.some((row) => row.name === name)) || pickOllamaStarter(chatModels));
   }, []);
   const checkOllama = useCallback(async (selectedPort: number, preferred?: string) => {
     if (!Number.isInteger(selectedPort) || selectedPort < 1 || selectedPort > 65535) throw new Error('Enter a valid Ollama port.');

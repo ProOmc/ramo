@@ -77,8 +77,17 @@ function Timeline({ run, busy }: { run: ActivityRun; busy?: boolean }) {
   const hasContent = calls.length > 0 || steps.length > 0;
   if (!hasContent && !live) return null;
 
+  // Rehydrating a run can copy its saved reasoning onto a metrics-only row.
+  // Keep each recorded call and its metrics, but don't offer the same text twice.
+  const shown = new Set<string>();
   const groups = [
-    ...calls.map((call, i) => ({ at: call.at ?? run.at, index: i, reason: true as const, call })),
+    ...calls.map((call, i) => {
+      const thinking = String(call.thinking ?? '').trim();
+      const key = JSON.stringify([callModel(call), thinking]);
+      const repeated = thinking && shown.has(key);
+      if (thinking) shown.add(key);
+      return { at: call.at ?? run.at, index: i, reason: true as const, call: repeated ? { ...call, thinking: '' } : call };
+    }),
     ...steps.map((step, i) => ({ at: step.at ?? run.at, index: 1000 + i, reason: false as const, step })),
   ].sort((a, b) => a.at - b.at || a.index - b.index);
 
@@ -104,7 +113,7 @@ function Timeline({ run, busy }: { run: ActivityRun; busy?: boolean }) {
           <p className="oc-activity-summary">{live ? 'Now' : 'Last step'} · {currentStep}{activeModel ? ` · ${activeModel}` : ''}<br />{groups.length} step{groups.length === 1 ? '' : 's'} · {elapsedLabelMs(liveElapsedMs)} elapsed</p>
           {groups.length === 0 ? <p className="oc-process-empty">No steps recorded yet.</p> : null}
           {groups.map((group) => (group.reason ? (
-            <ReasoningBlock key={'c' + group.call.id} call={group.call} open={openReasoning[group.call.id] ?? false} onToggle={() => setOpenReasoning((cur) => ({ ...cur, [group.call.id]: !cur[group.call.id] }))} />
+            <ReasoningBlock key={'c' + group.index} call={group.call} open={openReasoning[group.index] ?? false} onToggle={() => setOpenReasoning((cur) => ({ ...cur, [group.index]: !cur[group.index] }))} />
           ) : (
             <StepRow key={'s' + group.index} step={group.step} />
           )))}
