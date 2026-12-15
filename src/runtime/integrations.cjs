@@ -17,7 +17,7 @@
  * ({ defaultAccount, accounts }) is still read by email-host.cjs.
  */
 
-const {readSettings: readConfig,updateSettings} = require('./settings-store.cjs');
+const {readSettings: readConfig,updateSettings,isSecretUnavailable} = require('./settings-store.cjs');
 const { execFile } = require('node:child_process');
 const { NativeImapClient, createNativeSmtpTransport, loadEmailConfig, IMAP_HOST, SMTP_HOST } = require('./email-host.cjs');
 
@@ -31,7 +31,7 @@ const EMAIL_PRESETS = Object.freeze({
 });
 
 function maskSecret(value) {
-  const text = String(value || '');
+  const text = typeof value === 'string' ? value : '';
   return text ? '••••' + (text.length > 4 ? text.slice(-4) : '') : null;
 }
 
@@ -61,11 +61,14 @@ function serverFrom(section, name, fallback) {
 function discordStatus(section) {
   const row = section && typeof section === 'object' ? section : {};
   const rawList = Array.isArray(row.allowlist) ? row.allowlist : Array.isArray(row.allowUserIds) ? row.allowUserIds : [];
-  const token = String(row.token || '').trim();
+  const tokenUnavailable = isSecretUnavailable(row, 'token');
+  const token = typeof row.token === 'string' ? row.token.trim() : '';
   return {
     configured: token.length > 0,
-    hasToken: token.length > 0,
+    enabled: row.enabled === true,
+    hasToken: tokenUnavailable || token.length > 0,
     tokenMasked: maskSecret(token),
+    ...(tokenUnavailable ? { tokenUnavailable: true } : {}),
     appId: String(row.appId || '').trim(),
     allowlist: rawList.map((value) => String(value).trim()).filter(Boolean),
   };
@@ -93,22 +96,26 @@ function statusFromData(data) {
   const account = emailAccountOf(email);
   const secret = emailSecretOf(email, account);
   const webPhone = data && typeof data === 'object' && data.webPhone && typeof data.webPhone === 'object' ? data.webPhone : {};
-  const webToken = String(webPhone.token || '').trim();
+  const passwordUnavailable = isSecretUnavailable(email, 'appPassword') || (!secret && isSecretUnavailable(email?.accounts?.[account] || Object.values(email?.accounts || {})[0], 'password'));
+  const phoneTokenUnavailable = isSecretUnavailable(webPhone, 'token');
+  const webToken = typeof webPhone.token === 'string' ? webPhone.token.trim() : '';
   const port = Number(webPhone.port);
   return {
     discord: discordStatus(data && typeof data === 'object' ? data.discord : null),
     email: {
-      configured: !!account && !!secret,
+      configured: !!account && !!secret && !passwordUnavailable,
       account,
-      hasPassword: !!secret,
-      passwordMasked: maskSecret(secret),
+      hasPassword: passwordUnavailable || !!secret,
+      passwordMasked: passwordUnavailable ? null : maskSecret(secret),
+      ...(passwordUnavailable ? { passwordUnavailable: true } : {}),
       imap: serverFrom(email, 'imap', EMAIL_PRESETS.gmail.imap),
       smtp: serverFrom(email, 'smtp', EMAIL_PRESETS.gmail.smtp),
     },
     webPhone: {
       port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : DEFAULT_WEB_PORT,
-      hasToken: !!webToken,
+      hasToken: phoneTokenUnavailable || !!webToken,
       tokenMasked: maskSecret(webToken),
+      ...(phoneTokenUnavailable ? { tokenUnavailable: true } : {}),
     },
   };
 }
@@ -118,6 +125,7 @@ function applyIntegrationsPatch(data, patch = {}) {
   if (patch.discord && typeof patch.discord === 'object') {
     const input = patch.discord;
     const section = next.discord && typeof next.discord === 'object' ? next.discord : {};
+    const oldToken = section.token, oldAppId = section.appId;
     if (input.clearToken === true) delete section.token;
     else if (typeof input.token === 'string' && input.token.trim()) {
       if (input.token.trim().length > 500) throw new Error('That Discord bot token looks too long — paste the token from the Discord Developer Portal.');
@@ -135,6 +143,10 @@ function applyIntegrationsPatch(data, patch = {}) {
         .filter((value) => value && !seen.has(value) && seen.add(value))
         .slice(0, 100);
     }
+    // Save/Test never turn the bot on. A different identity, explicit
+    // removal, or clearing every allowed user requires a fresh Start.
+    if (input.clearToken === true || section.token !== oldToken || section.appId !== oldAppId
+        || (Array.isArray(input.allowlist) && !section.allowlist.length)) section.enabled = false;
     if (Object.keys(section).length) next.discord = section; else delete next.discord;
   }
   if (patch.email && typeof patch.email === 'object') {

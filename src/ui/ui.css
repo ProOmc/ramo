@@ -20,9 +20,15 @@
 #ramo-stage-overlay-v180 { position: fixed !important; inset: 0; }
 #ramo-stage-overlay-v180 > * { pointer-events: auto; }
 
+/* Small breathing room in normal windows, with an additional inset only
+   when the native work area is smaller than Chromium's viewport. */
+#ramo-stage-overlay-v180 {
+  --oc-bottom-clearance: max(18px, env(safe-area-inset-bottom, 0px), calc(var(--oc-work-area-overflow, 0px) + 12px));
+}
+
 /* The composer pin (ported from _styleComposer). */
 #ramo-composer-v180 {
-  position: absolute; bottom: 44px; min-height: 64px; height: auto;
+  position: absolute; bottom: max(44px, var(--oc-bottom-clearance)); min-height: 64px; height: auto;
   display: flex; align-items: center; gap: 7px; padding: 6px 9px;
   border: 1px solid var(--oc-rule, #3e4545); border-radius: 14px;
   background: var(--oc-paper, #282b2d); box-shadow: 0 6px 22px rgba(0,0,0,.16);
@@ -32,11 +38,11 @@
 /* The attached-text chip floats above the composer in the same slot the
    scope chips use; lift the chips out of the way when one is attached. */
 #ramo-composer-v180:has(.oc-attached-text) .oc-scope-chips { bottom: 100% !important; }
-/* The attach/paste notice floats below the composer (like the legacy
-   status note) instead of squeezing the text input. */
+/* Reserve a real composer row for the notice; the measured composer
+   footprint then keeps both the transcript and picker above it. */
 #ramo-composer-v180 .oc-image-notice {
-  position: absolute; top: calc(100% + 6px); left: 0; right: 0;
-  text-align: center; pointer-events: none; z-index: 2147483100;
+  order: 1; flex: 0 0 100%; min-width: 0;
+  color: var(--oc-text); text-align: center; overflow-wrap: anywhere;
   font: 500 11.5px/1.5 "Segoe UI", system-ui, sans-serif;
 }
 

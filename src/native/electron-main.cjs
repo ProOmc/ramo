@@ -729,11 +729,8 @@ ipcMain.handle('ramo:setup:cancel-pull', (event) => {
 ipcMain.handle('ramo:setup:test-local', async (event, port, model) => {
   if (!isProjectSender(event)) throw Error('Not authorized');
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('Enter a valid Ollama port.');
-  const inventory = await manager.listOllamaModels(port);
-  if (!inventory.online || !inventory.models.some((row) => row.name === model)) {
-    throw Error('Ollama is not running or this model is not installed. Check again, then try the test.');
-  }
-  await require('./quick-start.cjs').testLocalModel(port, model);
+  const localModel = await require('./work/ollama-inventory.cjs').localOllamaChatName(port, model);
+  await require('./quick-start.cjs').testLocalModel(port, localModel);
 });
 
 ipcMain.handle('ramo:setup:ollama-start',async (event, requestedPort)=>{
@@ -804,7 +801,12 @@ ipcMain.handle('ramo:integrations:status',event=>{
 ipcMain.handle('ramo:integrations:save',async(event,patch)=>{
   if(!isProjectSender(event))throw Error('Not authorized');
   if(!apiProviders)throw Error('Settings storage is not ready.');
-  return integrations.saveIntegrations(apiProviders.filePath,patch||{});
+  const status=integrations.saveIntegrations(apiProviders.filePath,patch||{});
+  if(patch?.discord || patch?.webPhone){
+    const live=await petWorkApi?.refreshIntegrations?.();
+    if(live)Object.assign(status.discord,live);
+  }
+  return status;
 });
 
 ipcMain.handle('ramo:integrations:test-discord',async event=>{

@@ -3,6 +3,7 @@
 function modelActionError(error, action = 'update model settings') {
   const raw = String(error?.message || error || '').replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '');
   if (/cancel(?:led|ed)/i.test(raw)) return 'Canceled.';
+  if (/runs remotely through Ollama|not a chat model/i.test(raw)) return raw;
   if (/model.*not found|model name.*required|choose (?:an |a )?(?:installed |ollama )?model/i.test(raw)) return 'Ramo couldn’t find that model. Choose an installed model in Settings → Setup, then try again.';
   if (/ECONNREFUSED|fetch failed|did not (?:respond|answer)|timed out|unreachable/i.test(raw)) return 'Ramo couldn’t reach the local server. Start it, then choose Refresh status.';
   if (/ENOENT|not installed|not configured|does not exist|select an existing/i.test(raw)) return 'A required app or file is missing. For Ollama, check Settings → Setup. For a custom server, check the files you selected.';
@@ -55,13 +56,19 @@ if (typeof document !== 'undefined') (()=>{
       if(p.canStartServerOnly)actions.append(button('Start without loading a model',()=>api.startServerOnly(p.id),'secondary'));
       if(p.kind==='llama'||p.kind==='custom')actions.append(button('Try loading with limited memory',()=>api.startWithOverride(p.id),'secondary'));
       if(p.kind==='ollama'){
-        const installed=p.installedModels||[];
+        const installed=p.ollamaModels||(p.installedModels||[]).map(name=>({name,localChat:true}));
         if(installed.length){
           const label=el('label','Model to load '),picker=el('select');
           picker.setAttribute('aria-label','Installed Ollama model');
-          for(const name of installed){const option=el('option',name);option.value=name;picker.append(option);}
-          if(installed.includes(p.model))picker.value=p.model;
-          label.append(picker);actions.append(label,button('Load selected model',()=>api.wake(p.id,picker.value)));
+          for(const row of installed){
+            const option=el('option',row.name+(row.remote?' · Remote through Ollama':row.localChat?'':' · Not a chat model'));
+            option.value=row.name;option.disabled=!row.localChat;picker.append(option);
+          }
+          const first=installed.find(row=>row.localChat&&row.name===p.model)||installed.find(row=>row.localChat);
+          if(first)picker.value=first.name;
+          else card.append(el('p','These models are listed for reference. Add a local chat model in Settings → Setup to load it here.'));
+          label.append(picker);actions.append(label);
+          if(first)actions.append(button('Load selected model',()=>api.wake(p.id,picker.value)));
         }else card.append(el('p',p.online?'No installed models. Add one in Settings → Setup.':'Start Ollama to see the models on this PC.'));
       }else if(p.model)actions.append(button('Wake / load model',()=>api.wake(p.id)));
       if(p.canStop)actions.append(button('Stop server',()=>api.stop(p.id),'danger'));

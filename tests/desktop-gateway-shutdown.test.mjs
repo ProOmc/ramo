@@ -127,3 +127,15 @@ test('a worker start already in flight cannot fork after close begins',async()=>
   await opening;
   assert.equal(worker.child,undefined);
 });
+
+test('ordinary close of an unpublished direct child defers the decision to its startup leases',async()=>{
+  const child=new Child();let publish;
+  const gateway=createDesktopGateway('/unused',appDir,{
+    ensure:(_,__,opts)=>{opts.onSpawn(child);return new Promise(done=>{publish=done})},
+    discover:async()=>null, startupGraceMs:0,
+  });
+  const opened=gateway.info();
+  assert.equal(await gateway.quit(),'deferred');
+  assert.deepEqual(child.kills,[]);
+  publish({});await opened;
+});

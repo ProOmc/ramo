@@ -705,7 +705,10 @@ const respond: RespondFn = (messages, loopConfig, signal) => {
 	// Sampling: an explicit user override wins; otherwise the vendor profile
 	// for this model and mode (tools available = agentic work, no tools =
 	// chat; summaries/repairs are utility calls).
-	const samplingValues = sampling.samplingFor(
+	// Saved cloud profiles use the provider's model defaults instead of
+	// llama.cpp sampling defaults and the local unlimited-token sentinel.
+	const isCloudProfile = selectedProfile.id.startsWith("api:");
+	const samplingValues = isCloudProfile ? {} : sampling.samplingFor(
 		`${selectedProfile.id} ${selectedProfile.model}`,
 		{ agentic: tools.length > 0, utility: loopConfig.purpose !== "turn" },
 	);
@@ -721,7 +724,7 @@ const respond: RespondFn = (messages, loopConfig, signal) => {
 			profile: selectedProfile,
 			messages: wireMessages,
 			...(tools.length > 0 ? { tools } : {}),
-			maxTokens: selectedProfile.outputTokens,
+			maxTokens: isCloudProfile ? undefined : selectedProfile.outputTokens,
 			temperature,
 			topP,
 			topK,
@@ -730,7 +733,9 @@ const respond: RespondFn = (messages, loopConfig, signal) => {
 			// the session level is only the fallback. Basalt cannot take the
 			// unlimited -1 cap, so it gets the measured room left.
 			transformPayload: (payload) => {
-				const next = generation.requestPolicy(payload, loopConfig.thinkingLevel ?? host?.thinking ?? "off");
+				const mode = generation.thinkingMode(loopConfig.thinkingLevel ?? host?.thinking ?? "off");
+				if (isCloudProfile) return { ...payload, ramo_work_mode: mode };
+				const next = generation.requestPolicy(payload, mode);
 				if (vision.isBasaltQwen4Profile(selectedProfile)) {
 					const projected = Number(lastProjectedInput) > 0 ? Number(lastProjectedInput) : Math.ceil(JSON.stringify(wireMessages).length / 4);
 					next.max_tokens = generation.answerRoom(nCtx, projected);

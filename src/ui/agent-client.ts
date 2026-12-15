@@ -1,6 +1,6 @@
 type BrowserStream={send:(value:object)=>Promise<void>;close:()=>void};
 export type CoreStatus = {
- gpu: { available: boolean; name?: string; utilization?: number; memoryUsed?: number; memoryTotal?: number; temperature?: number };
+ gpu: { available: boolean; name?: string; utilization?: number; memoryUsed?: number; memoryTotal?: number; temperature?: number; checkedAt?: number };
  task: { title: string; model?: string; status: string; tool?: string } | null;
  queued: number;
  models: { id: string; label: string; ready?: boolean; starting?: boolean }[];

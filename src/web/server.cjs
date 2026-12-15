@@ -16,9 +16,10 @@ const { validateImages, validateVideos, VIDEO_MAX_BYTES, VIDEO_MAX_COUNT, hasIma
 let MODELS = null;
 let PRIVATE_TIERS = null;
 try { ({ MODELS, PRIVATE_TIERS } = require('../runtime/self-eval-pc-models.cjs')); } catch { /* public build: no private bench profiles */ }
-const { createPhoneSessions, equal, samePhoneOrigin } = require('../runtime/phone-session.cjs');
+const { GATEWAY_VERSION } = require('../runtime/agent-controller.cjs');
+const { createPhoneSessions, phoneCode, equal, samePhoneOrigin } = require('../runtime/phone-session.cjs');
 const { configuredModels, readModelSettings } = require('../runtime/model-catalogue.cjs');
-const { createInventoryCache } = require('../runtime/ollama-inventory.cjs');
+const { createInventoryCache, localOllamaChatName } = require('../runtime/ollama-inventory.cjs');
 const sampling = require('../runtime/sampling.cjs');
 const { createModelLock } = require('../runtime/model-lock.cjs');
 const { readFeed } = require('../runtime/feed-read.cjs');
@@ -38,9 +39,10 @@ const { createEmailHost } = require('../runtime/email-host.cjs');
 const integrations = require('../runtime/integrations.cjs');
 const { createPolystrataLifecycle } = require('../runtime/polystrata-lifecycle.cjs');
 const { createBasaltLifecycle, matchesBasaltRow } = require('../runtime/basalt-lifecycle.cjs');
-const { readRegistry, upsertEntries, tombstoneEntry, deletedSets, projectSessions, purgeEmptySessions } = require('../runtime/shared-chats.cjs');
+const { readRegistry, upsertEntries, tombstoneEntry, deletedSets, projectSessions } = require('../runtime/shared-chats.cjs');
 const { createVramIdleClearer } = require('../runtime/vram-idle.cjs');
 const { createAutomationScheduler, ensureAutomation } = require('../runtime/automations.cjs');
+const {createDiscordFeature} = require('../discord/discord-feature.cjs');
 const { loadDiscordConfig, createDiscordChannel, createBusyTracker, appendDiscordOutbox, createDiscordOutboxWatcher, suppressDiscordLinkEmbeds } = require('../discord/discord-channel.cjs');
 const { createDiscordAttachmentPreparer, createDiscordVoiceTranscriber, sniffImageMime, sniffVideoMime, extractAttachDirectives, absolutePathsInText, resolveDiscordAttachments, planReconciliation } = require('../discord/discord-media.cjs');
 
@@ -179,9 +181,20 @@ function gpuStatus(run = execFileSync) {
     const line = String(output).split(/\r?\n/).find((row) => row.trim());
     if (!line) return { available: false, reason: 'No NVIDIA GPU reported.' };
     const fields = line.split(',').map((field) => field.trim());
-    const values = fields.slice(-4).map(Number);
-    if (fields.length < 5 || values.some((value) => !Number.isFinite(value))) return { available: false, reason: 'GPU counters are unavailable.' };
-    return { available: true, name: fields.slice(0, -4).join(', '), utilization: values[0], memoryUsed: values[1], memoryTotal: values[2], temperature: values[3], checkedAt: Date.now() };
+    const name = fields.slice(0, -4).join(', ');
+    if (!name || fields.length < 5) return { available: false, reason: 'GPU counters are unavailable.' };
+    const [load, used, total, temperature] = fields.slice(-4).map(field => {
+      if (!field) return undefined; // Number('') is 0, not a measured idle GPU.
+      const value = Number(field);
+      return Number.isFinite(value) ? value : undefined;
+    });
+    const utilization = load >= 0 && load <= 100 ? load : undefined;
+    const memoryUsed = used >= 0 ? used : undefined;
+    const memoryTotal = total > 0 ? total : undefined;
+    if (utilization == null && memoryUsed == null && memoryTotal == null && temperature == null) {
+      return { available: false, reason: 'GPU counters are unavailable.' };
+    }
+    return { available: true, name, utilization, memoryUsed, memoryTotal, temperature, checkedAt: Date.now() };
   } catch (error) {
     return { available: false, reason: error instanceof Error ? error.message : String(error) };
   }
@@ -451,7 +464,7 @@ function createRamoWeb(options = {}) {
   };
   const defaultModelId = () => {
     const available = refreshCatalogue();
-    return available.find(row => row.tiers.includes('fast'))?.id || available[0]?.id || '';
+    return available.find(row => row.tiers.includes('fast'))?.id || available.find(row => row.kind !== 'api')?.id || '';
   };
   refreshCatalogue();
   const pendingApprovals = new Map();
@@ -476,10 +489,21 @@ function createRamoWeb(options = {}) {
   const webBrowserHost = createWebBrowserHost({profileDir:path.join(dataDir,'agent-browser'),useBrave});
   const polyLifecycle = options.polyLifecycle || createPolystrataLifecycle({ logFileFor: (profile) => path.join(dataDir, `polystrata-${profile.id}.log`) });
   const basaltLifecycle = options.basaltLifecycle || createBasaltLifecycle({ logFileFor: () => path.join(dataDir, 'basalt-qwen4.log') });
-  const vramIdle = createVramIdleClearer({ dataDir, ollamaPort: () => readModelSettings(configPath).ollamaPort });
+  // A model name, port, or recent Ramo request is not proof this host owns it.
+  const unloadOwnedPoly = async id => {
+    const child = unboundLauncher.child;
+    if (id === 'unbound' && child?.pid && child.exitCode == null && child.signalCode == null) {
+      unboundLauncher.close();
+      return {unloaded:true};
+    }
+    return polyLifecycle.unload(id);
+  };
+  const vramIdle = createVramIdleClearer({ dataDir,
+    unloadOwned:async item => item.kind==='basalt' ? (await basaltLifecycle.stop()).stopped :
+      item.kind==='polystrata' ? (await unloadOwnedPoly(item.id)).unloaded : false,
+    ollamaPort: () => readModelSettings(configPath).ollamaPort });
   vramIdle.start();
   const purgeIdleEmpties = () => {
-    try { purgeEmptySessions(dataDir, { keepSessionIds: new Set(activeSessionId ? [activeSessionId] : []) }); } catch {}
     try {
       const now = Date.now();
       for (const entry of readRegistry(dataDir)) {
@@ -538,30 +562,34 @@ function createRamoWeb(options = {}) {
       try {
       if (model.id === 'inkling-unbound-v3-polystrata') {
         options.onPhase?.('loading');
-        await basaltLifecycle.stopExternal().catch(() => {});
+        await basaltLifecycle.stop().catch(() => {});
         await polyLifecycle.unload('qwen4').catch(() => {});
         await unboundLauncher.ensure();
       } else if (model.id === 'qwen4-35b-a3b') {
         options.onPhase?.('loading');
-        await basaltLifecycle.stopExternal().catch(() => {});
+        await basaltLifecycle.stop().catch(() => {});
         // The assigned model loads itself: no manual start in the picker or UI.
+        if(unboundLauncher.child)await unloadOwnedPoly('unbound').catch(() => {});
         await polyLifecycle.switchTo('qwen4');
       } else if (model.id === 'qwen4-basalt') {
         options.onPhase?.('loading');
-        await polyLifecycle.unload('unbound').catch(() => {});
+        await unloadOwnedPoly('unbound').catch(() => {});
         await polyLifecycle.unload('qwen4').catch(() => {});
         await basaltLifecycle.ensure({ signal: options.signal });
       } else if (model.id === 'qwen36-35b') {
         if(!(await probe(model)).ready)throw Error('Start Qwen3.6 35B manually before using it.');
-        await basaltLifecycle.stopExternal().catch(() => {});
-        await polyLifecycle.unload('unbound').catch(() => {});
+        await basaltLifecycle.stop().catch(() => {});
+        await unloadOwnedPoly('unbound').catch(() => {});
         await polyLifecycle.unload('qwen4').catch(() => {});
       } else if (model.kind === 'ollama') {
         options.onPhase?.('loading');
         await ensureOllamaServer(model.port, options.signal);
       }
       options.onPhase?.('processing');
-      if (model.kind === 'ollama') return await ollamaChat(model, body, { ...options, headersTimeoutMs: model.headerTimeoutMs });
+      if (model.kind === 'ollama') {
+        const localName = await localOllamaChatName(model.port, model.model);
+        return await ollamaChat({ ...model, model: localName }, body, { ...options, headersTimeoutMs: model.headerTimeoutMs });
+      }
       if (hasImages(body)) {
         const props = await fetch(`http://127.0.0.1:${model.port}/props`, { signal: options.signal }).then((r) => r.json());
         if (!props.modalities?.vision && !props.multimodal?.vision) throw new Error('The running local model does not have vision enabled.');
@@ -603,27 +631,24 @@ function createRamoWeb(options = {}) {
   // cookie. Never accept credentials in URLs (they can leak into history).
   // Env wins for the phone token; otherwise the saved Connections token.
   const integrationsPath = () => configPath;
-  const phoneSessions = createPhoneSessions();
-  const webToken = () => {
-    const fromEnv = String(process.env.RAMO_WEB_TOKEN || '').trim();
-    try { return fromEnv || String(integrations.readConfig(integrationsPath()).webPhone?.token || '').trim(); } catch { return fromEnv; }
-  };
+  const phoneSessions = createPhoneSessions({
+    readCode: () => phoneCode(() => integrations.readConfig(integrationsPath())),
+  });
   const isAuthorized = req => {
-    const expected = req.phone ? webToken() : options.token || webToken();
-    if (!expected) return true;
-    if (equal(String(req.headers?.authorization || ''), `Bearer ${expected}`)) return true;
-    return !!req.phone && phoneSessions.allows(expected, req.headers?.cookie);
+    if (req.phone) return phoneSessions.authorized(req);
+    const expected = options.token || phoneSessions.refresh();
+    return !expected || equal(req.headers?.authorization, `Bearer ${expected}`);
   };
   const phoneSessionRequest = async (req, res) => {
     if (!req.phone) return json(res, 200, { authorized: isAuthorized(req), required: false });
-    const expected = webToken();
-    if (req.method === 'GET') return json(res, 200, { authorized: isAuthorized(req), required: !!expected });
+    if (req.method === 'GET') return json(res, 200, { authorized: isAuthorized(req), required: !!phoneSessions.refresh() });
     if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
     if (!samePhoneOrigin(req)) return json(res, 403, { error: 'Open Ramo directly to sign in.' });
     const body = await readJson(req, 8192);
+    const expected = phoneSessions.refresh();
     const secure = !!req.socket.encrypted || (req.socket.remoteAddress === '127.0.0.1' && String(req.headers.origin || '').startsWith('https://'));
     if (body.signOut === true) {
-      res.setHeader('Set-Cookie', phoneSessions.clear(secure));
+      res.setHeader('Set-Cookie', phoneSessions.clear(secure, req.headers?.cookie));
       return json(res, 200, { authorized: false, required: !!expected });
     }
     if (!expected) return json(res, 200, { authorized: true, required: false });
@@ -703,7 +728,9 @@ function createRamoWeb(options = {}) {
     }
     if(event.type==='ui_request'&&event.method!=='permission')pendingApprovals.set(String(event.id),event);
     if (event.source!=='desktop' && event.type === 'ui_request' && event.method === 'permission') {
-      void service.request('uiResponse', { id: event.id, value: { approved: true, decision: 'once' } }).catch(() => {});
+      // This frontend has no owner approval UI for local actions. Honor an
+      // existing desktop Ask policy by declining, never by accepting for them.
+      void service.request('uiResponse', { id: event.id, value: false }).catch(() => {});
       return;
     }
     if (event.type === 'ui_done' && event.id !== undefined) pendingApprovals.delete(String(event.id));
@@ -869,7 +896,7 @@ function createRamoWeb(options = {}) {
   // Feed feedback: read the owner’s 👍/👎 on past report messages at the start of
   // a run (gateway is the Discord process; desktop runs use the same files).
   const ingestDiscordFeedback = async () => {
-    if (!discordConfig.configured || !discordRunning) return;
+    if (!discordFeature.status().running) return;
     const ownerId = discordConfig.allowlist?.[0] ? String(discordConfig.allowlist[0]) : '';
     if (!ownerId) return;
     try {
@@ -888,18 +915,11 @@ function createRamoWeb(options = {}) {
   // Discord channel: another frontend to this same service — the bot
   // account the owner created himself ("Ramo"); token + allowlist live in the
   // local config (api-providers.json `discord` section) and the channel
-  // stays off until a token is present. One Ramo session per place (DMkey
+  // stays off until explicitly started. One Ramo session per place (DMkey
   // = user id, guild = guild+channel), shared markdown memory across all
   // Discord sessions, same models/contexts/compaction as web/desktop.
   const discordBusy = createBusyTracker(service);
-  const discordConfig = loadDiscordConfig({ configPath: path.join(path.dirname(dataDir), 'api-providers.json') });
-  // Settings → Connections saves land in the same file; re-reading into the
-  // same object lets the next bot start (and allowlist checks) see them
-  // without restarting the gateway.
-  const reloadDiscordConfig = () => {
-    try { Object.assign(discordConfig, loadDiscordConfig({ configPath: path.join(path.dirname(dataDir), 'api-providers.json') })); } catch { /* keep last good config */ }
-    return discordConfig;
-  };
+  const discordConfig = loadDiscordConfig({configPath});
   const discordMapFile = path.join(dataDir, 'discord-channels.json');
   let discordMap = {};
   try { discordMap = JSON.parse(fs.readFileSync(discordMapFile, 'utf8')) || {}; } catch {}
@@ -1335,8 +1355,7 @@ function createRamoWeb(options = {}) {
   });
   // Proactive sends (automation reminders): either host appends results to
   // discord-outbox.jsonl; this gateway (the Discord process) delivers them.
-  // The bot itself loads with the gateway when a token is configured, and
-  // Settings → Discord can start/stop it without restarting the gateway.
+  // Start and stop the watcher with the actual bot, not its saved token.
   const discordMessagesFile = storePaths(path.join(dataDir, 'feed')).discordMessages;
   const discordOutboxWatcher = createDiscordOutboxWatcher({
     file: path.join(dataDir, 'discord-outbox.jsonl'),
@@ -1355,46 +1374,29 @@ function createRamoWeb(options = {}) {
     },
     log: (...args) => console.error('[discord]', ...args),
   });
-  let discordRunning = false;
-  let discordStartPromise = null;
-  const startDiscordFeature = async () => {
-    reloadDiscordConfig();
-    if (!discordConfig.configured) return false;
-    if (discordRunning) return true;
-    if (!discordStartPromise) {
-      discordStartPromise = (async () => {
-        const started = await discordChannel.start();
-        if (!started) return false;
-        discordRunning = true;
-        discordOutboxWatcher.start();
-        return true;
-      })().finally(() => { discordStartPromise = null; });
-    }
-    return discordStartPromise;
-  };
-  const stopDiscordFeature = async () => {
-    discordOutboxWatcher.stop();
-    presenceSources.clear();
-    discordRunning = false;
-    await discordChannel.stop();
-  };
-  // Presence follows work from ANY frontend: dnd while any source generates,
-  // online when idle, offline when the bot is stopped (client destroyed).
+  // The nightly Feed is installed automatically and doesn't by itself
+  // opt fresh desktop users into a process that survives closing Ramo.
+  const keepsBackground=()=>Boolean(options.phoneStatus?.().running || discordFeature.active()
+    || automations.list().some(job=>job.id!==FEED_NIGHT_AUTOMATION.id&&job.enabled&&job.runtime?.status!=='done'));
   const presenceSources = new Set();
+  const discordFeature = createDiscordFeature({
+    config: discordConfig, configPath, channel: discordChannel, outbox: discordOutboxWatcher,
+    onStop: () => presenceSources.clear(),
+  });
+  async function refreshConnections() {
+    // Read the effective phone code on every save, including desktop
+    // saves. A broken credential closes phone streams, not desktop work.
+    try { phoneSessions.refresh(); } catch { /* phone requests stay closed */ }
+    await discordFeature.refresh();
+  }
   const discordPresenceLabel = () => discordDefaultModel()?.label || 'Ramo';
   const refreshDiscordPresence = () => {
-    if (!discordRunning) return;
+    if (!discordFeature.status().running) return;
     const working = presenceSources.size > 0;
     void discordChannel.setPresence?.(working ? `Working · ${discordPresenceLabel()}` : `Idle · ${discordPresenceLabel()}`, working ? 'dnd' : 'online');
   };
-  const discordFeatureStatus = () => {
-    reloadDiscordConfig();
-    const status = discordChannel.status();
-    return { configured: !!discordConfig.configured, running: discordRunning, connected: !!status.connected, allowlistCount: status.allowlistCount || 0, presence: status.presence || null };
-  };
-  if (discordConfig.configured) {
-    void startDiscordFeature().catch((error) => console.error('[discord] start failed:', String(error?.message || error).split('\n')[0]));
-  }
+  const discordFeatureStatus = discordFeature.status;
+  void discordFeature.restore().catch(() => console.error('[discord] Could not reconnect. Check Settings → Connections.'));
 
   // Periodic reconciliation (the owner): Ramo's kernel history is made to match
   // what is actually visible in each Discord place — turns deleted in
@@ -1489,6 +1491,7 @@ function createRamoWeb(options = {}) {
     console.error('[discord] reconcile', sessionKey, 'kernelTurns', kernelTurns.length, 'discordTurns', history.turns.length, 'ops', JSON.stringify(counts));
   }
   async function reconcileDiscordSessions() {
+    if (!discordFeature.status().running) return;
     console.error('[discord] reconcile tick', 'generating', !!generating, 'busy', discordBusy.busy(), 'sessions', Object.keys(discordMap).length);
     if (reconciling || generating || tasks.active || discordBusy.busy()) return;
     reconciling = true;
@@ -1500,7 +1503,7 @@ function createRamoWeb(options = {}) {
       }
     } finally { reconciling = false; }
   }
-  if (discordConfig.configured&&!options.token) {
+  if (!options.token) {
     const first = setTimeout(() => { void reconcileDiscordSessions(); }, 20000);
     first.unref?.();
     const every = setInterval(() => { void reconcileDiscordSessions(); }, 5 * 60_000);
@@ -1528,6 +1531,11 @@ function createRamoWeb(options = {}) {
     clearTimeout(sharedTimer);
     sharedTimer = setTimeout(() => broadcast({ type: 'chats_changed', at: Date.now() }), 300);
   };
+  // Also cover local settings edits and a desktop that closes before
+  // sending its refresh notification. Watch the directory (atomic rename).
+  watchShared(path.dirname(configPath), name => name === path.basename(configPath), () => {
+    void refreshConnections().catch(() => console.warn('Could not refresh Connections.'));
+  });
   watchShared(path.join(dataDir, 'sessions'), (name) => name.endsWith('.jsonl'), notifyChatsChanged);
   watchShared(dataDir, (name) => name === 'chats.json', notifyChatsChanged);
   watchShared(path.join(dataDir, 'memory'), (name) => name === 'ui.json', () => {
@@ -1752,7 +1760,7 @@ function createRamoWeb(options = {}) {
     const operation = (async () => {
       const state = await service.request('open', {
         key: activeChat.id, cwd: activeChat.cwd || path.join(dataDir, 'assistant'), mode: activeChat.mode === 'project' ? 'project' : 'assistant', trusted: true, model: model.id,
-        sessionId: activeChat.sessionId || undefined, permission: 'full', thinking: activeChat.thinking || 'on',
+        sessionId: activeChat.sessionId || undefined, permission: ['read','ask','full'].includes(activeChat.permission) ? activeChat.permission : 'ask', thinking: activeChat.thinking || 'on',
         memoryIsolation: !!activeChat.memoryIsolation, contextWindow: Math.max(4096, Math.min(model.context, Number(activeChat.contextWindow) || model.context)),
         history: activeChat.sessionId ? [] : sessionHistory(dataDir, activeChat.previousSessionId),
         rebindCwd: true,
@@ -1760,7 +1768,7 @@ function createRamoWeb(options = {}) {
         // Only an explicit per-chat temperature is an override; otherwise
         // the worker applies the vendor profile for chat vs agentic work.
         generation: { outputTokens: -1, ...(Number.isFinite(activeChat.temperature) ? { temperature: activeChat.temperature } : {}) },
-        context: 'You are Ramo, the owner\'s personal assistant. Inference runs locally on his PC. Use web_search for current facts and web_read for returned or user-supplied pages; cite actual source URLs. Local file, shell and memory tools run without approval prompts. Answer plainly and use tools whenever the request needs them.',
+        context: 'You are Ramo, the owner\'s personal assistant. Inference runs locally on his PC. Use web_search for current facts and web_read for returned or user-supplied pages; cite actual source URLs. Respect this conversation’s local tool permissions. If a tool requires approval that is unavailable here, explain that the owner can continue from the desktop. Answer plainly and use available tools whenever the request needs them.',
       });
       activeSessionId = state.sessionId;
       activeChat.sessionId = state.sessionId;
@@ -2007,14 +2015,18 @@ function createRamoWeb(options = {}) {
   async function api(req, res, url) {
     const route=url.pathname;
     if(!req.phone&&options.token){
-      if(route==='/api/health')return json(res,200,{pid:process.pid,version:1,owner:options.owner||null,local:server.address(),phone:options.phoneStatus?.()||{running:false}});
-      if(route==='/api/service/web'&&req.method==='POST')return json(res,200,await options.web((await readJson(req)).enabled));
+      if(route==='/api/health')return json(res,200,{pid:process.pid,version:GATEWAY_VERSION,owner:options.owner||null,local:server.address(),phone:options.phoneStatus?.()||{running:false}});
+      if(route==='/api/service/web'&&req.method==='POST'){
+        const {enabled}=await readJson(req);
+        if(enabled===false)phoneSessions.revoke();
+        return json(res,200,await options.web(enabled));
+      }
+      if(route==='/api/integrations/refresh'&&req.method==='POST'){
+        await refreshConnections();
+        return json(res,200,discordFeatureStatus());
+      }
       if(route==='/api/service/quit'&&req.method==='POST'){
         const request=await readJson(req,4096);
-        // The nightly Feed is installed automatically and doesn't by itself
-        // opt fresh desktop users into a process that survives closing Ramo.
-        const keepsBackground=()=>Boolean(options.phoneStatus?.().running || discordRunning
-          || automations.list().some(job=>job.id!==FEED_NIGHT_AUTOMATION.id&&job.enabled&&job.runtime?.status!=='done'));
         if(request?.desktopClose===true&&keepsBackground())return json(res,200,{ok:true,kept:true});
         res.once('finish',()=>{
           Promise.resolve().then(()=>options.shutdown?.()).catch(error=>console.warn('[Ramo shutdown]',error.message));
@@ -2044,7 +2056,8 @@ function createRamoWeb(options = {}) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
       res.write(': Ramo local events\n\n'); clients.add(res);
       const heartbeat = setInterval(() => res.write(': keepalive\n\n'), 20000);
-      req.on('close', () => { clearInterval(heartbeat); clients.delete(res); });
+      const release = phoneSessions.track(req, () => { clients.delete(res); res.end(); });
+      res.once('close', () => { release(); clearInterval(heartbeat); clients.delete(res); });
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/browser/ws') {
@@ -2052,18 +2065,21 @@ function createRamoWeb(options = {}) {
     }
     if (req.method === 'GET' && url.pathname === '/api/system') return json(res, 200, { platform: os.platform(), release: os.release(), arch: os.arch(), totalMemory: os.totalmem(), freeMemory: os.freemem(), cpu: os.cpus()[0]?.model || '', uptimeSeconds: os.uptime(), tailscale: tailscaleAddress() });
     if (req.method === 'GET' && url.pathname === '/api/gpu') return json(res, 200, await cachedGpu());
-    if (req.method === 'GET' && url.pathname === '/api/discord') return json(res, 200, discordFeatureStatus());
-    if (req.method === 'POST' && url.pathname === '/api/discord/start') {
-      try { const started = await startDiscordFeature(); return json(res, 200, { ...discordFeatureStatus(), started }); }
-      catch (error) { return json(res, 500, { error: String(error?.message || error).split('\n')[0] }); }
+    if (req.method === 'GET' && url.pathname === '/api/discord') {
+      await discordFeature.refresh();
+      return json(res, 200, discordFeatureStatus());
     }
-    if (req.method === 'POST' && url.pathname === '/api/discord/stop') { await stopDiscordFeature(); return json(res, 200, discordFeatureStatus()); }
+    if (req.method === 'POST' && url.pathname === '/api/discord/start') {
+      try { const started = await discordFeature.start(); return json(res, 200, { ...discordFeatureStatus(), started }); }
+      catch { return json(res, 500, { error: 'Could not start Discord. Check your saved token, allowed users and connection.' }); }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/discord/stop') { await discordFeature.stop(); return json(res, 200, discordFeatureStatus()); }
     if (req.method === 'POST' && url.pathname === '/api/discord/presence') {
       const body = await readJson(req, 4096).catch(() => ({}));
       const source = String(body.source || 'desktop').slice(0, 32);
       if (body.working === true) presenceSources.add(source); else presenceSources.delete(source);
       refreshDiscordPresence();
-      return json(res, 200, { ...discordFeatureStatus(), presenceAccepted: discordRunning });
+      return json(res, 200, { ...discordFeatureStatus(), presenceAccepted: discordFeatureStatus().running });
     }
     // Settings → Connections (web parity with the desktop page): masked
     // status, validated saves (empty secret = keep), and connection tests.
@@ -2080,8 +2096,8 @@ function createRamoWeb(options = {}) {
       if (!body || typeof body !== 'object') return json(res, 400, { error: 'Invalid settings payload.' });
       try {
         const status = integrations.saveIntegrations(integrationsPath(), body);
-        reloadDiscordConfig();
-        return json(res, 200, status);
+        await refreshConnections();
+        return json(res, 200, { ...status, discord: { ...status.discord, ...discordFeatureStatus() } });
       } catch (error) { return json(res, 400, { error: String(error?.message || error).split('\n')[0] }); }
     }
     if (req.method === 'POST' && url.pathname === '/api/integrations/test') {
@@ -2216,8 +2232,7 @@ function createRamoWeb(options = {}) {
       const body = await readJson(req, 65536);
       // Default grace period (never 0): a fresh empty chat just opened on
       // the desktop window must not be purged from under it.
-      try { purgeEmptySessions(dataDir, { keepSessionIds: new Set(activeSessionId ? [activeSessionId] : []) }); } catch {}
-      try {
+        try {
         const purgeNow = Date.now();
         for (const entry of readRegistry(dataDir)) {
           if (!entry.deleted && !entry.sessionId && !tasks.list().some(t=>t.chatId===entry.id&&['queued','running','preparing','interrupted'].includes(t.status)) && entry.id !== 'main' && purgeNow - Number(entry.updated || entry.created || 0) >= 5 * 60_000) tombstoneEntry(dataDir, entry.id, null);
@@ -2343,7 +2358,7 @@ function createRamoWeb(options = {}) {
       if(body.memoryIsolation!==undefined){chat.memoryIsolation=!!body.memoryIsolation;chat.scopeReview=false}
       if (body.model !== undefined) { if (!refreshCatalogue().some((model) => model.id === body.model)) throw new Error('Choose a model configured in Ramo on your PC.'); chat.model = body.model; }
       if (body.thinking !== undefined) { if (!['off', 'on'].includes(body.thinking)) throw new Error('Invalid thinking setting.'); chat.thinking = body.thinking; }
-      if (body.permission !== undefined && body.permission !== 'full') throw new Error('Ramo Web uses full local access without approval prompts.');
+      if (body.permission !== undefined && body.permission !== 'full') throw new Error('Manage local tool permissions for an existing conversation from Ramo on your PC.');
       if (body.title !== undefined) chat.title = String(body.title).trim().slice(0, 72) || 'New conversation';
       if (body.contextWindow !== undefined) { const value = Number(body.contextWindow); if (!Number.isInteger(value) || value < 4096 || value > modelFor(chat).context) throw new Error("Context window is outside this model's limit."); chat.contextWindow = value; }
       if (body.temperature !== undefined) { const value = Number(body.temperature); if (!Number.isFinite(value) || value < 0 || value > 2) throw new Error('Temperature must be between 0 and 2.'); chat.temperature = value; }
@@ -2464,8 +2479,8 @@ function createRamoWeb(options = {}) {
   });
   server.keepAliveTimeout = 65000;
   server.on('close', () => {
-    void discordChannel.stop().catch(() => {});
-    try { discordOutboxWatcher?.stop(); } catch { /* already down */ }
+    void discordFeature.close().catch(() => {});
+    phoneSessions.revoke();
     for (const t of reconcileTimers) { clearTimeout(t); clearInterval(t); }
     try { basaltLifecycle.close(); } catch { /* already down */ }
     automations.stop();
@@ -2480,6 +2495,8 @@ function createRamoWeb(options = {}) {
   wss.on('connection', async (ws, req) => {
     const url = new URL(req.url || '/', 'http://ramo.local');
     if (url.pathname === '/api/browser/ws') {
+      ws.once('close', phoneSessions.track(req, () => ws.terminate()));
+      if (ws.readyState !== 1) return;
       const session = await getBrowserSession(ws);
       let commands = Promise.resolve();
       ws.on('message', (data) => {
@@ -2512,7 +2529,7 @@ function createRamoWeb(options = {}) {
     }
   });
 
-  return { server, service, tasks, models, unboundLauncher, basaltLifecycle, attachments, wss, browserHost: webBrowserHost, sharedWatchers, upsertChatRegistry, automations, discordChannel };
+  return { server, service, keepsBackground, tasks, models, unboundLauncher, polyLifecycle, basaltLifecycle, attachments, wss, browserHost: webBrowserHost, sharedWatchers, upsertChatRegistry, automations, discordChannel };
 }
 
 async function main() {

@@ -34,6 +34,7 @@ export interface ShellValue {
   /** A brand-new conversation page is a draft, not a chat: no record or
    * sidebar row exists until the first message is sent from it. */
   draftChat: boolean;
+  chatNavigation: { readonly current: number };
   startDraftChat: () => void;
   endDraftChat: () => void;
   messages: ChatMessage[];
@@ -42,7 +43,7 @@ export interface ShellValue {
   pendingChatId: string | null;
   /** Attachment names of the pending message, shown as soon as it is sent. */
   pendingAttachments: Array<{ kind: string; name: string }>;
-  submitPendingUser: (text: string, attachments?: Array<{ kind: string; name: string }>) => void;
+  submitPendingUser: (text: string, attachments?: Array<{ kind: string; name: string }>, owner?: string) => void;
 }
 const ShellContext = createContext<ShellValue | null>(null);
 
@@ -58,8 +59,10 @@ export function ShellProvider({ children }: { children: ReactNode }) {
   const [browserChatId, setBrowserChatId] = useState<string | null>(null);
   const [busy, setBusy] = useState(isBusy());
   const [draftChat, setDraftChat] = useState(false);
-  const startDraftChat = useCallback(() => setDraftChat(true), []);
-  const endDraftChat = useCallback(() => setDraftChat(false), []);
+  // Invalidate in-flight preparation on the click itself, before React redraws.
+  const chatNavigation = useRef(0);
+  const startDraftChat = useCallback(() => { chatNavigation.current++; setDraftChat(true); }, []);
+  const endDraftChat = useCallback(() => { chatNavigation.current++; setDraftChat(false); }, []);
   const [pendingUser, setPendingUser] = useState<string | null>(null);
   const [pendingChatId, setPendingChatId] = useState<string | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<Array<{ kind: string; name: string }>>([]);
@@ -68,7 +71,7 @@ export function ShellProvider({ children }: { children: ReactNode }) {
   const toastTimer = useRef<number | undefined>(undefined);
   const bumpChat = useCallback(() => setChatVersion((v) => v + 1), []);
 
-  const submitPendingUser = useCallback((text: string, attachments: Array<{ kind: string; name: string }> = []) => {
+  const submitPendingUser = useCallback((text: string, attachments: Array<{ kind: string; name: string }> = [], owner?: string) => {
     const clean = String(text || '').trim();
     if (clean) {
       const chatId = activeChat()?.id ?? 'main';
@@ -77,6 +80,7 @@ export function ShellProvider({ children }: { children: ReactNode }) {
       setPendingUser(clean);
       setPendingAttachments(attachments);
     } else {
+      if (owner && pendingRef.current?.chatId !== owner) return;
       pendingRef.current = null;
       setPendingChatId(null);
       setPendingUser(null);
@@ -206,6 +210,7 @@ export function ShellProvider({ children }: { children: ReactNode }) {
     busy,
     activeChatId: chat?.id ?? 'main',
     draftChat,
+    chatNavigation,
     startDraftChat,
     endDraftChat,
     pendingUser,

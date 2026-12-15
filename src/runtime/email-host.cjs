@@ -17,7 +17,7 @@
  */
 
 const fs = require('node:fs');
-const {readSettings} = require('./settings-store.cjs');
+const {readSettings,isSecretUnavailable} = require('./settings-store.cjs');
 const net = require('node:net');
 const tls = require('node:tls');
 const crypto = require('node:crypto');
@@ -89,6 +89,7 @@ function parseEmailConfig(data, configPath) {
   if (!account) throw notConfiguredError(configPath);
   if (!isValidAddress(account)) throw invalidConfigError(configPath, 'email.account is not a valid email address');
 
+  if (isSecretUnavailable(section, 'appPassword')) throw invalidConfigError(configPath, 'the saved app password could not be opened; replace it in Settings → Connections');
   let password = '';
   if (typeof section.appPassword === 'string') {
     password = section.appPassword;
@@ -99,6 +100,7 @@ function parseEmailConfig(data, configPath) {
         if (key.toLowerCase() === account) { row = section.accounts[key]; break; }
       }
     }
+    if (isSecretUnavailable(row, 'password')) throw invalidConfigError(configPath, 'the saved app password could not be opened; replace it in Settings → Connections');
     if (row && typeof row.password === 'string') password = row.password;
   }
   // Gmail shows app passwords in space-separated groups; the login accepts

@@ -1,6 +1,6 @@
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
-const {connect}=require('./agent-controller.cjs');
+const {connect,discover}=require('./agent-controller.cjs');
 const {createDesktopGateway}=require('./desktop-gateway.cjs');
 const {readRegistry,projectSessions}=require('./shared-chats.cjs');
 function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindow}){
@@ -8,6 +8,7 @@ function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindo
  const desktopGateway=createDesktopGateway(root,appDir);
  let closing=false,quitReady=false,explicitQuit=false,stream,previous,viewer;
  const contexts=new Map(),requests=new Map();
+ let warnedVersion=false;
  const info=desktopGateway.info;
  const call=async(route,body)=>connect(await info(),route,body);
  const rpc=(method,params={},context=undefined)=>call('/api/desktop',{method,params,owner:context});
@@ -30,7 +31,10 @@ function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindo
     }
    });
    stream.on('error',()=>{});stream.once('close',()=>{if(!closing)setTimeout(listen,1500)});
-  }catch(e){if(!closing)setTimeout(listen,3000)}
+  }catch(e){
+    if(!closing&&e.code==='RAMO_GATEWAY_VERSION'&&!warnedVersion){warnedVersion=true;dialog?.showErrorBox?.('Restart the previous Ramo service',e.message);}
+    if(!closing)setTimeout(listen,3000);
+   }
  }
  void listen();
  const handle=(key,fn)=>ipcMain.handle('ramo:'+key,(event,...args)=>{if(!isProjectSender(event))throw Error('Not authorized');return fn(...args)});
@@ -146,6 +150,11 @@ function install({app,ipcMain,dialog,shell,apiProviders,isProjectSender,getWindo
    .catch(error=>console.warn('[Ramo shutdown]',error.message))
    .finally(()=>{quitReady=true;app.quit()});
  });
- return {models,getService:()=>({request,search:args=>rpc('search',args)})};
+ // Notify only a running service, without spawning it or forwarding secrets.
+ async function refreshIntegrations(){
+  const record=await discover(root);
+  if(record)return connect(record,'/api/integrations/refresh',{});
+ }
+ return {models,refreshIntegrations,getService:()=>({request,search:args=>rpc('search',args)})};
 }
 module.exports={install};

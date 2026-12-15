@@ -1,7 +1,6 @@
 'use strict';
 
 const fs=require('node:fs');
-const https=require('node:https');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const {ReadableStream}=require('node:stream/web');
@@ -9,6 +8,141 @@ const {readSettings,updateSettings}=require(path.basename(__dirname)==='native'?
 
 const GEMINI_ENDPOINT='https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
 const cleanText=(value,max=160)=>String(value??'').trim().slice(0,max);
+
+const positiveTokens=value=>Number.isSafeInteger(value)&&value>0?value:undefined;
+const usageProviders=new Set(['openai','anthropic','openrouter','gemini']);
+const chatTool=tool=>tool?.type==='function'&&typeof tool.function?.name==='string';
+
+// Both Setup's test and the worker gateway speak the same internal Chat
+// Completions dialect. Translate once, at the provider boundary. The -1
+// sentinel and the template flags belong to local model servers, not APIs.
+function cloudRequest(provider,payload,responses){
+  const {ramo_work_mode:mode,chat_template_kwargs:template,think,options,_chatStream,_ldrNative,
+    max_tokens,max_completion_tokens,max_output_tokens,...request}=payload;
+  const cap=positiveTokens(max_completion_tokens)??positiveTokens(max_output_tokens)??positiveTokens(max_tokens);
+  request.stream=true;
+  if(responses)return responsesRequest(request,cap);
+  // An explicit direct call to a custom compatible server can still use its
+  // configurable template; never pass the worker's generated local template.
+  if(provider==='openai-compatible'&&mode===undefined&&template!==undefined)request.chat_template_kwargs=template;
+  if(provider==='openai'||provider==='anthropic'||provider==='gemini'){
+    delete request.top_k;
+    delete request.min_p;
+  }
+  if(provider==='openai'&&Array.isArray(request.messages)){
+    request.messages=request.messages.map(message=>{
+      if(message?.role==='assistant'){
+        const {reasoning_content,reasoning,reasoning_text,...official}=message;
+        return official;
+      }
+      if(message?.role==='tool'){
+        const {name,...official}=message;
+        return official;
+      }
+      return message;
+    });
+  }
+  if(mode!==undefined&&!usageProviders.has(provider))delete request.stream_options;
+  if(!request.stream_options&&usageProviders.has(provider))request.stream_options={include_usage:true};
+  if(cap!==undefined){
+    if(provider==='openai'||provider==='openrouter')request.max_completion_tokens=cap;
+    else if(provider==='openai-compatible'&&positiveTokens(max_completion_tokens)!==undefined)request.max_completion_tokens=cap;
+    else request.max_tokens=cap;
+  }
+  // Preserve explicitly provided provider options. Only map a UI switch where
+  // an identified model/protocol documents it; unknown models keep defaults.
+  if(provider==='gemini'&&request.reasoning_effort===undefined&&!request.extra_body&&mode==='off'&&/^gemini-2\.5-flash(?:$|-)/i.test(request.model))request.reasoning_effort='none';
+  return request;
+}
+
+function responsesRequest(payload,cap){
+  const input=[];
+  for(const message of (Array.isArray(payload.messages)?payload.messages:[])){
+    if(message?.role==='tool'){
+      input.push({type:'function_call_output',call_id:String(message.tool_call_id||''),output:String(message.content??'')});
+      continue;
+    }
+    if(!['system','developer','user','assistant'].includes(message?.role))continue;
+    const content=Array.isArray(message.content)?message.content.flatMap(part=>{
+      if(typeof part==='string'||part?.type==='text')return [{type:'input_text',text:typeof part==='string'?part:part.text}];
+      if(part?.type==='image_url'&&part.image_url?.url)return [{type:'input_image',image_url:part.image_url.url,detail:part.image_url.detail||'auto'}];
+      return [];
+    }):String(message.content??'');
+    if(content.length)input.push({role:message.role,content});
+    for(const call of (Array.isArray(message.tool_calls)?message.tool_calls:[])){
+      input.push({type:'function_call',call_id:String(call.id||''),name:String(call.function?.name||''),arguments:String(call.function?.arguments||'{}')});
+    }
+  }
+  const request={model:payload.model,input,stream:true};
+  if(cap!==undefined)request.max_output_tokens=cap;
+  const tools=(Array.isArray(payload.tools)?payload.tools:[]).filter(chatTool).map(({function:tool})=>({type:'function',strict:false,...tool}));
+  if(tools.length){
+    request.tools=tools;
+    if(payload.tool_choice?.type==='function')request.tool_choice={type:'function',name:payload.tool_choice.function?.name};
+    else if(['auto','none','required'].includes(payload.tool_choice))request.tool_choice=payload.tool_choice;
+  }
+  if(typeof payload.parallel_tool_calls==='boolean')request.parallel_tool_calls=payload.parallel_tool_calls;
+  if(payload.reasoning)request.reasoning=payload.reasoning;
+  else if(payload.reasoning_effort)request.reasoning={effort:payload.reasoning_effort};
+  if(payload.text)request.text=payload.text;
+  else if(payload.response_format?.type==='json_schema')request.text={format:{type:'json_schema',...payload.response_format.json_schema}};
+  else if(payload.response_format?.type==='json_object')request.text={format:{type:'json_object'}};
+  for(const key of ['store','temperature','top_p','metadata','include','truncation','service_tier']){
+    if(payload[key]!==undefined)request[key]=payload[key];
+  }
+  return request;
+}
+
+function redactProvider(value,headers){
+  const key=headers['x-api-key']||/^Bearer (.+)$/i.exec(headers.Authorization||'')?.[1];
+  const text=String(value??'');
+  return key?text.split(key).join('[configured credential]'):text;
+}
+
+function providerError(remote,headers,detail='',status,statusText=''){
+  const message=typeof remote?.message==='string'?remote.message:typeof remote==='string'?remote:detail;
+  const safe=redactProvider(message,headers).slice(0,1600);
+  const error=Error('API provider returned '+(status?'HTTP '+status+(statusText?' '+redactProvider(statusText,headers):''):'a response error')+(safe?': '+safe:''));
+  error.status=status;
+  error.providerCode=redactProvider(remote?.status??remote?.code??'',headers).slice(0,100);
+  return error;
+}
+
+function responseEvents(headers){
+  let sawText=false,toolIndex=new Map();
+  const callDelta=(item,index)=>({index,id:String(item.call_id||item.id||''),type:'function',function:{name:String(item.name||''),arguments:String(item.arguments||'')}});
+  const emit=(delta={},finish_reason=null,usage)=>({choices:[{delta,finish_reason}],usage});
+  function complete(result){
+    if(result?.error||result?.status==='failed')throw providerError(result.error,headers,'The provider could not complete the request.');
+    if(!Array.isArray(result?.output)&&typeof result?.output_text!=='string'&&result?.status!=='incomplete')throw Error('API provider returned no Responses result.');
+    const delta={};
+    const output=Array.isArray(result.output)?result.output:[];
+    if(!sawText)delta.content=output.flatMap(item=>item.type==='message'?(item.content||[]):[]).filter(part=>part.type==='output_text').map(part=>part.text||'').join('')||result.output_text;
+    const missing=output.filter(item=>item.type==='function_call'&&!toolIndex.has(item.id)).map(item=>{
+      const index=toolIndex.size;toolIndex.set(item.id,index);return callDelta(item,index);
+    });
+    if(missing.length)delta.tool_calls=missing;
+    const raw=result.usage;
+    const usage=raw?{prompt_tokens:raw.input_tokens,completion_tokens:raw.output_tokens,total_tokens:raw.total_tokens}:undefined;
+    const reason=result.status==='incomplete'?(result.incomplete_details?.reason==='max_output_tokens'?'length':'content_filter'):toolIndex.size?'tool_calls':'stop';
+    return emit(delta,reason,usage);
+  }
+  return {
+    json:complete,
+    event(event){
+      if(event.type==='error'||event.type==='response.failed')throw providerError(event.error||event.response?.error||event,headers);
+      if(event.type==='response.completed'||event.type==='response.incomplete')return complete(event.response);
+      if(event.type==='response.output_text.delta'&&typeof event.delta==='string'){sawText=true;return emit({content:event.delta});}
+      if(event.type==='response.reasoning_summary_text.delta'&&typeof event.delta==='string')return emit({reasoning_content:event.delta});
+      if(event.type==='response.output_item.added'&&event.item?.type==='function_call'){
+        if(toolIndex.has(event.item.id))return;
+        const index=toolIndex.size;toolIndex.set(event.item.id,index);
+        return emit({tool_calls:[callDelta(event.item,index)]});
+      }
+      if(event.type==='response.function_call_arguments.delta'&&toolIndex.has(event.item_id))return emit({tool_calls:[{index:toolIndex.get(event.item_id),function:{arguments:event.delta}}]});
+    }
+  };
+}
 
 function normalizeEndpoint(value){
   let url;
@@ -224,8 +358,7 @@ class RamoApiProviders{
     const row = (Array.isArray(data.known) ? data.known : []).find((item) => item && item.provider === provider);
     const key = this._environmentKey(provider) || String(row?.key || '');
     if (!key) throw Error(`No ${def.name} key saved. Paste one in Settings → API keys or set ${def.env}.`);
-    const headers = { ...(def.headers || {}), ...(def.auth === 'x-api-key' ? { 'x-api-key': key } : { Authorization: 'Bearer ' + key }) };
-    return this._execute(def.endpoint, headers, payload, { signal, onChunk });
+    return this._execute(provider, def.endpoint, def.auth, key, payload, { signal, onChunk });
   }
 
   /**
@@ -278,12 +411,19 @@ class RamoApiProviders{
     return { models, count: models.length, url: modelsUrl };
   }
 
-  _execute(endpoint, authHeader, payload, { signal, onChunk = () => {} } = {}) {
-    const headers = { 'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json', ...authHeader };
-    const request = { ...payload, stream: true };
-    return this._deliver(endpoint, headers, request, { signal, onChunk });
+  _execute(provider, endpoint, auth, key, payload, { signal, onChunk = () => {} } = {}) {
+    const definition=RamoApiProviders.KNOWN[provider];
+    const headers={
+      ...definition?.headers,
+      'Content-Type':'application/json',
+      'Accept':'text/event-stream, application/json',
+      ...(auth==='x-api-key'?{'x-api-key':key}:{Authorization:'Bearer '+key}),
+    };
+    const request=cloudRequest(provider,payload,definition?.responses);
+    return this._deliver(endpoint,headers,request,{signal,onChunk,responses:definition?.responses});
   }
-  async _deliver(endpoint, headers, request, { signal, onChunk = () => {} } = {}) {
+  async _deliver(endpoint, headers, request, { signal, onChunk = () => {}, responses = false } = {}) {
+    if(signal?.aborted)throw Error('API request cancelled.');
     let response;
     try{response=await this.fetchImpl(endpoint,{method:'POST',headers,body:JSON.stringify(request),signal,redirect:'error'});}
     catch(error){if(signal?.aborted||error?.name==='AbortError')throw Error('API request cancelled.');throw Error('API provider could not be reached. Check the endpoint and network connection.');}
@@ -294,34 +434,33 @@ class RamoApiProviders{
         else payload=await response.json();
       }catch{}
       const envelope=Array.isArray(payload)?payload[0]:payload;
-      const remote=envelope?.error??envelope;
-      const message=typeof remote?.message==='string'?remote.message:typeof remote==='string'?remote:bodyText;
-      const secret=Object.values(headers).map(String).find((value)=>value.startsWith('Bearer '));
-      const key=headers['x-api-key']||(secret?secret.slice(7):'');
-      const redact=(value)=>key&&value?String(value).split(key).join('[configured credential]'):String(value??'');
-      const detail=redact(message).slice(0,1600);
-      const error=Error('API provider returned HTTP '+response.status+(response.statusText?' '+redact(response.statusText):'')+(detail?': '+detail:''));
-      error.status=response.status;
-      error.providerCode=redact(String(remote?.status??remote?.code??'')).slice(0,100);
-      throw error;
+      throw providerError(envelope?.error??envelope,headers,bodyText,response.status,response.statusText);
     }
+    const native=responses?responseEvents(headers):null;
     const contentType=response.headers?.get?.('content-type')||'';
     if(!/text\/event-stream/i.test(contentType)){
       let result;try{result=await response.json();}catch{throw Error('API provider returned an unreadable response.');}
-      const choice=result?.choices?.[0];if(!choice)throw Error('API provider returned no chat completion.');
-      onChunk({choices:[{delta:choice.message||{},finish_reason:choice.finish_reason||null}],usage:result.usage});
-      return {usage:result.usage||{},finish_reason:choice.finish_reason||'stop'};
+      if(result?.error)throw providerError(result.error,headers);
+      const choice=result?.choices?.[0],delta={...choice?.message};
+      if(Array.isArray(delta.tool_calls))delta.tool_calls=delta.tool_calls.map((call,index)=>({index,...call}));
+      const event=native?native.json(result):choice?{choices:[{delta,finish_reason:choice.finish_reason||null}],usage:result.usage}:null;
+      if(!event)throw Error('API provider returned no chat completion.');
+      onChunk(event);
+      return {usage:event.usage||{},finish_reason:event.choices?.[0]?.finish_reason||'stop'};
     }
     if(!response.body?.getReader)throw Error('API provider streaming is unavailable.');
-    const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',eventData=[],usage={},finishReason='stop';
+    const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',eventData=[],usage={},finishReason='stop',completed=false;
     const dispatch=()=>{
       if(!eventData.length)return;
       const raw=eventData.join('\n');eventData=[];
       if(raw.trim()==='[DONE]')return;
       let event;try{event=JSON.parse(raw);}catch{throw Error('API provider returned malformed streaming data.');}
+      if(event.error)throw providerError(event.error,headers);
+      if(native)event=native.event(event);
+      if(!event)return;
       if(event.usage)usage=event.usage;
-      const choice=event.choices?.[0];if(choice?.finish_reason)finishReason=String(choice.finish_reason);
-      if(event.choices?.length)onChunk(event);
+      const choice=event.choices?.[0];if(choice?.finish_reason){finishReason=String(choice.finish_reason);completed=true;}
+      if(event.choices?.length||event.usage)onChunk(event);
     };
     const consumeLine=line=>{
       if(line===''){dispatch();return;}
@@ -338,6 +477,7 @@ class RamoApiProviders{
       }
       if(buffer)consumeLine(buffer.endsWith('\r')?buffer.slice(0,-1):buffer);
       dispatch();
+      if(native&&!completed)throw Error('The provider closed its Responses stream before it finished. Try again.');
     }catch(error){try{await reader.cancel();}catch{}if(signal?.aborted||error?.name==='AbortError')throw Error('API request cancelled.');throw error;}
     return {usage,finish_reason:finishReason};
   }
@@ -349,85 +489,11 @@ class RamoApiProviders{
     if(!key)throw Error('The saved API key is unavailable. Re-enter it in API model settings or set the provider environment variable.');
     return key;
   }
-  /**
-   * OpenAI Responses API transport. Only AgentRouter uses this path; chat
-   * completions providers keep _deliver unchanged. Reasoning items are ignored
-   * because the bench measures emitted HTML, not hidden chain-of-thought.
-   */
-  async knownResponsesChat(provider,payload,{signal,onChunk=()=>{}}={}){
-    const def=RamoApiProviders.KNOWN[provider];
-    if(!def||!def.responses)throw Error('That provider has no Responses API transport.');
-    if(signal?.aborted)throw Error('API request cancelled.');
-    const key=this._environmentKey(provider);
-    if(!key)throw Error(`No ${def.name} key saved. Set ${def.env}.`);
-    const input=[];
-    for(const message of (Array.isArray(payload.messages)?payload.messages:[])){
-      if(message?.role==='tool'){
-        input.push({type:'function_call_output',call_id:String(message.tool_call_id||''),output:String(message.content??'')});
-        continue;
-      }
-      const content=Array.isArray(message?.content)
-        ?message.content.map(block=>typeof block==='string'?block:(block?.type==='text'?String(block.text??''):'')).filter(Boolean).join('\n')
-        :String(message?.content??'');
-      if(content)input.push({role:String(message?.role||'user'),content});
-      for(const call of (Array.isArray(message?.tool_calls)?message.tool_calls:[])){
-        input.push({type:'function_call',call_id:String(call.id||''),name:String(call.function?.name||''),arguments:String(call.function?.arguments||'{}')});
-      }
-    }
-    const tools=(Array.isArray(payload.tools)?payload.tools:[]).filter(tool=>tool?.type==='function'&&tool.function?.name).map(tool=>({
-      type:'function',name:String(tool.function.name),description:String(tool.function.description||''),parameters:tool.function.parameters||{type:'object',properties:{}}
-    }));
-    const request={model:String(payload.model||''),input,max_output_tokens:Number(payload.max_output_tokens||payload.max_tokens||24576)};
-    if(tools.length)request.tools=tools;
-    if(payload.reasoning_effort)request.reasoning={effort:String(payload.reasoning_effort)};
-    const headers={...(def.headers||{}),'Content-Type':'application/json','Accept':'application/json','Authorization':'Bearer '+key};
-    // Node's global fetch has a fixed ~5 minute header timeout that cannot be
-    // configured here. AgentRouter's large thinking requests need longer, so
-    // this transport uses https.request with an explicit per-request timeout.
-    const response=await new Promise((resolve,reject)=>{
-      const req=https.request(def.endpoint,{method:'POST',headers,timeout:1200000},res=>{
-        let text='';res.setEncoding('utf8');
-        res.on('data',chunk=>{text+=chunk;});
-        res.on('end',()=>resolve({status:res.statusCode||0,statusText:res.statusMessage||'',text}));
-      });
-      req.on('timeout',()=>req.destroy(new Error('AgentRouter request timed out')));
-      if(signal){
-        if(signal.aborted){reject(Error('API request cancelled.'));return;}
-        const onAbort=()=>req.destroy(new Error('API request cancelled.'));
-        signal.addEventListener('abort',onAbort,{once:true});
-        req.on('close',()=>signal.removeEventListener('abort',onAbort));
-      }
-      req.on('error',error=>{
-        if(signal?.aborted||error?.message==='API request cancelled.')reject(Error('API request cancelled.'));
-        else reject(Error('API provider could not be reached. '+String(error?.message||error)));
-      });
-      req.end(JSON.stringify(request));
-    });
-    if(response.status<200||response.status>=300){
-      let parsed=null;try{parsed=response.text?JSON.parse(response.text):null;}catch{}
-      const remote=Array.isArray(parsed)?parsed[0]:parsed,detail=String(remote?.error?.message??remote?.message??response.text).split(key).join('[configured credential]').slice(0,1600);
-      const error=Error('API provider returned HTTP '+response.status+(response.statusText?' '+redact(response.statusText):'')+(detail?': '+detail:''));
-      error.status=response.status;throw error;
-    }
-    let result;
-    try{result=JSON.parse(response.text);}
-    catch{throw Error('API provider returned an unreadable Responses result.');}
-    let text='',toolCalls=[];
-    for(const item of (Array.isArray(result?.output)?result.output:[])){
-      if(item?.type==='message'){
-        for(const block of (Array.isArray(item.content)?item.content:[])){
-          if(block?.type==='output_text'&&typeof block.text==='string')text+=block.text;
-        }
-      }else if(item?.type==='function_call'){
-        toolCalls.push({index:toolCalls.length,id:String(item.call_id||item.id||''),type:'function',
-          function:{name:String(item.name||''),arguments:String(item.arguments||'{}')}});
-      }
-    }
-    if(!text&&typeof result?.output_text==='string')text=result.output_text;
-    const rawUsage=result?.usage||{},usage={prompt_tokens:Number(rawUsage.input_tokens||0),completion_tokens:Number(rawUsage.output_tokens||0)};
-    const delta=toolCalls.length?{content:text||undefined,tool_calls:toolCalls}:{content:text};
-    onChunk({choices:[{delta,finish_reason:toolCalls.length?'tool_calls':'stop'}],usage});
-    return {usage,finish_reason:'stop'};
+  // Retain the older caller's method name, but route through the same key
+  // lookup, request conversion and stream handling as saved model profiles.
+  async knownResponsesChat(provider,payload,options){
+    if(!RamoApiProviders.KNOWN[provider]?.responses)throw Error('That provider has no Responses API transport.');
+    return this.knownChat(provider,payload,options);
   }
   async chat(id,payload,{signal,onChunk=()=>{}}={}){
     const data=this._read();
@@ -435,8 +501,7 @@ class RamoApiProviders{
     if(!row)throw Error('API model profile was not found.');
     if(signal?.aborted)throw Error('API request cancelled.');
     const key=await this._key(row,data);
-    const definition=RamoApiProviders.KNOWN[row.provider],headers={...(definition?.headers||{})};headers[row.auth==='x-api-key'?'x-api-key':'Authorization']=row.auth==='x-api-key'?key:'Bearer '+key;
-    return this._deliver(row.endpoint,headers,{...payload,model:row.model,stream:true},{signal,onChunk});
+    return this._execute(row.provider,row.endpoint,row.auth,key,{...payload,model:row.model},{signal,onChunk});
   }
 }
 

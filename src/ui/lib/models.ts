@@ -82,7 +82,7 @@ export function mainModelRank(choice: ModelChoice): number {
 
 export function pickDefaultModelChoice(choices: ModelChoice[]): ModelChoice | undefined {
   const usable = (choice: ModelChoice) => !/stopped|mismatch|needs configuration/i.test(choice.details || '');
-  return [...choices].sort((a,b) =>
+  return choices.filter(choice => choice.group !== 'api' || choice.tiers?.includes('fast')).sort((a,b) =>
     Number(!a.tiers?.includes('fast')) - Number(!b.tiers?.includes('fast')) ||
     Number(!a.ready) - Number(!b.ready) ||
     Number(!usable(a)) - Number(!usable(b)) ||

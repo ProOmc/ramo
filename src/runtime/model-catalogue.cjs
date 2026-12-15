@@ -1,12 +1,14 @@
 'use strict';
 const { RamoApiProviders } = require('../native/ramo-api-providers.js');
 const { ollamaPort: validPort, modelNameKey } = require('./ollama-inventory.cjs');
+const { isLocalOllamaChatModel } = require('./ollama-tier-defaults.cjs');
 const tiers = ['fast', 'smart', 'superSmart'];
 
 function configuredModels({ tierModels = {}, ollamaPort = 11434, profiles = [], presets = [], inventory } = {}) {
   const catalogue = new Map();
   const add = (row, tier) => {
     if (!row?.id || !row.model) return;
+    if (row.kind === 'ollama' && !isLocalOllamaChatModel(installed.get(modelNameKey(row.model)) || { name: row.model })) return;
     const existing = catalogue.get(row.id);
     const assigned = [...new Set([...(existing?.tiers || []), ...(tier ? [tier] : [])])];
     catalogue.set(row.id, { ...row, tiers: assigned, tier: assigned[0] });
@@ -21,10 +23,10 @@ function configuredModels({ tierModels = {}, ollamaPort = 11434, profiles = [], 
   const installed = new Map((discovered?.models || []).map(row => [modelNameKey(row.name), row]));
   const local = (model, info) => ({
     id: 'ollama:' + model, model, label: model, kind: 'ollama', port, context: 32768,
-    vision: /vision|vl|llava/i.test(model), memoryTier: 'standard',
+    vision: info?.capabilities?.includes('vision') || /vision|vl|llava/i.test(model), memoryTier: 'standard',
     endpoint: 'http://127.0.0.1:' + port + '/api/chat',
     online: discovered?.online, ready: discovered?.online === true && !!info, installed: !!info,
-    detail: info ? 'Installed on this PC' : 'Saved in Setup · opens when Ollama is running',
+    detail: info ? 'Chat model installed on this PC' : 'Saved in Setup · checks this PC when Ollama is running',
   });
   for (const tier of tiers) {
     const assigned = String(tierModels[tier] || '').trim();

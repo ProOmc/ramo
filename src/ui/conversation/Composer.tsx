@@ -8,6 +8,7 @@ import {
 } from '../lib/image-core';
 import { availableModelChoices, matchesModelChoice, pickDefaultModelChoice, refreshApiRegistry, type ModelChoice } from '../lib/models';
 import { useChatDraft } from '../lib/useChatDraft';
+import { attachmentBatch } from '../lib/attachment-batch';
 import { useDialogFocus } from '../lib/useDialogFocus';
 import { WorkspacePicker } from './WorkspacePicker';
 
@@ -22,10 +23,27 @@ const ICON_GEAR = '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="
 import { ApiModelDialog } from '../dialogs/ApiModelDialog';
 
 
+const EMPTY_IMAGES: RamoImage[] = [];
+const DRAFT_ATTACHMENT_KEY = 'ramo-new-chat-text-attachment';
+const TEXT_ATTACHMENT_LIMIT = 24000;
+type ComposerDocument = { kind?: string; images?: RamoImage[]; videos?: Array<{ data: string; mimeType: string; name: string }>; name?: string; content?: string; originalCharacters?: number; truncated?: boolean; attachedAt?: string };
+
+function loadDraftAttachment(): ComposerDocument | null {
+  try {
+    const value = JSON.parse(localStorage.getItem(DRAFT_ATTACHMENT_KEY) || 'null');
+    if (value?.kind !== 'text' || typeof value.name !== 'string' || typeof value.content !== 'string'
+      || value.content.length > TEXT_ATTACHMENT_LIMIT) return null;
+    return {
+      kind: 'text', name: value.name, content: value.content, truncated: value.truncated === true,
+      originalCharacters: Number.isFinite(value.originalCharacters) ? value.originalCharacters : value.content.length,
+    };
+  } catch { return null; }
+}
+
 export function Composer() {
   const {
     busy, showToast, clearToast, chatVersion, bumpChat, submitPendingUser,
-    messages, setPage, activeChatId, draftChat, endDraftChat,
+    messages, setPage, activeChatId, draftChat, chatNavigation, endDraftChat,
   } = useShell();
   const [isolateDraft,isolate]=useState(false);
   const [draftCwd, setDraftCwd] = useState('');
@@ -45,7 +63,8 @@ export function Composer() {
   const [sttActive, setSttActive] = useState(false);
   const [sttNote, setSttNote] = useState<string | null>(null);
   const [sttPhase, setSttPhase] = useState<'setup' | 'listening' | 'processing' | 'error'>('setup');
-  const [images, setImages] = useState<RamoImage[]>([]);
+  const draftCreated = useRef<string | undefined>(undefined);
+  const preparingSend = useRef(false);
   const [processing, setProcessing] = useState(false);
   const [imageError, setImageError] = useState('');
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
@@ -87,9 +106,10 @@ export function Composer() {
   }, []);
   const api = assistantApi() as unknown as {
     session?: { chatId?: string } | null;
-    pendingDocument?: { kind?: string; images?: RamoImage[]; videos?: Array<{ data: string; mimeType: string; name: string }>; name?: string; content?: string; originalCharacters?: number; truncated?: boolean; attachedAt?: string } | null;
+    pendingDocument?: ComposerDocument | null;
     askAI?: (args: Record<string, unknown>) => Promise<unknown>;
-    createChatSession?: () => Promise<string>;
+    setComposerAttachment?: (chatId: string, document: ComposerDocument | null, onlyIfEmpty?: boolean) => boolean;
+    createChatSession?: (draft: { createdId?: string; isCurrent: () => boolean }) => Promise<string>;
     cancel?: () => unknown;
     liveThinking?: boolean;
     setLiveThinking?: (value: boolean) => Promise<unknown>;
@@ -112,27 +132,39 @@ export function Composer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Load what the engine holds for this conversation.
-  useEffect(() => {
-    const current = api?.pendingDocument?.kind === 'images' ? api.pendingDocument.images ?? [] : [];
-    setImages(current);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatVersion]);
-
-  const updateImages = (next: RamoImage[]) => {
-    setImages(next);
-    if (api) {
-      api.pendingDocument = next.length
-        ? { kind: 'images', name: next.length === 1 ? next[0].name : next.length + ' images', images: next, content: '' }
-        : null;
+  type PendingDocument = ComposerDocument;
+  // New chat is a virtual draft. Its attachments must never be stored in the
+  // real conversation underneath it, including while first-send setup awaits IPC.
+  const [initialDraftDocument] = useState(loadDraftAttachment);
+  const draftDocument = useRef(initialDraftDocument);
+  const store = (api as any)?.engine?.store;
+  const currentDocument = () => draftChat ? draftDocument.current : api?.pendingDocument;
+  const pendingDocument = currentDocument();
+  const images = pendingDocument?.images ?? EMPTY_IMAGES;
+  const setDocument = (next: PendingDocument | null) => {
+    if (!draftChat && store?.activeChat()?.id !== targetId) return;
+    let saved = true;
+    if (draftChat) {
+      draftDocument.current = next;
+      try {
+        if (next?.kind === 'text') localStorage.setItem(DRAFT_ATTACHMENT_KEY, JSON.stringify(next));
+        else localStorage.removeItem(DRAFT_ATTACHMENT_KEY);
+      } catch { saved = false; }
+    } else {
+      saved = api?.setComposerAttachment?.(targetId, next) === true;
     }
+    if (!saved) showToast(next ? 'The attachment is here for now, but Ramo couldn’t save it for next time.' : 'The attachment was removed here, but Ramo couldn’t update the saved draft.');
+    bumpChat();
+  };
+  const updateImages = (next: RamoImage[]) => {
+    setDocument(next.length ? { kind: 'images', name: next.length === 1 ? next[0].name : next.length + ' images', images: next, content: '' } : null);
   };
 
   const addFiles = async (files: File[]) => {
     if (!files.length) return;
     if (processing) { setImageError('Wait for image preparation to finish.'); return; }
     if (busy) { setImageError('Stop the active response before adding images.'); return; }
-    if (api?.pendingDocument && api.pendingDocument.kind !== 'images') { setImageError('Remove the attached text document before adding images.'); return; }
+    if (pendingDocument && pendingDocument.kind !== 'images') { setImageError('Remove the attached text document before adding images.'); return; }
     if (images.length + files.length > MAX_FILES) { setImageError('Attach up to 4 images. Remove an image or choose fewer files.'); return; }
     setProcessing(true);
     setImageError('Preparing images…');
@@ -153,64 +185,54 @@ export function Composer() {
     }
   };
 
-  const isImageFile = (file: File) => file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|heic|heif|avif)$/i.test(file.name);
-  const isVideoFile = (file: File) => file.type.startsWith('video/') || /\.(mp4|mov|webm|m4v)$/i.test(file.name);
-  const isTextFile = (file: File) => file.type.startsWith('text/')
-    || ['application/json', 'application/xml', 'application/x-yaml', 'application/yaml', 'application/javascript', 'application/ecmascript', 'application/sql', 'image/svg+xml'].includes(file.type)
-    || /\.(txt|md|markdown|json|jsonl|csv|tsv|log|xml|ya?ml|toml|ini|conf|cfg|html?|xhtml|css|less|scss|js|jsx|mjs|cjs|ts|tsx|py|rs|go|java|c|h|cc|cpp|hpp|hh|rb|php|sh|bash|zsh|ps1|psm1|sql|svg|gradle|properties|env)$/i.test(file.name);
-
   const addAnyFiles = async (files: File[]) => {
     if (!files.length) return;
     if (busy) { setImageError('Stop the active response before adding files.'); return; }
-    const images = files.filter(isImageFile);
-    const videos = files.filter(isVideoFile);
-    const texts = files.filter((file) => !isVideoFile(file) && isTextFile(file));
-    const rejected = files.length - images.length - texts.length - videos.length;
-    if (videos.length) {
-      if (files.length !== videos.length) { setImageError('Attach videos on their own.'); return; }
-      if (api?.pendingDocument && api.pendingDocument.kind !== 'videos') { setImageError('Remove the current attachment before adding a video.'); return; }
-      const existing = api?.pendingDocument?.kind === 'videos' ? api.pendingDocument.videos ?? [] : [];
-      if (existing.length + videos.length > 2) { setImageError('Attach up to two videos.'); return; }
-      const oversize = videos.find((file) => file.size > 25 * 1024 * 1024);
-      if (oversize) { setImageError(`“${oversize.name}” is larger than the 25 MB video limit.`); return; }
-      try {
+    if (processing) { setImageError('Wait for attachment preparation to finish.'); return; }
+    const kind = attachmentBatch(files);
+    if (kind === 'unsupported') {
+      setImageError('That file type is not supported. Choose images, videos (MP4/MOV/WebM), or text/code files. No files were attached.');
+      return;
+    }
+    if (kind === 'mixed') { setImageError('Choose one attachment type at a time. No files were attached.'); return; }
+    if (pendingDocument && pendingDocument.kind !== kind) {
+      setImageError('Remove the current attachment before adding another type. No files were attached.');
+      return;
+    }
+    if (kind === 'images') { await addFiles(files); return; }
+    setProcessing(true);
+    try {
+      if (kind === 'videos') {
+        const existing = pendingDocument?.videos ?? [];
+        if (existing.length + files.length > 2) { setImageError('Attach up to two videos.'); return; }
+        const oversize = files.find((file) => file.size > 25 * 1024 * 1024);
+        if (oversize) { setImageError(`“${oversize.name}” is larger than the 25 MB video limit.`); return; }
         const prepared = [];
-        for (const file of videos) {
+        for (const file of files) {
           const bytes = new Uint8Array(await file.arrayBuffer());
           let binary = '';
           for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
           prepared.push({ data: btoa(binary), mimeType: file.type || 'video/mp4', name: file.name });
         }
-        if (api) api.pendingDocument = { kind: 'videos', name: prepared.length === 1 ? prepared[0].name : prepared.length + ' videos', videos: [...existing, ...prepared], content: '' };
+        const videos = [...existing, ...prepared];
+        setDocument({ kind: 'videos', name: videos.length === 1 ? videos[0].name : videos.length + ' videos', videos, content: '' });
         setImageError('');
-        bumpChat();
-      } catch {
-        setImageError('Could not read that video file.');
-      }
-      if (filePickerRef.current) filePickerRef.current.value = '';
-      return;
-    }
-    if (images.length) await addFiles(images);
-    if (texts.length) {
-      if (api?.pendingDocument?.kind === 'images') { setImageError('Remove the attached images before attaching a text file.'); return; }
-      const file = texts[0];
-      try {
+      } else {
+        if (files.length > 1) { setImageError('Attach only one text file at a time. No files were attached.'); return; }
+        const file = files[0];
         if (file.size > 2 * 1024 * 1024) { setImageError(`“${file.name}” is too large to attach — keep it under 2 MB.`); return; }
         const full = await file.text();
-        let content = full.slice(0, 24000);
+        let content = full.slice(0, TEXT_ATTACHMENT_LIMIT);
         if (/[\uD800-\uDBFF]$/.test(content)) content = content.slice(0, -1);
         const truncated = full.length > content.length;
-        const replaced = api?.pendingDocument?.kind === 'text';
-        if (api) api.pendingDocument = { kind: 'text', name: file.name, content, originalCharacters: full.length, truncated, attachedAt: new Date().toISOString() };
-        const extras = texts.length > 1 ? ' (only one text file can be attached)' : '';
-        setImageError(`${replaced ? 'Replaced the text attachment with' : 'Attached'} ${file.name}${extras}${truncated ? ` — first 24,000 of ${full.length.toLocaleString()} characters.` : '.'}`);
-        bumpChat();
-      } catch {
-        setImageError(`Could not read “${file.name}” as text.`);
+        setDocument({ kind: 'text', name: file.name, content, originalCharacters: full.length, truncated, attachedAt: new Date().toISOString() });
+        setImageError(`${pendingDocument ? 'Replaced the text attachment with' : 'Attached'} ${file.name}${truncated ? ` — first ${content.length.toLocaleString()} of ${full.length.toLocaleString()} characters.` : '.'}`);
       }
+    } catch {
+      setImageError(kind === 'videos' ? 'Could not read that video file.' : `Could not read “${files[0].name}” as text.`);
+    } finally {
+      setProcessing(false);
     }
-    if (rejected > 0) setImageError('That file type is not supported — attach images, videos (MP4/MOV/WebM, max 25 MB), or text/code files (.txt, .md, .json, .csv, .log, .html…).');
-    if (filePickerRef.current) filePickerRef.current.value = '';
   };
 
   // Paste/drop images directly onto the composer.
@@ -241,11 +263,14 @@ export function Composer() {
       host.removeEventListener('dragover', onDragOver);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busy, images, processing]);
+  }, [busy, images, processing, targetId, pendingDocument]);
 
   const onSubmit = async (event?: FormEvent) => {
     event?.preventDefault?.();
     const text = value.trim();
+    const navigation = chatNavigation.current;
+    const stillHere = () => navigation === chatNavigation.current && activeTarget.current === targetId;
+    if (preparingSend.current || (!draftChat && store?.activeChat()?.id !== targetId)) return;
     setSttNote(null);
     if (busy) {
       if (draftChat) { showToast('Ramo is answering in another chat. Open that chat to stop it, then send here.'); return; }
@@ -256,25 +281,25 @@ export function Composer() {
         else showToast('Ramo is answering in another chat. Open that chat to stop it.');
         return;
       }
-      if (images.length || api?.pendingDocument?.kind === 'images' || api?.pendingDocument?.kind === 'videos') {
+      if (images.length || pendingDocument?.kind === 'images' || pendingDocument?.kind === 'videos') {
         showToast('Stop the current response before sending images or videos.');
         return;
       }
-      if (queueMode === 'steer' && api?.pendingDocument) {
+      if (queueMode === 'steer' && pendingDocument) {
         showToast('Steer sends text only. Remove the attachment or switch to Queue.');
         return;
       }
       // Queue semantics: a typed message while busy is a queued follow-up
       // (its attached text document travels with it), or steers the running
       // turn when that mode is chosen.
-      const queuedDocument = api?.pendingDocument ?? undefined;
+      const queuedDocument = pendingDocument ?? undefined;
       const finishDraft = beginSend();
-      void Promise.resolve(window.RamoApplication.enqueue?.(text, queuedDocument, undefined, queueMode))
-        .then(() => { finishDraft(true); if (queuedDocument && api) api.pendingDocument = null; showToast(queueMode === 'steer' ? 'Steering the running answer.' : 'Message queued for after this response.'); bumpChat(); })
+      void Promise.resolve().then(() => window.RamoApplication.enqueue?.(text, queuedDocument, targetId, queueMode))
+        .then(() => { finishDraft(true); if (queuedDocument && store?.activeChat()?.id===targetId && api?.pendingDocument===queuedDocument) setDocument(null); showToast(queueMode === 'steer' ? 'Steering the running answer.' : 'Message queued for after this response.'); bumpChat(); })
         .catch(error => { finishDraft(false); showToast(error instanceof Error ? error.message : String(error)); });
       return;
     }
-    if (!text && images.length === 0 && !api?.pendingDocument) return;
+    if (!text && images.length === 0 && !pendingDocument) return;
     const currentModel = (draftChat ? draftModel : undefined) ?? api?.modelName?.() ?? String(window.RamoState?.get?.('Assistant Model') ?? '');
     if (modelCheckPending.current || modelSaving) return;
     if (modelSaveFailed) { setModelMenuOpen(true);setModelRecovery('Choose and save a model before sending. Your message is still here.');return; }
@@ -284,7 +309,7 @@ export function Composer() {
       try { await refreshApiRegistry(true);choicesNow=availableModelChoices();setRegistryVersion(v=>v+1); }
       catch { /* Keep the draft and any last-known list. */ }
       finally { modelCheckPending.current=false;setModelLoading(false); }
-      if (activeTarget.current!==targetId) return;
+      if (!stillHere() || (!draftChat && store?.activeChat()?.id !== targetId)) return;
       if (!choicesNow.some(choice=>matchesModelChoice(choice,currentModel))) {
         setModelQuery('');
         setModelRecovery(currentModel
@@ -296,69 +321,71 @@ export function Composer() {
     }
     // Attachments belong to THIS message: clear them as it is sent so they can
     // never ride along on the next one, and restore them only if sending failed.
-    const sentImages = images;
-    const sentDocument = api?.pendingDocument ?? null;
+    const sentDocument = pendingDocument ?? null;
     const attachmentSummary = [
-      ...sentImages.map((image) => ({ kind: 'image', name: image.name })),
+      ...images.map((image) => ({ kind: 'image', name: image.name })),
       ...(sentDocument ? [{ kind: String(sentDocument.kind || 'file'), name: String(sentDocument.name || 'Attachment') }] : []),
     ];
     clearToast();
     let destination=targetId;
     let finishDraft = beginSend();
+    let handedOff = false;
+    preparingSend.current = true;
     const payload = { TEXT: text, attachment: sentDocument, model: currentModel };
     const sendNow = async () => {
       const thinking = api?.liveThinking ? 'on' : 'off';
       // A draft becomes a real chat only now, on its first sent message:
       // creating it earlier made sidebar rows spawn and vanish.
       if (draftChat) {
-        await api?.createChatSession?.();
-        const created=(api as any)?.engine?.store?.activeChat();
-        if (!created || activeTarget.current!==targetId) throw Error('Reopen your draft before sending.');
-        destination=created.id;
+        const createdId = await api?.createChatSession?.({ createdId: draftCreated.current, isCurrent: stillHere });
+        const created = store?.activeChat();
+        if (!createdId || created?.id !== createdId || !stillHere()) throw Error('Your draft was not sent. Reopen New chat to continue.');
+        draftCreated.current = createdId;
+        destination = createdId;
         created.memoryIsolation = isolateDraft;
         created.thinking = thinking;
         if (draftCwd) created.pi = { ...created.pi, mode: 'project', cwd: draftCwd };
         // Keep text in the draft until its model is authoritative. A failed
         // selection should not leave an empty composer or send on the old model.
-        await window.RamoApplication.selectChatModel(created.id,currentModel);
+        await window.RamoApplication.selectChatModel(createdId,currentModel);
+        if (!stillHere() || store.activeChat()?.id !== createdId) throw Error('Your draft was not sent. Reopen New chat to continue.');
         if (value) {
           setValue(value, destination);
           setValue(current => current === value ? '' : current, targetId);
           finishDraft=beginSend(destination);
         }
+        draftCreated.current = undefined;
         setDraftModel(undefined);
         try { localStorage.removeItem('ramo-draft-model'); } catch { /* this session still cleared */ }
         isolate(false);
         endDraftChat();
         bumpChat();
       }
+      if (!api?.askAI) throw Error('Chat is not ready. Try again.');
+      if (sentDocument && currentDocument() === sentDocument) setDocument(null);
+      handedOff = true;
       submitPendingUser(text, attachmentSummary);
-      await api?.askAI?.(payload);
+      let turn: Promise<unknown>;
+      try { turn = api.askAI({ ...payload, expectedChatId: destination }); }
+      finally { preparingSend.current = false; }
+      await turn;
     };
-    updateImages([]);
     if (inputRef.current) inputRef.current.style.height = 'auto';
     void sendNow()
       .then(() => finishDraft(true))
       .catch((error) => {
         // A rejected turn must not eat the draft, its attachments or leave a phantom pending row.
         finishDraft(false);
-        const store=(api as any)?.engine?.store;
-        if(store?.activeChat()?.id===destination&&!api?.pendingDocument){
-          updateImages(sentImages);
-          if(api&&sentDocument)api.pendingDocument=sentDocument;
-        }else if(sentDocument&&store?.activeChat()?.id!==destination){
-          const chat=store?.data?.chats?.find((c:any)=>c.id===destination);
-          if(chat&&!chat.pendingDocument){chat.pendingDocument=sentDocument;store.save()}
-        }
-        submitPendingUser('');
-        const note=error instanceof Error ? error.message : String(error);
+        const attachmentSaved = !handedOff || !sentDocument || api?.setComposerAttachment?.(destination, sentDocument, true) === true;
+        if (handedOff) submitPendingUser('', [], destination);
+        const note=(error instanceof Error ? error.message : String(error)) + (!attachmentSaved ? ' Ramo couldn’t save the attachment for next time.' : '');
         if (activeTarget.current===destination && /selected model is not available|choose an available ramo model|model unavailable:/i.test(note)) {
           setModelQuery('');setModelMenuOpen(true);
           setModelRecovery('That model is unavailable. Choose another below. Your message is still here.');
           void refreshApiRegistry(true).then(() => setRegistryVersion(v=>v+1)).catch(() => {});
         } else showToast(note);
       })
-      .finally(() => bumpChat());
+      .finally(() => { if (!handedOff) preparingSend.current=false; bumpChat(); });
   };
 
   const toggleThinking = () => {
@@ -467,8 +494,14 @@ export function Composer() {
     const mutations = new MutationObserver(measure);
     mutations.observe(composer, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'class', 'style'] });
     window.addEventListener('resize', measure);
+    root.addEventListener('ramo-shell-geometry', measure);
     measure();
-    return () => { observer.disconnect(); mutations.disconnect(); window.removeEventListener('resize', measure); };
+    return () => {
+      observer.disconnect();
+      mutations.disconnect();
+      window.removeEventListener('resize', measure);
+      root.removeEventListener('ramo-shell-geometry', measure);
+    };
   }, []);
 
   // The picker is position:fixed: use viewport coordinates here, not
@@ -509,13 +542,13 @@ export function Composer() {
   const activeChoice = choices.find(choice => matchesModelChoice(choice,model));
   const modelLabel = activeChoice?.label ?? registryMatch?.label ?? activeChoice?.label ?? (model ? String(model).split('/').pop() : 'Model');
   const thinking = !!api?.liveThinking;
-  const ready = value.trim().length > 0 || images.length > 0 || busy;
+  const ready = value.trim().length > 0 || !!pendingDocument || busy;
   // The running turn belongs to one chat; switching tabs must not re-target it.
   const sessionChatId = api?.session?.chatId;
   const generatingHere = busy && (!sessionChatId || sessionChatId === activeChatId);
   const queuedFollowUps = window.RamoApplication?.queuedFollowUps?.() ?? [];
   const canTakeQueued = () => {
-    if (value.trim() || images.length || api?.pendingDocument) { showToast('Send or clear the current draft and attachments before restoring a queued message.'); return false; }
+    if (value.trim() || images.length || pendingDocument) { showToast('Send or clear the current draft and attachments before restoring a queued message.'); return false; }
     return true;
   };
   const restoreFollowUpAt = (index: number) => {
@@ -594,7 +627,7 @@ export function Composer() {
             ))}
           </div>
         ) : null}
-        <input ref={filePickerRef} type="file" className="oc-image-input" hidden multiple accept="video/mp4,video/webm,video/quicktime,image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif,image/heic,text/*,application/json,application/xml,application/x-yaml,application/yaml,application/javascript,application/sql,image/svg+xml,.md,.markdown,.json,.jsonl,.csv,.tsv,.log,.xml,.yaml,.yml,.toml,.ini,.conf,.cfg,.html,.htm,.xhtml,.css,.less,.scss,.js,.jsx,.mjs,.cjs,.ts,.tsx,.py,.rs,.go,.java,.c,.h,.cc,.cpp,.hpp,.rb,.php,.sh,.bash,.zsh,.ps1,.sql,.svg,.gradle,.properties,.env" aria-label="Attach images, video or text files" onChange={(event) => void addAnyFiles(Array.from(event.target.files ?? []))} />
+        <input ref={filePickerRef} type="file" className="oc-image-input" hidden multiple accept="video/mp4,video/webm,video/quicktime,image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif,image/heic,text/*,application/json,application/xml,application/x-yaml,application/yaml,application/javascript,application/sql,image/svg+xml,.md,.markdown,.json,.jsonl,.csv,.tsv,.log,.xml,.yaml,.yml,.toml,.ini,.conf,.cfg,.html,.htm,.xhtml,.css,.less,.scss,.js,.jsx,.mjs,.cjs,.ts,.tsx,.py,.rs,.go,.java,.c,.h,.cc,.cpp,.hpp,.rb,.php,.sh,.bash,.zsh,.ps1,.sql,.svg,.gradle,.properties,.env" aria-label="Attach images, video or text files" onChange={(event) => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ''; void addAnyFiles(files); }} />
       </div>
       {images.length > 0 && (
         <div className="oc-image-attachments has-images" data-processing={String(processing)}>
@@ -609,16 +642,16 @@ export function Composer() {
         </div>
       )}
       {imageError ? <span className="oc-image-notice" role="status">{imageError}</span> : null}
-      {api?.pendingDocument?.kind === 'text' ? (
+      {pendingDocument?.kind === 'text' ? (
         <div className="oc-attached-text">
-          <span>{api.pendingDocument.name || 'Attached text'}{api.pendingDocument.truncated ? ` · first 24,000 of ${(api.pendingDocument.originalCharacters ?? 24000).toLocaleString()} chars` : ''}</span>
-          <button type="button" aria-label="Remove attached text" onClick={() => { api.pendingDocument = null; bumpChat(); }}>×</button>
+          <span>{pendingDocument.name || 'Attached text'}{pendingDocument.truncated ? ` · first 24,000 of ${(pendingDocument.originalCharacters ?? 24000).toLocaleString()} chars` : ''}</span>
+          <button type="button" aria-label="Remove attached text" onClick={() => { setDocument(null); }}>×</button>
         </div>
       ) : null}
-      {api?.pendingDocument?.kind === 'videos' ? (
+      {pendingDocument?.kind === 'videos' ? (
         <div className="oc-attached-text">
-          <span>{api.pendingDocument.name || 'Attached video (Qwen 4 Basalt)'}</span>
-          <button type="button" aria-label="Remove attached videos" onClick={() => { api.pendingDocument = null; bumpChat(); }}>×</button>
+          <span>{pendingDocument.name || 'Attached video (Qwen 4 Basalt)'}</span>
+          <button type="button" aria-label="Remove attached videos" onClick={() => { setDocument(null); }}>×</button>
         </div>
       ) : null}
       <button type="button" id="ramo-composer-attach" aria-label="Attach files or images" title="Attach images, video or text files — photos, .txt, .md, .json, .csv, code, logs… (up to 4 images)" onClick={() => filePickerRef.current?.click()} disabled={processing || busy} dangerouslySetInnerHTML={{ __html: ICON_PAPERCLIP }} />

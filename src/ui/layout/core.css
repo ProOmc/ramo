@@ -17,10 +17,11 @@
 .ramo-core-art .ramo-core-vram-arc { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .ramo-core-vram-arc path { fill: none; stroke: var(--oc-rule); stroke-width: 8px; }
 .ramo-core-vram-arc path + path { stroke-width: 9px; }
-.ramo-core-metrics { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 8px; margin: 0; text-align: center; }
+.ramo-core-metrics { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 8px; margin: 0; text-align: center; font-variant-numeric: tabular-nums; }
 .ramo-core-panel dt { color: var(--oc-muted); font-size: 12px; }
 .ramo-core-panel dd { margin: 4px 0 0; font-size: 15px; line-height: 1.4; overflow-wrap: anywhere; }
 .ramo-core-panel .ramo-core-gpu-name { margin-top: 10px; text-align: center; }
+.ramo-core-panel .ramo-core-sample { font-size: 11px; text-align: center; }
 .ramo-core-info { margin: 20px 0 0; }
 .ramo-core-info > div { padding: 10px 0; border-top: 1px solid var(--oc-rule); }
 .ramo-core-info small { display: block; margin-top: 4px; color: var(--oc-muted); }
@@ -43,6 +44,7 @@
   .ramo-core-metrics > div { display: flex; align-items: baseline; gap: 7px; justify-content: space-between; }
   .ramo-core-metrics dd { margin: 0; font-size: 13px; }
   .ramo-core-panel .ramo-core-gpu-name { margin-top: 8px; text-align: start; font-size: 12px; }
+  .ramo-core-panel .ramo-core-sample { text-align: start; }
   .ramo-core-info { margin: 0; }
   .ramo-core-info > div { padding: 9px 0; }
   .ramo-core-info > div:last-child { padding-bottom: 0; }
@@ -50,7 +52,7 @@
 }
 .ramo-core-readout {
   display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) auto;
+  grid-template-columns: 16px minmax(0, 1fr);
   align-items: center;
   gap: 5px;
   flex: none;
@@ -70,12 +72,9 @@
 .ramo-core-readout span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ramo-core-readout small { font: inherit; }
 .ramo-core-readout small::before { content: ' · '; }
-.ramo-core-readout strong { font-weight: 550; white-space: nowrap; }
 @media (max-width: 490px) {
-  .ramo-core-readout { display: inline-flex; gap: 5px; max-width: none; padding-inline: 2px; }
-  .ramo-core-readout svg { flex: none; width: 14px; height: 14px; }
-  .ramo-core-readout[data-has-vram="true"] .ramo-core-readout-status { display: none; }
-  .ramo-core-readout strong { font-size: 11px; }
+  .ramo-core-readout { gap: 4px; max-width: min(36vw, 170px); padding-inline: 2px; }
+  .ramo-core-readout svg { width: 14px; height: 14px; }
 }
 
 @media (max-height: 450px) {

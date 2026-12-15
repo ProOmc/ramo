@@ -7,12 +7,13 @@ import { renderMarkdown } from '../../ui/lib/markdown';
 import { ChatWelcome } from '../../ui/conversation/ChatWelcome';
 import { RamoDialogProvider, useRamoDialog } from '../../ui/dialogs/RamoDialog';
 import { useChatDraft } from '../../ui/lib/useChatDraft';
+import { readDraftRoute, savedDraftText, saveDraftRoute, discardDraftRoute, type DraftRoute } from './draft-route';
 import { copyText } from '../../ui/lib/clipboard';
 import '../../ui/design/tokens.css';
 import './web.css';
 import { MemoryPage, SessionsPage, ResourcesSettings, SystemSettings, DiscordSettings, ConnectionsSettings, TextWorkspace, requestJson } from './pages';
 
-type Model = { id: string; label: string; model: string; detail: string; port?: number; kind?: string; context: number; online: boolean; ready: boolean; starting?: boolean; startupMessage?: string; endpoint: string; temperature?: number };
+type Model = { id: string; label: string; model: string; detail: string; port?: number; kind?: string; tier?: string; tiers?: string[]; context: number; online: boolean; ready: boolean; starting?: boolean; startupMessage?: string; endpoint: string; temperature?: number };
 type Chat = { memoryIsolation?:boolean; scopeReview?:boolean; revision?:number; id: string; title: string; model: string; thinking: string; permission: string; updated: number; pinned?: boolean; archived?: boolean; cwd?: string; mode?: 'assistant' | 'project'; contextWindow?: number; temperature?: number };
 type ToolCall = { id?: string; name: string; arguments?: unknown };
 type LiveTool = { id: string; name: string; status: string; result?: string };
@@ -326,12 +327,24 @@ function MessageView({ message, onActions }: {
   </article>;
 }
 
-function App() {
+function App({ authorized }: { authorized: boolean }) {
   const { confirmAction } = useRamoDialog();
   const [models, setModels] = useState<Model[]>([]);
   const [chats, setChats] = useState<Chat[]>([]);
   const [activeId, setActiveId] = useState(()=>sessionStorage.getItem('ramo-selected')||'');
-  const [draftSettings,configure]=useState<Partial<Chat>>({});
+  const [draftSettings, setDraftSettings] = useState<DraftRoute>(() => readDraftRoute(savedDraftText()));
+  const routeRef = useRef(draftSettings);
+  const configure = (route:DraftRoute, text=savedDraftText()) => {
+    routeRef.current=route; setDraftSettings(route); saveDraftRoute(text,route);
+  };
+  useEffect(() => {
+    const sync = (e: StorageEvent) => {
+      if (e.key && e.key !== 'ramo-chat-draft:__draft' && e.key !== 'ramo-web-new-draft-route-v1') return;
+      const route=readDraftRoute(savedDraftText()); routeRef.current=route; setDraftSettings(route);
+    };
+    window.addEventListener('storage',sync);
+    return () => window.removeEventListener('storage',sync);
+  }, []);
   const [messageAction,setMessageAction] = useState<MessageAction | null>(null);
   const taskId=useRef(''),navigation=useRef(0),pendingNew=useRef(false);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -380,9 +393,10 @@ function App() {
   }, [page, activeId]);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  const active = newChatDraft ? {id:'__draft',title:'New conversation',thinking:'on',model:models[0]?.id,permission:'full',updated:0,...draftSettings} as Chat : chats.find((chat) => chat.id === activeId);
+  const defaultModel = models.find(row => row.tiers?.includes('fast') || row.tier === 'fast') || models.find(row => row.kind !== 'api');
+  const active = newChatDraft ? {id:'__draft',title:'New conversation',permission:'full',updated:0,...draftSettings} as Chat : chats.find((chat) => chat.id === activeId);
   const targetLabel=active ? [active.title,active.model,active.mode==='project'?active.cwd:'Assistant',active.memoryIsolation?'Isolated':'Shared memory'].join(' · ') : 'Choose a conversation';
-  const model = models.find((item) => item.id === active?.model) || (!active?.model?models[0]:undefined);
+  const model = models.find((item) => item.id === active?.model) || (!newChatDraft && !active?.model ? defaultModel : undefined);
   const [showJump, setShowJump] = useState(false);
   const [newReply, setNewReply] = useState(false);
   const lastReply = useRef<{ chatId: string; id?: string } | null>(null);
@@ -452,10 +466,13 @@ function App() {
       applyLive(data.live);
     }).catch((reason) => setError(errorText(reason))).finally(() => setLoading(false));
   }, []);
+  const hadConnection = useRef(false);
   useEffect(() => {
+    // A browser stops retrying an EventSource after sign-in expires.
+    // Recreate it when access is restored without losing unsent drafts.
+    if (!authorized) return;
     const events = new EventSource('/api/events');
-    let hadConnection=false;
-    events.onopen=()=>{if(hadConnection)void refreshFromServer();hadConnection=true};
+    events.onopen=()=>{if(hadConnection.current)void refreshFromServer();hadConnection.current=true};
     events.onmessage = (packet) => {
       const event = JSON.parse(packet.data);
       if(event.chatId && event.chatId!==activeIdRef.current && !['chats_changed','memory_changed'].includes(event.type))return;
@@ -515,7 +532,7 @@ function App() {
     };
     events.onerror = () => {setActivity('Reconnecting to Ramo…');checkPhoneSession()};
     return () => events.close();
-  }, []);
+  }, [authorized]);
   useEffect(() => {
     const node = scrollRef.current;
     if (!node) return;
@@ -604,7 +621,9 @@ function App() {
     if ((data as { live?: LivePayload | null }).live) applyLive((data as { live?: LivePayload | null }).live);
   }, []);
   const newChat = () => {
-    navigation.current++;configure({model:model?.id,mode:'assistant',thinking:'on',memoryIsolation:false});
+    navigation.current++;
+    const text=savedDraftText();
+    configure(text ? readDraftRoute(text) : {model:model?.id || defaultModel?.id || '',mode:'assistant',thinking:'on',memoryIsolation:false},text);
     applyChat({activeId:'__draft',messages:[]});setNewChatDraft(true);
   };
   const selectChat = async (id:string)=>{
@@ -613,7 +632,7 @@ function App() {
     catch(reason){if(seq===navigation.current)setError(errorText(reason))}
   };
   const updateSettings = async (changes: Partial<Chat>) => {
-    if(newChatDraft){configure(old=>({...old,...changes}));return}
+    if(newChatDraft){configure({...routeRef.current,...changes} as DraftRoute, draft);setError('');return}
     try { const data = await post('/api/settings', {chatId:active?.id,expectedRevision:active?.revision||0,...changes}); setChats((old) => old.map((chat) => chat.id === data.chat.id ? data.chat : chat)); if (data.state) applyChat(data); setError(''); }
     catch (reason) { setError(errorText(reason)); }
   };
@@ -665,11 +684,16 @@ function App() {
     if(queued&&queue==='steer'&&(images.length||videos.length||documentFile))return setError('Steering accepts text only.');
     let materializedId = '';
     if (newChatDraft) {
+      if (!destinationChat.model || !models.some(row=>row.id===destinationChat.model)) {
+        setError('Your draft is still here. Choose a model in Chat settings and review its workspace and memory before sending.');
+        return;
+      }
       const seq=++navigation.current;pendingNew.current=true;
       try{
         const created=await post('/api/chat/new',{...draftSettings,model:destinationChat.model});
         if(seq!==navigation.current)return;
         applyChat(created);materializedId=created.chat.id;
+        if (savedDraftText()===rawDraft) discardDraftRoute();
       }catch(reason){setError(errorText(reason));return}finally{pendingNew.current=false}
     }
     const destination=materializedId||destinationChat.id;
@@ -879,14 +903,14 @@ function App() {
         <div className="web-composer">
           <input ref={fileRef} hidden type="file" multiple onChange={(event) => attach(event.target.files)} />
           <button className="web-tool-button" aria-label="Attach files" disabled={busy || preparing} onClick={() => fileRef.current?.click()}><Icon name="plus" /></button>
-          <textarea ref={inputRef} rows={1} value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Ask Ramo…" aria-label="Ask Ramo" enterKeyHint="send" onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } }} />
+          <textarea ref={inputRef} rows={1} value={draft} onChange={(event) => { const text=event.target.value; setDraft(text); if(newChatDraft) saveDraftRoute(text,routeRef.current); }} placeholder="Ask Ramo…" aria-label="Ask Ramo" enterKeyHint="send" onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); } }} />
           {busy && (!liveChatId || liveChatId === active?.id) && <button className="web-send stop" aria-label="Stop response" onClick={abort}><Icon name="stop" /></button>}
           <button className="web-send" aria-label={busy ? 'Send follow-up' : 'Send'} disabled={!!retries || preparing || (!draft.trim() && !images.length && !videos.length && !documentFile)} onClick={() => send()}><Icon name="up" /></button>
         </div>
         {busy && <div className="web-composer-tools"><select className="web-queue" aria-label="Follow-up mode" value={queue} onChange={event=>setQueue(event.target.value as 'follow'|'steer')}><option value="follow">Queue</option><option value="steer">Steer</option></select></div>}
         {model?.starting && <p className="web-composer-caption" role="status">Loading the model…</p>}
       </footer>
-    </> : page === 'browser' ? <AgentBrowser /> : page === 'memory' ? <MemoryPage /> : page === 'feed' ? <FeedPage /> : page === 'sessions' ? <main className="web-settings"><TaskList />{!newChatDraft&&active&&<details><summary>Advanced conversation controls</summary><SessionsPage key={activeId} chatId={activeId} label={targetLabel} onState={(data) => { applyChat(data); if (data.state?.context) setContext(data.state.context); }} onChat={(chat) => setChats((old) => [chat, ...old.filter((item) => item.id !== chat.id)])} onError={setError} /></details>}</main> : page === 'chat-settings' ? <main className="web-settings web-chat-settings" key={activeId}>
+    </> : page === 'browser' ? authorized && <AgentBrowser /> : page === 'memory' ? <MemoryPage /> : page === 'feed' ? <FeedPage /> : page === 'sessions' ? <main className="web-settings"><TaskList />{!newChatDraft&&active&&<details><summary>Advanced conversation controls</summary><SessionsPage key={activeId} chatId={activeId} label={targetLabel} onState={(data) => { applyChat(data); if (data.state?.context) setContext(data.state.context); }} onChat={(chat) => setChats((old) => [chat, ...old.filter((item) => item.id !== chat.id)])} onError={setError} /></details>}</main> : page === 'chat-settings' ? <main className="web-settings web-chat-settings" key={activeId}>
       <h1>{newChatDraft ? 'New chat' : active?.title || 'Conversation'}</h1>
       <details className="web-setting-section">
         <summary>Workspace <span>{active?.mode === 'project' && active.cwd ? active.cwd : 'Assistant'}</span></summary>
@@ -896,7 +920,7 @@ function App() {
           <button type="submit" className="web-action-link" disabled={workspaceMode === 'project' && !workspacePath.trim()}>Apply workspace</button>
         </form>
       </details>
-      <details className="web-setting-section"><summary>Model <span>{shortModel(model)}</span></summary>
+      <details className="web-setting-section"><summary>Model <span>{newChatDraft && !model ? 'Choose a model' : shortModel(model)}</span></summary>
         <div className="web-model-list">{models.map((item) => <button key={item.id} className={item.id === active?.model ? 'selected' : ''} aria-pressed={item.id === active?.model} onClick={() => updateSettings({ model: item.id })}>
           <span className="web-model-radio" /><span className="web-model-copy"><strong>{item.label}</strong></span><i className={item.ready || item.starting ? 'ready' : ''}>{modelState(item)}</i>
         </button>)}</div>
@@ -912,7 +936,7 @@ function App() {
         {!newChatDraft&&active&&<ResourcesSettings key={activeId} chatId={activeId} onState={(state) => { if (state.context) setContext(state.context); }} />}
       </details>
       <details className="web-setting-section"><summary>Name and memory</summary>
-        <section><label><input type="checkbox" checked={!!active?.memoryIsolation} onChange={e=>updateSettings({memoryIsolation:e.target.checked})}/> Isolate from personal memory</label>{active?.scopeReview&&<p>Existing isolated conversation. Review memory sharing before continuing.</p>}<label className="web-field">Conversation name<input onFocus={(event) => event.target.select()} value={active?.title || ''} onChange={(event) => newChatDraft?configure({...draftSettings,title:event.target.value}):setChats((old) => old.map((chat) => chat.id === active?.id ? { ...chat, title: event.target.value } : chat))} onBlur={(event) => updateSettings({ title: event.target.value })} /></label></section>
+        <section><label><input type="checkbox" checked={!!active?.memoryIsolation} onChange={e=>updateSettings({memoryIsolation:e.target.checked})}/> Isolate from personal memory</label>{active?.scopeReview&&<p>Existing isolated conversation. Review memory sharing before continuing.</p>}<label className="web-field">Conversation name<input onFocus={(event) => event.target.select()} value={active?.title || ''} onChange={(event) => newChatDraft?configure({...routeRef.current,title:event.target.value},draft):setChats((old) => old.map((chat) => chat.id === active?.id ? { ...chat, title: event.target.value } : chat))} onBlur={(event) => updateSettings({ title: event.target.value })} /></label></section>
       </details>
       <details className="web-setting-section"><summary>Model details</summary>
         {model && <p>{model.model}<br />Context limit {model.context.toLocaleString()} tokens<br />{model.detail}</p>}
@@ -968,7 +992,7 @@ function PhoneSession() {
   const [opened, setOpened] = useState(false);
   useEffect(() => { if (authorized) setOpened(true); }, [authorized]);
   return <>
-    {opened && <div hidden={!authorized}><App /></div>}
+    {opened && <div hidden={!authorized}><App authorized={!!authorized} /></div>}
     {!authorized && <main className="web-settings">
       <h1>Connect to Ramo</h1>
       {authorized === false ? <form onSubmit={login}>

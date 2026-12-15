@@ -3,7 +3,8 @@
 /**
  * Idle VRAM clearing: after 10 minutes without a chat anywhere (desktop or
  * browser — both hosts stamp the same activity file in the shared data
- * dir), unload whatever is holding GPU memory:
+ * dir), automatically release only model processes owned by this host.
+ * Only an explicit Unload all action uses the shared-backend controls:
  * - PolyStrata servers (Unbound :8080, Qwen4 :8081): POST /unload drops the
  *   weights but leaves the server process up, so the next chat just reloads.
  * - Basalt Qwen4 (:8082): no unload endpoint, so the listening process tree
@@ -24,6 +25,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const { execFile } = require('node:child_process');
+const { matchesBasaltRow, BASALT_PROFILE } = require('./basalt-lifecycle.cjs');
 
 const IDLE_MS = 10 * 60_000;
 const CHECK_MS = 30_000;
@@ -67,7 +69,7 @@ async function defaultProbeLoaded(ollamaPort) {
 	{
 		const res = await request(BASALT_PORT, 'GET', '/v1/models');
 		const rows = res.body?.data;
-		if (res.status === 200 && Array.isArray(rows) && rows.some((row) => row?.status?.value === 'loaded')) {
+		if (res.status === 200 && Array.isArray(rows) && rows.some((row) => matchesBasaltRow(BASALT_PROFILE.model,row) && row?.status?.value === 'loaded')) {
 			loaded.push({ kind: 'basalt', id: 'qwen4-basalt', port: BASALT_PORT });
 		}
 	}
@@ -109,7 +111,7 @@ async function defaultUnload(item) {
 	return false;
 }
 
-function createVramIdleClearer({ dataDir, ollamaPort = 11434, idleMs, log = console, probeLoaded = defaultProbeLoaded, unload = defaultUnload, nowFn = Date.now } = {}) {
+function createVramIdleClearer({ dataDir, ollamaPort = 11434, idleMs, log = console, probeLoaded = defaultProbeLoaded, unload = defaultUnload, unloadOwned = async () => false, nowFn = Date.now } = {}) {
 	if (!dataDir) throw new Error('createVramIdleClearer needs dataDir');
 	const idleLimit = Number(idleMs ?? process.env.RAMO_VRAM_IDLE_MS) || IDLE_MS;
 	const stampFile = path.join(dataDir, 'vram-activity.json');
@@ -141,7 +143,7 @@ function createVramIdleClearer({ dataDir, ollamaPort = 11434, idleMs, log = cons
 		} catch {}
 	};
 
-	const unloadLoaded = async (stillIdle = null, include = () => true) => {
+	const unloadLoaded = async (release, stillIdle = null, include = () => true) => {
 		const loaded = await probeLoaded(typeof ollamaPort === 'function' ? ollamaPort() : ollamaPort);
 		const cleared = [];
 		for (const item of loaded.filter(include)) {
@@ -149,7 +151,7 @@ function createVramIdleClearer({ dataDir, ollamaPort = 11434, idleMs, log = cons
 			// started during probing must never lose its just-loaded model.
 			if (stillIdle && !stillIdle()) break;
 			try {
-				if (await unload(item)) cleared.push(item);
+				if (await release(item)) cleared.push(item);
 			} catch {}
 		}
 		return cleared;
@@ -163,7 +165,7 @@ function createVramIdleClearer({ dataDir, ollamaPort = 11434, idleMs, log = cons
 		checking = true;
 		try {
 			const stillIdle = () => nowFn() - readLastChatAt() >= idleLimit;
-			const cleared = await unloadLoaded(stillIdle);
+			const cleared = await unloadLoaded(unloadOwned, stillIdle);
 			if (cleared.length) log?.log?.(`VRAM idle clear: unloaded ${cleared.map((i) => i.id).join(', ')} after ${Math.round((now - lastChatAt) / 1000)}s without a chat`);
 			return { cleared, idleMs: now - lastChatAt };
 		} finally {
@@ -173,7 +175,7 @@ function createVramIdleClearer({ dataDir, ollamaPort = 11434, idleMs, log = cons
 
 	/** Manual unload-all (Settings buttons): clears VRAM now, regardless of idle time. */
 	const unloadAll = async () => {
-		const cleared = await unloadLoaded();
+		const cleared = await unloadLoaded(unload);
 		if (cleared.length) log?.log?.(`VRAM manual clear: unloaded ${cleared.map((i) => i.id).join(', ')}`);
 		return cleared;
 	};
@@ -182,7 +184,7 @@ function createVramIdleClearer({ dataDir, ollamaPort = 11434, idleMs, log = cons
 		noteActivity,
 		checkNow,
 		unloadAll,
-		unloadForBasalt: signal => unloadLoaded(() => !signal?.aborted, item => item.kind !== 'basalt'),
+		unloadForBasalt: signal => unloadLoaded(unloadOwned, () => !signal?.aborted, item => item.kind !== 'basalt'),
 		lastChatAt: readLastChatAt,
 		idleLimit,
 		start() {

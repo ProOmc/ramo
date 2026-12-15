@@ -282,36 +282,6 @@ function projectSessions(dataDir) {
 	return sessions.sort((left, right) => (left.created || 0) - (right.created || 0));
 }
 
-/**
- * Delete kernel session files that hold no messages at all (created but
- * never prompted, on either frontend), tombstoning their registry entries
- * so both windows drop them. `graceMs` protects a just-created chat on the
- * other window that has not been prompted yet.
- */
-function purgeEmptySessions(dataDir, { now = Date.now(), graceMs = 5 * 60_000, keepSessionIds = new Set() } = {}) {
-	const dir = path.join(dataDir, 'sessions');
-	let names;
-	try {
-		names = fs.readdirSync(dir).filter((name) => name.endsWith('.jsonl'));
-	} catch {
-		return [];
-	}
-	const registryBySession = new Map(readRegistry(dataDir).filter((r) => r.sessionId).map((r) => [r.sessionId, r.id]));
-	const purged = [];
-	for (const name of names) {
-		const file = path.join(dir, name);
-		let parsed;
-		try { parsed = parseSessionFile(file); } catch { continue; }
-		if (!parsed || parsed.messages.length > 0) continue;
-		if (keepSessionIds.has(parsed.sessionId)) continue;
-		if (now - (parsed.created || 0) < graceMs) continue;
-		try { fs.unlinkSync(file); } catch { continue; }
-		tombstoneEntry(dataDir, registryBySession.get(parsed.sessionId) || parsed.sessionId, parsed.sessionId);
-		purged.push(parsed.sessionId);
-	}
-	return purged;
-}
-
 module.exports = {
 	REGISTRY_FILE,
 	registryPath,
@@ -322,5 +292,4 @@ module.exports = {
 	deletedSets,
 	projectSessions,
 	parseSessionFile,
-	purgeEmptySessions,
 };

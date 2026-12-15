@@ -208,15 +208,34 @@ cancel(){return globalThis.RamoApplication.abort();}
       const surface=globalThis.__ramoWorkspaceUIActive;
       if(surface){surface.chatView={active:this.engine.store.data.activeChatId,chats:this.engine.store.listChats(),messages:c?.messages||[]};surface.lastResponse='';surface._setWorkspaceHeader?.();surface._renderHome?.(true);}
     }
-    _stashPendingDocument(chatId){this.pendingByChat??={};const chat=this.engine.store.data.chats?.find(c=>c.id===chatId);if(this.pendingDocument){this.pendingByChat[chatId]=this.pendingDocument;if(chat)chat.pendingDocument=v33Clone(this.pendingDocument);}else{delete this.pendingByChat[chatId];if(chat)delete chat.pendingDocument;}if(chat)this.engine.store.save();}
+    _rememberPendingDocument(chat,document,persistMedia=false){
+      this.pendingByChat??={};
+      if(document)this.pendingByChat[chat.id]=document;
+      else delete this.pendingByChat[chat.id];
+      const persisted=!!chat.pendingDocument;
+      // The composer checkpoints bounded text in the existing local chat
+      // store. Don't add synchronous writes for raw image or video bytes.
+      if(document&&(persistMedia||document.kind==='text'))chat.pendingDocument=v33Clone(document);
+      else delete chat.pendingDocument;
+      return (!persisted&&!chat.pendingDocument)||this.engine.store.save();
+    }
+    setComposerAttachment(chatId,document,onlyIfEmpty=false){
+      const store=this.engine?.store,chat=store?.data.chats?.find(c=>c.id===chatId);
+      if(!chat)return false;
+      const active=store.data.activeChatId===chatId;
+      if(onlyIfEmpty&&(active?this.pendingDocument:this.pendingByChat?.[chatId]??chat.pendingDocument))return true;
+      if(active){this.pendingDocument=document;this.setVariable('Attached Text File',document?.name||'');}
+      return this._rememberPendingDocument(chat,document);
+    }
+    _stashPendingDocument(chatId){const chat=this.engine.store.data.chats?.find(c=>c.id===chatId);if(chat)return this._rememberPendingDocument(chat,this.pendingDocument,true);}
     // Persisted on the chat record, so an attached document survives a restart
     // (the in-memory map alone lost it when the app closed).
     _loadPendingDocument(chatId){const chat=this.engine.store.data.chats?.find(c=>c.id===chatId);this.pendingDocument=this.pendingByChat?.[chatId]??chat?.pendingDocument??null;if(this.pendingDocument)this.setVariable('Attached Text File',this.pendingDocument.name||'');else this.setVariable('Attached Text File','');}
-    async createChatSession(){await this.initialize();this.engine.retainer.interrupt();this.engine.consolidator.interrupt();const current=this.engine.store.activeChat();
+    async createChatSession(draft){await this.initialize();if(draft && !draft.isCurrent())throw Error('Your draft was not sent. Reopen New chat to continue.');this.engine.retainer.interrupt();this.engine.consolidator.interrupt();const current=this.engine.store.activeChat();
       // An already-empty chat is the "new chat": reuse it instead of stacking
       // duplicate empty rows, which made the sidebar count fluctuate as the
       // empties were purged. Never take over the main library chat.
-      if(current&&current.id!=='main'&&!(current.messages?.length)&&!current.attempt&&!(current.tasks?.length)&&!(current.branches?.length)&&!(current.savedNotes?.length)&&!(current.queuedFollowups?.length))return current.id;
+      if((!draft||current?.id===draft.createdId)&&current&&current.id!=='main'&&!(current.messages?.length)&&!current.attempt&&!(current.tasks?.length)&&!(current.branches?.length)&&!(current.savedNotes?.length)&&!(current.queuedFollowups?.length))return current.id;
       const previousId=this.engine.store.data.activeChatId;this._stashPendingDocument(previousId);const id=this.engine.store.newChat();this._loadPendingDocument(id);this._restoreChatSurface();return id;}
     async selectChatSession(id){await this.initialize();this.engine.retainer.interrupt();this.engine.consolidator.interrupt();const previousId=this.engine.store.data.activeChatId;
       // Switching away never deletes a chat: a brand-new conversation is a
@@ -235,7 +254,7 @@ cancel(){return globalThis.RamoApplication.abort();}
     clearAttachment(){this.pendingDocument=null;this.setVariable('Attached Text File','');this.setVariable('UI_TEXT_OUT','Text attachment cleared.');}
     async openFiles(){try{this.workspace??=new TextMemoryWorkspace(this);await this.workspace.open('files');}catch(e){this.setVariable('UI_TEXT_OUT',e.message);}}
     async openMemories(){try{this.workspace??=new TextMemoryWorkspace(this);await this.workspace.open('facts');}catch(e){this.setVariable('UI_TEXT_OUT',e.message);}}
-askAI(args){return globalThis.RamoApplication.prompt(this,args.TEXT,{...('attachment' in args?{attachment:args.attachment}:{}),model:args.model});}
+askAI(args){return globalThis.RamoApplication.prompt(this,args.TEXT,{...('attachment' in args?{attachment:args.attachment}:{}),model:args.model,expectedChatId:args.expectedChatId});}
     answerText(){return text(this.variable('Final Response')||this.variable('Assistant Answer')||this.variable('UI_TEXT_OUT'));}
     lastError(){return text(this.variable('Assistant Error')||this.engine?.store.error||'');}
     async rememberText(args){await this.initialize();if(this.engine.store.data.activeChatId!=='main')throw Error('Personal memory learning is limited to Main; switch to Main to save global memories.');const value=text(args.TEXT).trim();if(!value)return;this.workspace??=new TextMemoryWorkspace(this);const count=this.workspace.addFacts(value);this.setVariable('UI_TEXT_OUT',count?'Memory saved.':'That memory is already saved.');}

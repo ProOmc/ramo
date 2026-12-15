@@ -21,10 +21,21 @@ function createTasks(root,notify=()=>{}){
   if(!entry.isDirectory())continue;
   const record=path.join(dir,entry.name,'task.json');
   if(!fs.existsSync(record))continue;
-  const t=JSON.parse(fs.readFileSync(record,'utf8'));
-  if(t.id!==entry.name)throw Error('Invalid task record '+entry.name);
+  // A damaged historical record must not take down the entire gateway.
+  // Never overwrite, move, or delete the original while recovering.
+  let t;
+  try {
+   t=JSON.parse(fs.readFileSync(record,'utf8'));
+   if(!t||typeof t!=='object'||Array.isArray(t)||t.id!==entry.name||typeof t.status!=='string'||!t.status.trim())throw Error('Invalid task record');
+  } catch {
+   console.warn('[Ramo] Skipped an unreadable task record; the original was preserved.');
+   continue;
+  }
   jobs.set(t.id,t);
-  if(!terminal.has(t.status))save(t,{status:'interrupted',interruptedAt:t.status,reason:'Service stopped during '+t.status});
+  if(!terminal.has(t.status)){
+   const recovery={status:'interrupted',interruptedAt:t.status,reason:'Service stopped during '+t.status};
+   try{save(t,recovery)}catch{Object.assign(t,recovery);console.warn('[Ramo] Could not save recovered task state; the original may need manual recovery.');}
+  }
  }
  async function pump(){
   if(current||closing||!pending.length)return;

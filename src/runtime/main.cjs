@@ -13,7 +13,7 @@ const {createBasaltLifecycle}=require('./basalt-lifecycle.cjs');
 // src/discord tree, so cross-directory requires break the packaged app.
 function appendDiscordOutboxEntry(dataDir,entry){const file=path.join(dataDir,'discord-outbox.jsonl');fs.mkdirSync(dataDir,{recursive:true});fs.appendFileSync(file,JSON.stringify({...entry,at:entry.at||Date.now()})+'\n');}
 function discordOwnerId(userData){try{const cfg=JSON.parse(fs.readFileSync(path.join(userData,'api-providers.json'),'utf8'));const owner=cfg.discord?.allowlist?.[0];return owner?String(owner):null;}catch{return null;}}
-const {readRegistry,upsertEntries,tombstoneEntry,projectSessions,purgeEmptySessions}=require('./shared-chats.cjs');
+const {readRegistry,upsertEntries,tombstoneEntry,projectSessions}=require('./shared-chats.cjs');
 const {createVramIdleClearer}=require('./vram-idle.cjs');
 const {createModelLock}=require('./model-lock.cjs');
 const {readFeed}=require('./feed-read.cjs');
@@ -128,11 +128,11 @@ function installWork({app,ipcMain,dialog,shell,manager,apiProviders,isProjectSen
  try{ensureAutomation(dataDir,FEED_NIGHT_AUTOMATION);}catch{/* registration retries on next start */}
  // VRAM idle clearing + empty-session purge, both on the shared data dir so
  // the web window's chats count as activity here and vice versa.
- const vramIdle=createVramIdleClearer({dataDir,ollamaPort:()=>{try{return manager.get('ollama').port;}catch{return 11434;}}});
+ const vramIdle=createVramIdleClearer({dataDir,
+  unloadOwned:async item=>item.kind==='basalt'?(await basaltLifecycle.stop()).stopped:
+   item.kind==='polystrata'?(await polyLifecycle.unload(item.id)).unloaded:false,
+  ollamaPort:()=>{try{return manager.get('ollama').port;}catch{return 11434;}}});
  let busyHeartbeat=null;vramIdle.start();
- const emptyPurgeTimer=setInterval(()=>{try{purgeEmptySessions(dataDir,{});}catch{}},60000);
- emptyPurgeTimer.unref?.();
- try{purgeEmptySessions(dataDir,{});}catch{}
  const getBrowserHost=()=>browserHost||(browserHost=(()=>{const host=createBrowserHost({app,userDataDir:path.join(app.getPath('userData'),'agent-browser')});host.onState(state=>{const win=getWindow();if(win&&!win.isDestroyed())win.webContents.send('ramo:browser:state',state);});const win=getWindow();if(win&&!win.isDestroyed())win.webContents.on('did-start-loading',()=>host.hidePane());return host;})());
  // The memory store belongs to the worker. The interface reads the projection
  // the worker writes and sends commands back through the inbox, because the
@@ -177,14 +177,15 @@ function installWork({app,ipcMain,dialog,shell,manager,apiProviders,isProjectSen
  watchChats();
  try{approved=new Map(JSON.parse(fs.readFileSync(settingsFile,'utf8')).map(p=>[p.cwd,p]));}catch{}
  const save=()=>{fs.mkdirSync(dataDir,{recursive:true});const tmp=settingsFile+'.tmp';fs.writeFileSync(tmp,JSON.stringify([...approved.values()],null,2));fs.renameSync(tmp,settingsFile);};
- const {pickOllamaDefaults}=require('./ollama-tier-defaults.cjs');
+ const {pickOllamaDefaults,isLocalOllamaChatModel}=require('./ollama-tier-defaults.cjs');
+ const {localOllamaChatName,modelNameKey}=require('./ollama-inventory.cjs');
  async function models(){
   const setup=(()=>{try{return apiProviders?.setup?.()||{tiers:{},ollamaPort:11434};}catch{return {tiers:{},ollamaPort:11434};}})();
   const pinned=setup.tiers||{};
-  const allPinned=['fast','smart','superSmart'].every(tier=>String(pinned[tier]||'').trim());
   const port=setup.ollamaPort||manager.get('ollama').port;
-  const installed=allPinned?{models:[]}:await manager.listOllamaModels(port).catch(()=>({models:[]}));
-  const tiers=pickOllamaDefaults(installed.models||[],pinned);
+  const installed=await manager.listOllamaModels(port).catch(()=>({models:[]}));
+  const localModels=(installed.models||[]).filter(isLocalOllamaChatModel);
+  const tiers=pickOllamaDefaults(localModels,pinned);
   const configuredSuper=manager.profileSummary().find(p=>p.id==='qwen36');
    const polyProfiles=manager.profileSummary();
   if(configuredSuper&&!String(pinned.superSmart||'').trim()){try{const live=await manager.probe(manager.get('qwen36'));if(live.context)configuredSuper.context=live.context;}catch{/* An optional configured server must not hide other models. */}}
@@ -193,25 +194,27 @@ function installWork({app,ipcMain,dialog,shell,manager,apiProviders,isProjectSen
    const tierCtx=(name,tier)=>/qwen4/i.test(name)?131072:tier==='deep'?65536:/heretic-(9b|4b)/i.test(name)?131072:32768;
   for(const [tier,label,memoryTier] of [['fast','Fast','fast'],['smart','Smart','standard'],['superSmart','Super Smart','deep']]){
    const assigned=String(pinned[tier]||''),api=apiProfiles.find(profile=>profile.id===assigned);
+   const name=assigned.replace(/^ollama:/,'');
+   const known=(installed.models||[]).find(row=>modelNameKey(row.name)===modelNameKey(name));
+   const selectedLocal=known&&isLocalOllamaChatModel(known)?known.name:!installed.online&&!known&&isLocalOllamaChatModel({name})?name:'';
    if(api)rows.push({...api,label,memoryTier,tier});
-   else if(assigned.startsWith('ollama:')){const name=assigned.slice(7);rows.push({id:assigned,model:name,label,kind:'ollama',context:tierCtx(name,tier),port,vision:/vision|vl|llava/i.test(name),memoryTier,tier});}
    else if(assigned==='qwen36'&&configuredSuper)rows.push({...configuredSuper,label,memoryTier,tier});
     else if(assigned&&polyProfiles.find(p=>p.model===assigned||p.id===assigned)){const prof=polyProfiles.find(p=>p.model===assigned||p.id===assigned);rows.push({...prof,label,memoryTier,tier,context:prof.context||tierCtx(assigned,tier)});}
-   else if(assigned&&((installed.models||[]).some(row=>row.name===assigned)||(allPinned&&!assigned.startsWith('api:')))){rows.push({id:'ollama:'+assigned,model:assigned,label,kind:'ollama',context:tierCtx(assigned,tier),port,vision:/vision|vl|llava/i.test(assigned),memoryTier,tier});}
+   else if(selectedLocal&&!assigned.startsWith('api:')){rows.push({id:'ollama:'+selectedLocal,model:selectedLocal,label,kind:'ollama',context:tierCtx(selectedLocal,tier),port,vision:/vision|vl|llava/i.test(selectedLocal),memoryTier,tier});}
    else if(tiers[tier])rows.push({id:'ollama:'+tiers[tier],model:tiers[tier],label,kind:'ollama',context:tierCtx(tiers[tier],tier),port,vision:/vision|vl|llava/i.test(tiers[tier]),memoryTier,tier});
   }
   const selected=new Set(rows.filter(row=>row.kind==='ollama').map(row=>row.model)),tierApis=new Set(rows.filter(row=>row.kind==='api').map(row=>row.id));
-  const extraOllama=(installed.models||[]).filter(row=>!selected.has(row.name)).map(row=>({id:'ollama:'+row.name,model:row.name,label:row.name,kind:'ollama',context:16384,port,vision:/vision|vl|llava/i.test(row.name),memoryTier:'standard'}));
+  const extraOllama=localModels.filter(row=>!selected.has(row.name)).map(row=>({id:'ollama:'+row.name,model:row.name,label:row.name,kind:'ollama',context:16384,port,vision:row.capabilities?.includes('vision')||/vision|vl|llava/i.test(row.name),memoryTier:'standard'}));
   const extraProfiles=manager.profileSummary().filter(p=>!['ollama'].includes(p.id)&&!rows.some(row=>row.id===p.id)).map(p=>({...p,label:p.title||p.model,context:p.context||16384,memoryTier:p.id==='qwen36'?'deep':'standard'}));
   return [...rows,...extraOllama,...extraProfiles,...apiProfiles.filter(profile=>!tierApis.has(profile.id))];
  }
  const hostChat=async(model,body,options)=>{
    vramIdle.noteActivity(true);
-   if(model.kind==='api'){const payload={...body};delete payload.chat_template_kwargs;return apiProviders.chat(model.profileId,payload,options);}
+   if(model.kind==='api')return apiProviders.chat(model.profileId,body,options);
    // One local model read at a time across frontends (this app + the web
    // gateway share one server): concurrent reads thrash the expert cache.
    const modelLock=createModelLock({file:path.join(dataDir,'model-call.lock')});await modelLock.acquire(options.signal);try{
-   if(model.id==='qwen4basalt'){options.onPhase?.('loading');await polyLifecycle.unload('unbound').catch(()=>{});await polyLifecycle.unload('qwen4').catch(()=>{});await basaltLifecycle.ensure({signal:options.signal});}else if(model.id==='qwen4'){options.onPhase?.('loading');await basaltLifecycle.stopExternal().catch(()=>{});await polyLifecycle.switchTo('qwen4');}else if(model.id==='unbound'){options.onPhase?.('loading');await basaltLifecycle.stopExternal().catch(()=>{});await polyLifecycle.switchTo(model.id);}else if(model.id==='qwen36'){await basaltLifecycle.stopExternal().catch(()=>{});await polyLifecycle.unload('unbound').catch(()=>{});await polyLifecycle.unload('qwen4').catch(()=>{});}
+   if(model.id==='qwen4basalt'){options.onPhase?.('loading');await polyLifecycle.unload('unbound').catch(()=>{});await polyLifecycle.unload('qwen4').catch(()=>{});await basaltLifecycle.ensure({signal:options.signal});}else if(model.id==='qwen4'){options.onPhase?.('loading');await basaltLifecycle.stop().catch(()=>{});await polyLifecycle.switchTo('qwen4');}else if(model.id==='unbound'){options.onPhase?.('loading');await basaltLifecycle.stop().catch(()=>{});await polyLifecycle.switchTo(model.id);}else if(model.id==='qwen36'){await basaltLifecycle.stop().catch(()=>{});await polyLifecycle.unload('unbound').catch(()=>{});await polyLifecycle.unload('qwen4').catch(()=>{});}
    const startId=model.kind==='ollama'?'ollama':model.id,startProfile=model.kind==='ollama'?{...manager.get(startId),port:model.port}:manager.get(startId);
    const status=await manager.probe(startProfile);
    if(!status.ready&&['qwen36'].includes(startId))throw Error('Start the selected 35B model manually.');
@@ -219,7 +222,7 @@ function installWork({app,ipcMain,dialog,shell,manager,apiProviders,isProjectSen
    if(options.signal.aborted)throw Error('Task stopped');
    if(model.kind!=='ollama'){const live=await manager.probe(startProfile);if(live.context&&model.context>live.context)throw Error('The running model has '+live.context+' context tokens. Reopen this session to use its actual limit.');}
    options.onPhase?.('processing');
-   if(model.kind==='ollama')return ollamaChat(model,body,options);
+   if(model.kind==='ollama')return ollamaChat({...model,model:await localOllamaChatName(model.port,model.model)},body,options);
    if(hasImages(body)){const props=await fetch('http://127.0.0.1:'+model.port+'/props',{signal:options.signal}).then(r=>r.json());if(!props.modalities?.vision&&!props.multimodal?.vision)throw Error('This local model server is running without vision. Restart it with a compatible projector, or choose a vision-capable model.');}
    const payload={...body,model:model.model,stream:true,stream_options:{include_usage:true}};
    delete payload.ramo_work_mode;
@@ -397,7 +400,7 @@ function installWork({app,ipcMain,dialog,shell,manager,apiProviders,isProjectSen
  ipcMain.handle('ramo:browser:resume',async(event)=>{if(!isProjectSender(event))throw Error('Not authorized');return getBrowserHost().setControlMode('agent');});
  ipcMain.handle('ramo:browser:state',async(event)=>{if(!isProjectSender(event))throw Error('Not authorized');return browserHost?browserHost.paneState():{url:'',title:'Ramo browser',loading:false,visible:false,controlMode:'agent'};});
  app.on('before-quit',async()=>{if(browserHost){try{await browserHost.close();}catch{}browserHost=null;}});
- app.on('before-quit',event=>{try{basaltLifecycle.close();}catch{}automations.stop();vramIdle.stop();clearInterval(emptyPurgeTimer);if(service&&!quitting){event.preventDefault();quitting=true;service.close().finally(()=>app.quit());}});
+ app.on('before-quit',event=>{try{basaltLifecycle.close();polyLifecycle.close();}catch{}automations.stop();vramIdle.stop();if(service&&!quitting){event.preventDefault();quitting=true;service.close().finally(()=>app.quit());}});
  return {models,getService,automations};
 }
 module.exports={installWork,localChat};
